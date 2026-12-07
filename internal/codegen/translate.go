@@ -111,6 +111,10 @@ type Options struct {
 	//     start + table-installed functions + reachable calls survive.
 	//   - non-empty: only the named exports are roots (others may
 	//     still survive via the table or transitive calls).
+	//
+	// A non-nil list also limits the per-export wrappers to the named
+	// exports; bulk-dispatch exports are not affected. An exported
+	// global the list names gets an accessor that returns its value.
 	EntryExports []string
 	// KeepDeadFuncs disables whole-function dead-code elimination.
 	// Useful for diffing / debugging.
@@ -274,7 +278,7 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	}
 	lower.SetNoInlineExports(m, opts.NoInlineExports)
 	if m.Memory64() {
-		for _, mem := range m.Memories {
+		for _, mem := range m.MemorySpace() {
 			// A shared memory is allocated at its ceiling once (see the
 			// New() emission): other agents deref its data pointer
 			// concurrently, so the backing array must never move. On a
@@ -322,7 +326,7 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 		// before swapping any body in (SIMD modules emit the probe
 		// anyway — this covers scalar-only modules). A module with no
 		// memory has no M field to probe and no memory ops to verify.
-		if len(m.Memories) > 0 {
+		if len(m.MemorySpace()) > 0 {
 			t.helpers["gcasmMemProbe"] = true
 		}
 	}
@@ -330,7 +334,7 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	// size through the probe's offsets and trap through the SIMD
 	// out-of-bounds helper, so both must exist even in a module that
 	// has no SIMD (the SIMD path emits them anyway).
-	if opts.AsmOverrides != "" && len(m.Memories) > 0 {
+	if opts.AsmOverrides != "" && len(m.MemorySpace()) > 0 {
 		t.helpers["gcasmMemProbe"] = true
 		t.helpers["wasm_trap_simd_oob"] = true
 	}
@@ -365,7 +369,7 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	t.helpers["wasm_trap_unreachable"] = true
 	// The bounds checks in front of memory accesses trap through these
 	// (see memAccessGuard), for the same reason registered up front.
-	if len(m.Memories) > 0 {
+	if len(m.MemorySpace()) > 0 {
 		t.helpers["wasm_trap_mem_oob"] = true
 		t.helpers["wasm_trap_atomic_oob"] = true
 		t.helpers["wasm_trap_atomic_unaligned"] = true
@@ -375,7 +379,7 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	// memory (out-of-band writers like go-python's interrupter use it;
 	// nothing in the generated code calls it). Pull it whenever the
 	// module has a memory so the API is uniformly available.
-	if len(m.Memories) > 0 {
+	if len(m.MemorySpace()) > 0 {
 		t.helpers["accessMemory"] = true
 		// The Module struct's memMu field needs "sync" — register it
 		// HERE, not only in emitModuleStruct: the multi-package path
@@ -450,6 +454,11 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 		}
 	}
 	t.collectImportModules()
+	// GrowMemory (see emitExportWrappers) calls the grow helper, and the
+	// helpers are emitted before the wrappers are built.
+	if len(m.MemorySpace()) > 0 {
+		t.UseHelper(t.memoryGrowHelper())
+	}
 
 	// BulkExportPrefix with zero matches is almost always a typo;
 	// surface a warning so the caller can fix it instead of silently
@@ -644,7 +653,7 @@ func maxTagArity(m *wasm.Module) int {
 // otherwise. These two carry them across. Immutable globals are skipped — they
 // cannot have moved, and the fresh Module already has them right.
 func (t *translator) emitGlobalsSnapshot() ([]ast.Decl, error) {
-	if len(t.mod.Memories) == 0 {
+	if len(t.mod.MemorySpace()) == 0 {
 		return nil, nil // no memory, no image, nobody to snapshot for
 	}
 	type gl struct {
@@ -751,7 +760,7 @@ func mathImport(need bool) string {
 // (multi-package exports them), so the source is a template rather than a
 // fixed file. A module with no linear memory has nothing to share.
 func (t *translator) emitSharedImage(pkg string) (map[string][]byte, error) {
-	if len(t.mod.Memories) == 0 {
+	if len(t.mod.MemorySpace()) == 0 {
 		return nil, nil
 	}
 	saveGlobals := "saveGlobals"
@@ -773,7 +782,7 @@ func (t *translator) emitSharedImage(pkg string) (map[string][]byte, error) {
 		ReserveMax:     limitMax,
 		ReserveDefault: limitDefault,
 		ReserveFixed:   fixed,
-		InitialBytes:   t.mod.Memories[0].Limits.Min * 65536,
+		InitialBytes:   t.mod.MemorySpace()[0].Limits.Min * 65536,
 	})
 }
 
@@ -803,7 +812,7 @@ const memReserveDefault64 = 1 << 33
 // its reservations has that limit (fixed) and its accesses need no check.
 // A memory64 reservation is as large as its memory's ceiling asks.
 func (t *translator) memReserveShape() (limitMax, limitDefault uint64, fixed bool) {
-	if !t.mod.Memory64() || len(t.mod.Memories) == 0 {
+	if !t.mod.Memory64() || len(t.mod.MemorySpace()) == 0 {
 		return 1 << 32, 1 << 32, true
 	}
 	return memReserveMax64, memReserveDefault64, false
@@ -1574,7 +1583,7 @@ func (t *translator) simdBoundsMemOK() bool {
 		// address load widened MOVWU→MOVD.
 		return true
 	}
-	for _, mem := range t.mod.Memories {
+	for _, mem := range t.mod.MemorySpace() {
 		if uint64(mem.Limits.Min)*65536 > wasmMemHardCapBytes {
 			return false
 		}
@@ -1767,7 +1776,7 @@ func (t *translator) funcSignatureNamed(ft wasm.FuncType, withModuleParam, named
 func (t *translator) emitModuleStruct() ast.Decl {
 	var fields []*ast.Field
 
-	if len(t.mod.Memories) > 0 {
+	if len(t.mod.MemorySpace()) > 0 {
 		fields = append(fields, &ast.Field{
 			Names: []*ast.Ident{newID(t.fieldName("memory"))},
 			Type:  &ast.ArrayType{Elt: newID("byte")},
@@ -1852,7 +1861,7 @@ func (t *translator) emitModuleStruct() ast.Decl {
 	// out-of-band host access (accessMemory). Declared LAST so the
 	// memory/maxMem/M offsets the generated asm hardcodes (moduleMOffset)
 	// are unaffected.
-	if len(t.mod.Memories) > 0 {
+	if len(t.mod.MemorySpace()) > 0 {
 		// memMu/memSize/threads are pointers: a wasi-threads agent runs on
 		// a struct COPY of the Module (own globals, shared everything else),
 		// and this state must stay shared across the copies.
@@ -1997,7 +2006,7 @@ const (
 // initialized instance.
 func (t *translator) emitNewFuncs() []ast.Decl {
 	decls := t.emitNewFuncsMode(newAlloc)
-	if len(t.mod.Memories) > 0 {
+	if len(t.mod.MemorySpace()) > 0 {
 		decls = append(decls, t.initialMemoryBytesConst())
 		decls = append(decls, t.emitNewFuncsMode(newFromMemory)...)
 		decls = append(decls, t.emitNewFuncsMode(newFromSnapshot)...)
@@ -2019,7 +2028,7 @@ func (t *translator) initialMemoryBytesConst() ast.Decl {
 		Tok: token.CONST,
 		Specs: []ast.Spec{&ast.ValueSpec{
 			Names:  []*ast.Ident{newID("InitialMemoryBytes")},
-			Values: []ast.Expr{uintLit(t.mod.Memories[0].Limits.Min * 65536)},
+			Values: []ast.Expr{uintLit(t.mod.MemorySpace()[0].Limits.Min * 65536)},
 		}},
 	}
 }
@@ -2110,7 +2119,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 	// into spare capacity (a zero-copy reslice) instead of reallocating and
 	// copying the whole linear memory. NewWithWASI delegates with a default
 	// headroom. See the memory-init block below for why this matters.
-	emitReserve := emitNativeWASIWrapper && len(t.mod.Memories) > 0
+	emitReserve := emitNativeWASIWrapper && len(t.mod.MemorySpace()) > 0
 	if emitReserve {
 		primaryName = "NewWithWASIReserve"
 	}
@@ -2169,8 +2178,8 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 	var defaultReserveCap uint64
 
 	// Memory init.
-	if len(t.mod.Memories) > 0 {
-		mem := t.mod.Memories[0]
+	if len(t.mod.MemorySpace()) > 0 {
+		mem := t.mod.MemorySpace()[0]
 		// wasm32 caps linear memory at 65536 pages × 64 KiB = 4 GiB;
 		// a memory64's declared minimum is capped by the mem64 hard
 		// cap instead. A malformed module that declares a larger Min
@@ -2804,7 +2813,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 			}})
 		}
 	}
-	if mode == newAlloc && len(t.mod.Memories) > 0 {
+	if mode == newAlloc && len(t.mod.MemorySpace()) > 0 {
 		t.elemInitChunks = append(t.elemInitChunks, t.installDataSegmentsFunc(installCalls))
 	}
 
@@ -3071,7 +3080,7 @@ func (t *translator) emitOneDefinedFunction(funcIdx uint32) ([]ast.Decl, error) 
 // imported one. Memory-optimization passes that assume single-writer
 // semantics must be skipped for such modules.
 func (t *translator) memoryIsShared() bool {
-	for _, m := range t.mod.Memories {
+	for _, m := range t.mod.MemorySpace() {
 		if m.Limits.Shared {
 			return true
 		}
@@ -3444,7 +3453,7 @@ func (t *translator) emitShardedElementInit(initBody *ast.BlockStmt, defsEmitted
 // memReserved is a constant: a build whose memory is no reservation
 // compiles the statement away. Nothing for a module without memory.
 func (t *translator) guestEntryGuard() []ast.Stmt {
-	if len(t.mod.Memories) == 0 {
+	if len(t.mod.MemorySpace()) == 0 {
 		return nil
 	}
 	return []ast.Stmt{&ast.IfStmt{
@@ -3504,7 +3513,7 @@ func (t *translator) buildSafeInvokeBody(callExpr ast.Expr) []ast.Stmt {
 		Rhs: []ast.Expr{&ast.CallExpr{Fun: newID("recover")}},
 	})
 	ifBody := &ast.BlockStmt{}
-	if len(t.mod.Memories) > 0 {
+	if len(t.mod.MemorySpace()) > 0 {
 		ifBody.List = append(ifBody.List, &ast.AssignStmt{
 			Tok: token.ASSIGN,
 			Lhs: []ast.Expr{newID("r")},
@@ -3628,7 +3637,22 @@ func (t *translator) emitExportWrappers() ([]ast.Decl, error) {
 	var out []ast.Decl
 	var wexports []wexpEntry
 	emittedMethods := map[string]string{} // mangledName -> originating export name
+	var entryExports map[string]bool
+	if t.opts.EntryExports != nil {
+		entryExports = make(map[string]bool, len(t.opts.EntryExports))
+		for _, name := range t.opts.EntryExports {
+			entryExports[name] = true
+		}
+	}
 	for _, exp := range t.mod.Exports {
+		if exp.Kind == wasm.ExportGlobal && entryExports[exp.Name] {
+			decl, err := t.emitGlobalExportAccessor(exp, emittedMethods)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, decl)
+			continue
+		}
 		if exp.Kind != wasm.ExportFunc {
 			continue
 		}
@@ -3640,6 +3664,15 @@ func (t *translator) emitExportWrappers() ([]ast.Decl, error) {
 		}
 		if svc, mt, ok := parseBulkExportName(exp.Name, t.opts.BulkExportPrefix); ok {
 			wexports = append(wexports, wexpEntry{svc: svc, mt: mt, funcIndex: exp.Index})
+			continue
+		}
+		// With an explicit entry-export list, only the listed exports
+		// are callable from the host: an export that merely survived
+		// dead-function elimination (through the table or a call) gets
+		// no wrapper. A module that exports every symbol (one linked
+		// with --export-all, for one) would otherwise emit thousands of
+		// unused wrappers, and distinct symbols may mangle to one name.
+		if entryExports != nil && !entryExports[exp.Name] {
 			continue
 		}
 		ft := t.mod.FuncTypeOf(exp.Index)
@@ -3721,7 +3754,7 @@ func (t *translator) emitExportWrappers() ([]ast.Decl, error) {
 
 	// Also emit Memory() — method in single-pkg mode, free function in
 	// multi-pkg mode (Module lives in `base`, can't add methods from main).
-	if len(t.mod.Memories) > 0 {
+	if len(t.mod.MemorySpace()) > 0 {
 		var recv *ast.FieldList
 		params := &ast.FieldList{}
 		if t.multiPackage {
@@ -3754,9 +3787,92 @@ func (t *translator) emitExportWrappers() ([]ast.Decl, error) {
 				}},
 			}},
 		})
+
+		for _, name := range []string{"Memory", "GrowMemory"} {
+			if export, taken := emittedMethods[name]; taken {
+				return nil, fmt.Errorf("wasm2go: export %q mangles to %q, the name of the memory accessor; rename it in the wasm or leave it out of the entry exports", export, name)
+			}
+		}
+		pagesType := "int32"
+		if t.mod.Memory64() {
+			pagesType = "int64"
+		}
+		growParams := &ast.FieldList{List: append(append([]*ast.Field{}, params.List...), &ast.Field{
+			Names: []*ast.Ident{newID("pages")},
+			Type:  newID(pagesType),
+		})}
+		out = append(out, &ast.FuncDecl{
+			Doc: &ast.CommentGroup{List: []*ast.Comment{
+				{Text: "// GrowMemory grows the module's linear memory by pages wasm pages (64 KiB"},
+				{Text: "// each), as memory.grow does when the guest executes it, and returns the"},
+				{Text: "// previous size in pages, or -1 when the memory cannot grow that far. It is"},
+				{Text: "// the embedder's side of memory.grow: a module that imports its memory is"},
+				{Text: "// given its size this way before it runs. It must not be called while"},
+				{Text: "// guest code runs on another goroutine, unless the memory is shared."},
+			}},
+			Recv: recv,
+			Name: newID("GrowMemory"),
+			Type: &ast.FuncType{
+				Params:  growParams,
+				Results: &ast.FieldList{List: []*ast.Field{{Type: newID(pagesType)}}},
+			},
+			Body: &ast.BlockStmt{List: []ast.Stmt{
+				&ast.ReturnStmt{Results: []ast.Expr{&ast.CallExpr{
+					Fun:  t.helperRef(t.memoryGrowHelper()),
+					Args: []ast.Expr{newID("m"), newID("pages")},
+				}}},
+			}},
+		})
 	}
 
 	return out, nil
+}
+
+// emitGlobalExportAccessor builds the accessor of an exported global that
+// the entry-export list names: a function named like an export wrapper
+// that returns the global's current value. A linker exports a data
+// symbol as a global holding its address, which is how an embedder finds
+// the words it shares with the module. Without an entry-export list no
+// global gets an accessor.
+func (t *translator) emitGlobalExportAccessor(exp wasm.Export, emittedMethods map[string]string) (ast.Decl, error) {
+	if exp.Index < t.mod.NumImportedGlobals {
+		return nil, fmt.Errorf("wasm2go: entry export %q is an imported global, which is not supported", exp.Name)
+	}
+	name := ExportMethodName(exp.Name)
+	if prev, dup := emittedMethods[name]; dup {
+		return nil, fmt.Errorf("wasm2go: exports %q and %q both mangle to method name %q; rename one in the wasm to avoid the collision",
+			prev, exp.Name, name)
+	}
+	emittedMethods[name] = exp.Name
+	global := t.mod.Globals[exp.Index-t.mod.NumImportedGlobals]
+	params := &ast.FieldList{}
+	var recv *ast.FieldList
+	receiver := &ast.Field{Names: []*ast.Ident{newID("m")}, Type: t.moduleType()}
+	if t.multiPackage {
+		params.List = append(params.List, receiver)
+	} else {
+		recv = &ast.FieldList{List: []*ast.Field{receiver}}
+	}
+	return &ast.FuncDecl{
+		Recv: recv,
+		Name: newID(name),
+		Type: &ast.FuncType{
+			Params:  params,
+			Results: &ast.FieldList{List: []*ast.Field{{Type: goTypeOf(global.Type.Type)}}},
+		},
+		Body: &ast.BlockStmt{List: []ast.Stmt{&ast.ReturnStmt{Results: []ast.Expr{
+			&ast.SelectorExpr{X: newID("m"), Sel: newID(t.fieldName(fmt.Sprintf("g%d", exp.Index)))},
+		}}}},
+	}, nil
+}
+
+// memoryGrowHelper names the helper memory.grow lowers to for the module's
+// memory.
+func (t *translator) memoryGrowHelper() string {
+	if t.mod.Memory64() {
+		return "memoryGrow64"
+	}
+	return "memoryGrow"
 }
 
 // helpersSrc is the embedded helpers.go source.
@@ -3920,7 +4036,7 @@ func (t *translator) emitHelpers() ([]ast.Decl, error) {
 	// spinAgents is shared between threadLaunch (any memory-bearing module
 	// carries the threads helpers) and spinRelax: the live spawned-agent
 	// gauge the guard compares with GOMAXPROCS.
-	if t.helpers["spinRelax"] || len(t.mod.Memories) > 0 {
+	if t.helpers["spinRelax"] || len(t.mod.MemorySpace()) > 0 {
 		out = append(out, &ast.GenDecl{
 			Tok: token.VAR,
 			Specs: []ast.Spec{&ast.ValueSpec{
@@ -3944,7 +4060,7 @@ func (t *translator) emitHelpers() ([]ast.Decl, error) {
 	// embeds threadPool (memSize/memShared/threads are declared together), and
 	// threadSpawn asserts the module against wasiThreadStarter. Both are
 	// zero-cost when the guest never spawns.
-	if len(t.mod.Memories) > 0 {
+	if len(t.mod.MemorySpace()) > 0 {
 		for _, decl := range t.helpersFile.Decls {
 			gd, ok := decl.(*ast.GenDecl)
 			if !ok || gd.Tok != token.TYPE {

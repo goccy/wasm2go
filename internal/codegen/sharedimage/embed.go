@@ -47,6 +47,12 @@ var reserveOnTmpl string
 //go:embed memreserve_off.go.txt
 var reserveOffTmpl string
 
+//go:embed memreserve_race.go.txt
+var reserveRaceTmpl string
+
+//go:embed memreserve_norace.go.txt
+var reserveNoRaceTmpl string
+
 // Names are the identifiers the emitting package supplies.
 type Names struct {
 	Pkg     string // package clause of the generated files
@@ -111,6 +117,8 @@ func Files(n Names) (map[string][]byte, error) {
 		"memreserve.go":         reserveTmpl,
 		"memreserve_on.go":      reserveOnTmpl,
 		"memreserve_off.go":     reserveOffTmpl,
+		"memreserve_race.go":    reserveRaceTmpl,
+		"memreserve_norace.go":  reserveNoRaceTmpl,
 	} {
 		t, err := template.New(name).Parse(src)
 		if err != nil {

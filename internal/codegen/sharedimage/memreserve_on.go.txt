@@ -95,8 +95,7 @@ func memReserve(ceiling uint64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	mem, err := syscall.Mmap(-1, 0, length, syscall.PROT_NONE,
-		syscall.MAP_PRIVATE|syscall.MAP_ANON|mapNoReserve)
+	mem, err := memMap(length)
 	if err != nil {
 		return nil, fmt.Errorf("wasm2go: reserving %d bytes of address space for a linear memory: %w", length, err)
 	}
@@ -205,6 +204,24 @@ func memOwn(m *{{.Module}}, mem []byte) {
 		memUnregister(r.mem)
 		_ = syscall.Munmap(r.mem)
 	})
+}
+
+// memRelease unmaps the reservation the instance owns now, instead of
+// when the garbage collector finds the instance unreachable: a
+// reservation is address space, of which a process that makes instances
+// faster than it collects them runs out. The caller vouches that nothing
+// runs the instance's code or touches its memory any more; the instance
+// is left without a memory.
+func memRelease(m *{{.Module}}) {
+	own := m.{{.MemRes}}
+	if own == nil {
+		return
+	}
+	runtime.SetFinalizer(own, nil)
+	m.{{.MemRes}} = nil
+	m.{{.Memory}} = nil
+	memUnregister(own.mem)
+	_ = syscall.Munmap(own.mem)
 }
 
 // touchedOwnPages returns the pages of src, the head of m's memory, that
@@ -319,6 +336,8 @@ func MemFaultTrap(m *{{.Module}}, r any) any { return memFaultTrap(m, r) }
 func MemAlloc(m *{{.Module}}, length, accessible, capacity, ceiling uint64) []byte {
 	return memAlloc(m, length, accessible, capacity, ceiling)
 }
+
+func MemRelease(m *{{.Module}}) { memRelease(m) }
 
 func MemAdopt(m *{{.Module}}, memory []byte, memSize uint64, shared bool) ([]byte, uint64) {
 	return memAdopt(m, memory, memSize, shared)

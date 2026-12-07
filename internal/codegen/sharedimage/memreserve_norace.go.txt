@@ -1,0 +1,12 @@
+//go:build ({{.Reserved}}) && !race
+
+package {{.Pkg}}
+
+import "syscall"
+
+// memMap maps length bytes of inaccessible address space, wherever the
+// kernel puts it (memreserve_race.go: the race detector cares where).
+func memMap(length int) ([]byte, error) {
+	return syscall.Mmap(-1, 0, length, syscall.PROT_NONE,
+		syscall.MAP_PRIVATE|syscall.MAP_ANON|mapNoReserve)
+}

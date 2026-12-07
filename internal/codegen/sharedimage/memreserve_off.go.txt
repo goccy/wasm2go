@@ -70,6 +70,10 @@ func MemLeave(m *{{.Module}}, prev bool) {}
 
 func MemFaultTrap(m *{{.Module}}, r any) any { return r }
 
+// MemRelease has nothing to give back: without a reservation the memory
+// is a Go allocation, which the garbage collector frees.
+func MemRelease(m *{{.Module}}) {}
+
 func MemAlloc(m *{{.Module}}, length, accessible, capacity, ceiling uint64) []byte {
 	return memAlloc(m, length, accessible, capacity, ceiling)
 }

@@ -131,10 +131,10 @@ func (em *ssaEmitter) memLimitExpr() ast.Expr {
 // memMinBytes is the memory's declared minimum in bytes: memory.size is
 // never below it.
 func (em *ssaEmitter) memMinBytes() uint64 {
-	if em.t == nil || len(em.t.mod.Memories) == 0 {
+	if em.t == nil || len(em.t.mod.MemorySpace()) == 0 {
 		return 0
 	}
-	return em.t.mod.Memories[0].Limits.Min * 65536
+	return em.t.mod.MemorySpace()[0].Limits.Min * 65536
 }
 
 // memResLocal is the name of the per-function copy of the reservation's

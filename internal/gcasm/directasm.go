@@ -54,7 +54,7 @@ func emitDirectAsmBody(mod *wasm.Module, name string, df DirectAsmFn, archName s
 		fmt.Fprintf(os.Stderr, "wasm2go: direct-asm (%s): %s falls back: memory64 accesses need bounds checks\n", archName, name)
 		return "", false
 	}
-	if len(mod.Memories) > 0 && (modOffs == nil || modOffs.M != asmgen.ModuleMOffset) {
+	if len(mod.MemorySpace()) > 0 && (modOffs == nil || modOffs.M != asmgen.ModuleMOffset) {
 		fmt.Fprintf(os.Stderr, "wasm2go: direct-asm (%s): %s falls back: Module layout unverified (probe %v)\n",
 			archName, name, modOffs)
 		return "", false

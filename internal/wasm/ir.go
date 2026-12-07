@@ -70,6 +70,21 @@ func (m *Module) Memory64() bool {
 	return false
 }
 
+// MemorySpace returns the module's memory index space: the imported
+// memories in import order, then the defined ones. An imported memory
+// is backed by the embedder (the generated constructors take or
+// allocate it), and the translated code addresses it exactly like a
+// defined one.
+func (m *Module) MemorySpace() []MemoryType {
+	var out []MemoryType
+	for _, imp := range m.Imports {
+		if imp.Kind == ImportMemory {
+			out = append(out, imp.Memory)
+		}
+	}
+	return append(out, m.Memories...)
+}
+
 // MemoryType describes a memory.
 type MemoryType struct {
 	Limits Limits
