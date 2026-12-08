@@ -178,6 +178,7 @@ func (f swapRootFS) Lstat(name string) (os.FileInfo, error) {
 // "/", which follows the link whatever O_NOFOLLOW says, goes through
 // os.Root, also when the name became such a link after the guest looked.
 func TestWasi_HostFSOpenWithoutFollowingStaysInTheRoot(t *testing.T) {
+	requireRootRefusesTrailingSlashOut(t)
 	dir, outside := t.TempDir(), t.TempDir()
 	if err := os.Mkdir(filepath.Join(dir, "d"), 0o755); err != nil {
 		t.Fatal(err)

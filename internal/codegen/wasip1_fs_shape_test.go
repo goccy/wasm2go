@@ -359,6 +359,7 @@ func TestWasi_MemFSHasNoOwners(t *testing.T) {
 // a HostFS of a directory is refused, and the directory outside keeps its
 // times.
 func TestWasi_LchtimesOfALinkOutWithASlash(t *testing.T) {
+	requireRootRefusesTrailingSlashOut(t)
 	dir, outside := t.TempDir(), t.TempDir()
 	if err := os.Symlink(outside, filepath.Join(dir, "dl")); err != nil {
 		t.Fatal(err)
