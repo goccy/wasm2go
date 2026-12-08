@@ -71,13 +71,10 @@ type Names struct {
 	// the module's other packages call (multi-package output).
 	Exported bool
 	// The shape of a linear memory's reservation (see memreserve.go.txt):
-	// it runs ReserveGuard bytes past its limit; the limit is at most
-	// ReserveMax, ReserveDefault for a memory given no ceiling, and always
-	// ReserveMax when ReserveFixed.
-	ReserveGuard   uint64
-	ReserveMax     uint64
-	ReserveDefault uint64
-	ReserveFixed   bool
+	// every one holds a memory of up to ReserveLimit bytes and runs
+	// ReserveGuard bytes past it.
+	ReserveGuard uint64
+	ReserveLimit uint64
 
 	// InitialBytes is the module's declared initial linear-memory size
 	// (its InitialMemoryBytes).

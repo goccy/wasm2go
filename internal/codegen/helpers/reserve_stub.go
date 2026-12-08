@@ -10,14 +10,12 @@ const memReserved = false
 
 const (
 	memReserveGuard = 1<<32 + 1<<16
-	memReserveMax   = 1 << 47
+	memReserveLimit = 1 << 32
 )
 
 type memReservation struct{}
 
 func memProtect(mem []byte, from, to uint64, rw bool) error { return nil }
-
-func memOpen(m *Module, accessible, ceiling uint64) ([]byte, error) { return nil, nil }
 
 func memEnter() bool { return false }
 

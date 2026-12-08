@@ -16,8 +16,9 @@ import (
 //
 // Where memory is a reservation (memReserved; 64-bit unix), the pages at
 // and past memory.size are inaccessible and the reservation runs
-// memReserveGuard bytes past its limit, the largest size the memory in it
-// may have (see memreserve_on.go). An access that lands past memory.size
+// memReserveGuard bytes past its limit, the largest size the memory may
+// have: the same for every reservation of the module, memReserveLimit (see
+// memreserve_on.go). An access that lands past memory.size
 // faults, and the entry into guest code turns the fault into the trap
 // (guestEntryGuard). The code only has to keep every access inside the
 // reservation:
@@ -26,16 +27,14 @@ import (
 //     address is a u32 address plus a u32 offset computed without
 //     wrapping (memEA32, see memOffsetExpr), so it and the access's width
 //     stay below 2^33 + 16, inside the reservation.
-//   - memory64: `if uint64(base) >= mRes { goto trapMem }`, a comparison
-//     and a branch. mRes is the limit, a function-level local read from
-//     the memory slice's capacity where mBase is read and refreshed where
-//     mBase is (memory.grow may move a memory to a larger reservation).
-//     The address is then below the limit, and its static offset plus
-//     width at most memReserveGuard keeps the access inside; a larger one
-//     compares the address with the reservation's end less offset and
-//     width instead. A constant address needs no test unless its access
-//     ends past where every reservation ends (the declared minimum plus
-//     the guard). In a loop, an access whose address advances by a
+//   - memory64: `if uint64(base) >= limit { goto trapMem }`, a comparison
+//     with a constant (the translator's memReserveLimit: the memory's
+//     declared maximum, or Options.Memory64Max) and a branch. The address
+//     is then below the limit, and its static offset plus width at most
+//     memReserveGuard keeps the access inside; a larger one compares the
+//     address with the reservation's end less offset and width instead. A
+//     constant address needs no test unless its access ends past where
+//     the reservation ends, and then always traps. In a loop, an access whose address advances by a
 //     constant each iteration leaves its test to the edges that enter the
 //     loop, and the guard pages catch the later iterations (see "Loop
 //     entry checks" in emit_memloop.go).
@@ -140,39 +139,11 @@ func (em *ssaEmitter) memMinBytes() uint64 {
 	return em.t.mod.MemorySpace()[0].Limits.Min * 65536
 }
 
-// memResLocal is the name of the per-function copy of the reservation's
-// limit the memory64 reservation checks compare with. Like mBase, it
-// cannot collide with generated value names.
-const memResLocal = "mRes"
-
-// memResHoisted reports whether the function keeps the limit in mRes: a
-// memory64 function that keeps mLim (a shared memory's limit never
-// changes, but its checks read the field like its size).
-func (em *ssaEmitter) memResHoisted() bool { return em.mem64 && em.memLimHoisted() }
-
-// memResRead is `uint64(cap(m.memory)) - memReserveGuard`: the limit of
-// the reservation the memory heads (see memreserve_on.go), read back from
-// the slice every constructor and memory.grow give the reservation's
-// length as capacity.
-func (em *ssaEmitter) memResRead() ast.Expr {
-	return &ast.BinaryExpr{
-		X: &ast.CallExpr{Fun: newID("uint64"), Args: []ast.Expr{
-			&ast.CallExpr{Fun: newID("cap"), Args: []ast.Expr{em.fieldRef("memory")}},
-		}},
-		Op: token.SUB,
-		// A literal: the _consts detour (memConstExpr) serves addressing
-		// immediates, and this is a subtraction.
-		Y: uintLit(memReserveGuard),
-	}
-}
-
-// memResExpr is the reservation's limit at a reservation check.
-func (em *ssaEmitter) memResExpr() ast.Expr {
-	if em.memResHoisted() {
-		return newID(memResLocal)
-	}
-	return em.memResRead()
-}
+// memResExpr is the reservation's limit at a reservation check: the
+// constant every reservation of the module has (memReserveLimit), a
+// literal rather than memConstExpr's _consts detour, which serves
+// addressing immediates.
+func (em *ssaEmitter) memResExpr() ast.Expr { return uintLit(em.t.memReserveLimit()) }
 
 // memElemSize is the byte width of a load/store element type.
 func memElemSize(elemType string) uint64 {
@@ -321,20 +292,16 @@ func (em *ssaEmitter) memReservedGuard(v *ssa.Value, size, off uint64, plan memP
 	}
 	k := off + size
 	minBytes := em.memMinBytes()
+	limit := em.t.memReserveLimit()
 	if c, ok := memConstAddr(v.Args[0]); ok {
 		ea := c + off
 		end := ea + size
-		switch {
-		case ea < c || end < ea:
+		if ea < c || end < ea || end > limit+memReserveGuard {
+			// Past every reservation's end: no memory gets there.
 			return []ast.Stmt{em.trapStmt("wasm_trap_mem_oob", newID("true"))}, nil
-		case end <= minBytes+memReserveGuard:
-			// Every reservation runs this far: its limit is at least
-			// memory.size, which is at least the declared minimum.
-			return nil, nil
 		}
-		return []ast.Stmt{em.trapStmt("wasm_trap_mem_oob", &ast.BinaryExpr{
-			X: em.memResExpr(), Op: token.LSS, Y: em.memConstExpr(end - memReserveGuard),
-		})}, nil
+		// Inside the reservation: the memory, or a page that faults.
+		return nil, nil
 	}
 	// A phi of constants whose access ends within the declared minimum is
 	// in bounds, and its address below every limit (memGuardCoverage
@@ -357,18 +324,12 @@ func (em *ssaEmitter) memReservedGuard(v *ssa.Value, size, off uint64, plan memP
 		oob = newID("true")
 	case k <= memReserveGuard:
 		oob = &ast.BinaryExpr{X: a, Op: token.GEQ, Y: em.memResExpr()}
+	case k-memReserveGuard > limit:
+		// No address keeps the access within the reservation.
+		oob = newID("true")
 	default:
 		// The access must end within the reservation: a+k <= limit+guard.
-		over := k - memReserveGuard
-		oob = &ast.BinaryExpr{
-			X:  &ast.BinaryExpr{X: em.memResExpr(), Op: token.LSS, Y: em.memConstExpr(over)},
-			Op: token.LOR,
-			Y: &ast.BinaryExpr{
-				X:  a,
-				Op: token.GTR,
-				Y:  &ast.BinaryExpr{X: em.memResExpr(), Op: token.SUB, Y: em.memConstExpr(over)},
-			},
-		}
+		oob = &ast.BinaryExpr{X: a, Op: token.GTR, Y: uintLit(limit - (k - memReserveGuard))}
 	}
 	return []ast.Stmt{em.trapStmt("wasm_trap_mem_oob", oob)}, nil
 }
@@ -568,11 +529,11 @@ const memGuardLookahead = 256
 // where this one's did not) this one is.
 //
 // Reservation checks (memory64). Every check of an access proves its
-// address root+lo_u below the reservation's limit (the comparison with
-// mRes, the comparison with the reservation's end, a phi of constants
+// address root+lo_u below the reservation's limit (the comparison with the
+// limit, the comparison with the reservation's end, a phi of constants
 // within the declared minimum, an exact check: memory.size never exceeds
-// the limit), and a limit only grows (memory.grow moves a memory to a
-// larger reservation, never a smaller one). An access on the same root
+// the limit), which every reservation of the module has and no memory
+// outgrows. An access on the same root
 // with lo_v ≥ lo_u is then root+lo_u moved up by lo_v-lo_u, whether or not
 // the sums wrapped, and stays inside the reservation when lo_v-lo_u plus
 // its offset and width is at most memReserveGuard.

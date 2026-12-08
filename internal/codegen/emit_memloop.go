@@ -39,10 +39,9 @@ import (
 //     is within limit + memReserveGuard, the end of the reservation. So
 //     every byte the access touches is either accessible or on an
 //     inaccessible page, and the fault on an inaccessible page is the trap
-//     the comparison would have raised. A limit only grows (memory.grow
-//     moves a memory to a larger reservation, never a smaller one), and
-//     memory never shrinks, so neither a call nor memory.grow in the
-//     loop breaks this.
+//     the comparison would have raised. The limit is a constant and
+//     memory never shrinks or moves, so neither a call nor memory.grow in
+//     the loop breaks this.
 //
 // The first iteration's comparison runs on the entry edge instead of at
 // v. That is unobservable when, entering h, control reaches v on every

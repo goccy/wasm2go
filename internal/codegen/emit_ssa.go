@@ -224,22 +224,6 @@ func (em *ssaEmitter) emitFuncBody(f *ssa.Func) (*ast.BlockStmt, error) {
 					Rhs: []ast.Expr{newID(memLimLocal)},
 				})
 		}
-		if em.memResHoisted() {
-			// The reservation checks' copy of the reservation's limit,
-			// read where mBase is (see "Bounds checks" in
-			// emit_memguard.go).
-			prologue = append(prologue,
-				&ast.AssignStmt{
-					Tok: token.DEFINE,
-					Lhs: []ast.Expr{newID(memResLocal)},
-					Rhs: []ast.Expr{em.memResRead()},
-				},
-				&ast.AssignStmt{
-					Tok: token.ASSIGN,
-					Lhs: []ast.Expr{newID("_")},
-					Rhs: []ast.Expr{newID(memResLocal)},
-				})
-		}
 		body.List = append(prologue, body.List...)
 	}
 	if prologue := em.stepsPrologue(); len(prologue) > 0 {
@@ -388,10 +372,9 @@ func opCanGrowMemory(op ssa.Op) bool {
 
 // maybeMemBaseRefresh appends `mBase = m.M` to stmts when the just-
 // emitted value can have grown (and therefore relocated) the linear
-// memory. No-op when the function has no hoisted base. The bounds
-// checks' mLim and mRes, where the function keeps them, are refreshed with
-// it: memory.grow moves memory.size, and may move the memory to a larger
-// reservation.
+// memory. No-op when the function has no hoisted base. The exact bounds
+// checks' mLim, where the function keeps it, is refreshed with it:
+// memory.grow moves memory.size.
 func (em *ssaEmitter) maybeMemBaseRefresh(stmts []ast.Stmt, v *ssa.Value) []ast.Stmt {
 	if !em.memBaseHoisted || !opCanGrowMemory(v.Op) {
 		return stmts
@@ -406,13 +389,6 @@ func (em *ssaEmitter) maybeMemBaseRefresh(stmts []ast.Stmt, v *ssa.Value) []ast.
 			Tok: token.ASSIGN,
 			Lhs: []ast.Expr{newID(memLimLocal)},
 			Rhs: []ast.Expr{em.memSizeRead()},
-		})
-	}
-	if em.memResHoisted() {
-		stmts = append(stmts, &ast.AssignStmt{
-			Tok: token.ASSIGN,
-			Lhs: []ast.Expr{newID(memResLocal)},
-			Rhs: []ast.Expr{em.memResRead()},
 		})
 	}
 	return stmts

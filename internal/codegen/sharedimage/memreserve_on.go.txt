@@ -17,17 +17,15 @@ import (
 // Every linear memory of the package lives at the head of a reservation of
 // its own: address space mapped at once, of which the first memory.size
 // bytes are readable and writable and every byte after them is inaccessible
-// (PROT_NONE). The reservation holds a memory of up to its limit — the
-// ceiling its memory was given in whole wasm pages, or memReserveDefault —
-// and runs memReserveGuard bytes past it. memory.grow opens the pages it
-// adds; a memory of the instance's own that outgrows the limit moves to a
-// larger reservation (memGrowReserved), and no memory ever shrinks.
+// (PROT_NONE). Every reservation holds a memory of up to the same limit,
+// memReserveLimit, and runs memReserveGuard bytes past it. memory.grow
+// opens the pages it adds, never past the limit; a memory never moves and
+// never shrinks.
 //
 // The generated code relies on that shape instead of comparing every access
 // with memory.size. A memory64 access first tests that its address is below
-// the limit (one comparison with a value the function reads once: the
-// memory slice's capacity less memReserveGuard), and every wasm32 address
-// is below its fixed 4 GiB limit by construction. The address plus the
+// the limit (one comparison with the constant memReserveLimit), and every
+// wasm32 address is below its 4 GiB limit by construction. The address plus the
 // access's static offset and width then lies inside the reservation, whose
 // tail past the limit is as long as the largest offset that test leaves to
 // it. So an access below memory.size reads and writes the memory, and any
@@ -51,7 +49,7 @@ const memReserved = true
 type memReservation struct {
 	mem []byte
 	// ceiling is how far a memory in it may grow: the ceiling it was
-	// asked for (memReserveDefault when none was), at most its limit.
+	// asked for, at most the limit (the limit when none was).
 	ceiling uint64
 }
 
@@ -61,25 +59,14 @@ type memReservation struct {
 // instance's memory in place.
 var memReservations sync.Map
 
-// memReservationLength is the length of the reservation for a memory of
-// the given ceiling (memReserveDefault for 0), and the ceiling as the
-// reservation keeps it. A ceiling past memReserveMax is refused, never
-// lowered — except a wasm32 memory's (memReserveFixed), which cannot pass
-// 4 GiB whatever it was given.
+// memReservationLength is the length of every reservation, and the ceiling
+// a memory of the given ceiling (none for 0) has in one: at most the limit,
+// which no memory passes whatever it was given.
 func memReservationLength(ceiling uint64) (int, uint64, error) {
-	if ceiling == 0 {
-		ceiling = memReserveDefault
+	if ceiling == 0 || ceiling > memReserveLimit {
+		ceiling = memReserveLimit
 	}
-	limit := uint64(memReserveMax)
-	if memReserveFixed {
-		ceiling = min(ceiling, limit)
-	} else {
-		if ceiling > memReserveMax {
-			return 0, 0, fmt.Errorf("wasm2go: a linear memory of up to %d bytes exceeds the %d bytes of address space one may reserve", ceiling, uint64(memReserveMax))
-		}
-		limit = (ceiling + 0xffff) &^ 0xffff // whole wasm pages
-	}
-	length := limit + memReserveGuard
+	length := uint64(memReserveLimit) + memReserveGuard
 	if length > math.MaxInt {
 		return 0, 0, fmt.Errorf("wasm2go: a reservation of %d bytes does not fit in this process's address space", length)
 	}
@@ -156,18 +143,12 @@ func memProtect(mem []byte, from, to uint64, rw bool) error {
 
 // memAlloc gives an instance memory of its own (memOpen), sliced length
 // bytes long: memory.size, or a shared memory's whole ceiling. The
-// reservation holds the memory up to the largest of ceiling (how far it is
-// expected to grow), capacity (the room the caller asked to keep for
-// growth) and memReserveDefault, or memReserveDefault when they ask for
-// more than may be reserved: a memory that is not shared moves to a larger
-// reservation when it outgrows its own (memGrowReserved). A shared memory
-// never moves: its reservation holds length, or the constructor fails.
+// reservation holds the memory up to the limit, whatever ceiling (how far
+// it is expected to grow) and capacity (the room the caller asked to keep
+// for growth) say: those size the Go allocation of a build whose memory is
+// no reservation (memreserve_off.go).
 func memAlloc(m *{{.Module}}, length, accessible, capacity, ceiling uint64) []byte {
-	ceiling = max(ceiling, capacity, memReserveDefault)
-	if ceiling > memReserveMax {
-		ceiling = memReserveDefault
-	}
-	mem, err := memOpen(m, accessible, max(ceiling, length))
+	mem, err := memOpen(m, accessible, memReserveLimit)
 	if err != nil {
 		panic(err)
 	}

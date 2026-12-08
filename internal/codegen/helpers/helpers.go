@@ -944,50 +944,21 @@ func memoryGrow(m *Module, n int32) int32 {
 }
 
 // memGrowReserved is memory.grow from cur to want bytes for a memory that
-// is the head of a reservation (memReserved, see memreserve_on.go). Within
-// the reservation's limit the pages it gains are opened in place before
-// memory.size says they are there, so no agent can see the new size and
-// fault on a page still closed; a shared memory's slice already spans its
-// ceiling, any other's grows with it. Past the limit, a memory of the
-// instance's own moves to a larger reservation of its own, as one on the Go
-// heap moves to a larger allocation (memoryGrow): for the ceiling the
-// instance has, or twice what it had while it has none. A shared memory
-// (other agents hold its address) or one the embedder mapped never moves.
-// It reports false when the memory may not grow that far or the pages
-// cannot be had.
+// is the head of a reservation (memReserved, see memreserve_on.go). The
+// pages it gains are opened in place before memory.size says they are
+// there, so no agent can see the new size and fault on a page still
+// closed; a shared memory's slice already spans its ceiling, any other's
+// grows with it. A memory never grows past the limit every reservation
+// has (memoryGrow and memoryGrow64 refuse it), so it never moves. It
+// reports false when the pages cannot be had.
 func memGrowReserved(m *Module, cur, want uint64) bool {
 	mem := m.memory[:cap(m.memory)]
-	if limit := uint64(len(mem)) - memReserveGuard; want <= limit {
-		if memProtect(mem, cur, want, true) != nil {
-			return false
-		}
-		if !m.memShared {
-			m.memory = mem[:want]
-		}
-		m.memSize.Store(want)
-		return true
-	}
-	if m.memShared || m.memRes == nil {
+	if memProtect(mem, cur, want, true) != nil {
 		return false
 	}
-	ceiling := m.maxMem
-	if ceiling == 0 {
-		ceiling = max(want, 2*(uint64(len(mem))-memReserveGuard))
+	if !m.memShared {
+		m.memory = mem[:want]
 	}
-	if ceiling > memReserveMax {
-		ceiling = max(want, memReserveMax)
-	}
-	old := m.memRes
-	grown, err := memOpen(m, want, ceiling)
-	if err != nil {
-		return false
-	}
-	copy(grown, m.memory[:cur])
-	// The old reservation is unmapped once nothing refers to it
-	// (memOwn); the copy above was its last use.
-	runtime.KeepAlive(old)
-	m.memory = grown[:want]
-	m.M = unsafe.Pointer(unsafe.SliceData(m.memory))
 	m.memSize.Store(want)
 	return true
 }
@@ -3305,7 +3276,9 @@ func memoryGrow64(m *Module, n int64) int64 {
 		return -1
 	}
 	want := cur + uint64(n)*65536
-	if want < cur || want > mem64HardCap() {
+	if want < cur || want > mem64HardCap() || want > memReserveLimit {
+		// memReserveLimit: the most the memory may grow to, in every
+		// build (see memreserve.go).
 		return -1
 	}
 	if m.maxMem != 0 && want > m.maxMem {
@@ -3343,6 +3316,9 @@ func memoryGrow64(m *Module, n int64) int64 {
 	}
 	if newCap > mem64HardCap() {
 		newCap = mem64HardCap()
+	}
+	if newCap > memReserveLimit {
+		newCap = memReserveLimit
 	}
 	grown := make([]byte, want, newCap)
 	copy(grown, m.memory)

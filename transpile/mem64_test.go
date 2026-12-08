@@ -135,9 +135,10 @@ func TestMem64Semantics(t *testing.T) {
 }
 
 // TestMem64BeyondFourGiB proves the point of memory64: grow the linear
-// memory past wasm32's 4 GiB ceiling and read/write above it. The test
-// allocates ~4.1 GiB, so it is skipped in -short runs (CI included
-// only on beefy runners).
+// memory past wasm32's 4 GiB ceiling and read/write above it. The module
+// declares no maximum, so Memory64Max raises its limit past the 4 GiB
+// default. The test allocates ~4.1 GiB, so it is skipped in -short runs
+// (CI included only on beefy runners).
 func TestMem64BeyondFourGiB(t *testing.T) {
 	if testing.Short() {
 		t.Skip("allocates >4GiB; skipped in -short")
@@ -145,10 +146,10 @@ func TestMem64BeyondFourGiB(t *testing.T) {
 	// 2 initial pages; +65536 pages lands at 4 GiB + 128 KiB, so the
 	// address 1<<32 is in bounds — one byte past everything wasm32
 	// can ever express.
-	dir := buildMem64(t, "cg_mem64big.wasm", `	m := pkg.New()
+	dir := buildMem64With(t, "cg_mem64big.wasm", `	m := pkg.New()
 	fmt.Println(m.Grow(65536))
 	fmt.Println(m.Rw(1<<32, 424242))
-`)
+`, transpile.Options{Memory64Max: 8 << 30})
 	got := runMem64(t, dir)
 	lines := strings.Split(got, "\n")
 	if len(lines) != 2 {

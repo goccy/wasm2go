@@ -16,9 +16,9 @@ import (
 // on its own, and the parent's stays as it was), and on goroutines that
 // fault concurrently, each in its own instance. The goroutine's
 // panic-on-fault setting is restored once guest code returns. A memory64
-// memory with no ceiling grows past its 8 GiB reservation by moving to a
-// larger one, contents and bounds intact (reservation builds only: a Go
-// allocation of 8 GiB is no test fixture). With
+// memory that declares no maximum grows to its 4 GiB limit and no further,
+// contents and bounds intact (reservation builds only: a Go allocation of
+// 4 GiB is no test fixture). With
 // GOFLAGS=-tags=wasm2go_boundschecks, the same program runs the
 // comparison form. Both backends, wasm32 and memory64.
 func TestMemoryFaultsTrap(t *testing.T) {
@@ -41,7 +41,7 @@ func TestMemoryFaultsTrap(t *testing.T) {
 				got := runMem64(t, buildMem64Main(t, mod.fixture, main, tc.opts))
 				want := memFaultWant
 				if mod.name == "memory64" && testReserved {
-					want += memFaultMoveWant
+					want += memFaultLimitWant
 				}
 				diffLines(t, got, strings.TrimSpace(want))
 			})
@@ -50,8 +50,8 @@ func TestMemoryFaultsTrap(t *testing.T) {
 }
 
 // memFaultMain drives cg_mem32_bounds or cg_mem64_fault; %s is the Go
-// type of the guest's addresses, %v whether to grow a memory64 memory
-// past its reservation.
+// type of the guest's addresses, %v whether to grow a memory64 memory to
+// its limit.
 const memFaultMain = `package main
 
 import (
@@ -66,7 +66,7 @@ type addr = %s
 
 const page = 65536
 
-const moveTest = %v
+const limitTest = %v
 
 const oob = "wasm: memory access out of bounds"
 
@@ -133,11 +133,13 @@ func main() {
 	wg.Wait()
 	fmt.Println("concurrent loads/traps:", results)
 
-	if moveTest {
+	if limitTest {
 		n := pkg.New()
 		n.Store64(64, 99)
-		fmt.Println("grows past 8 GiB from", n.Grow(1<<17))
+		fmt.Println("grows to 4 GiB from", n.Grow(1<<16-1))
+		fmt.Println("grows past 4 GiB:", n.Grow(1))
 		e := addr(n.Size()) * page
+		fmt.Println("size:", n.Size())
 		fmt.Println("keeps its contents:", n.Load64(64))
 		n.Store64(e-8, 5)
 		fmt.Println("load64 at the end:", n.Load64(e-8))
@@ -163,9 +165,11 @@ var memFaultWant = "load64 end-8: 7\n" +
 	"parent load8 end: " + strings.TrimPrefix(oob, "trap ") + "\n" +
 	"concurrent loads/traps: [1000/1000 1000/1000 1000/1000 1000/1000 1000/1000 1000/1000 1000/1000 1000/1000]\n"
 
-// memFaultMoveWant follows memFaultWant where the memory64 memory grows
-// past its reservation.
-var memFaultMoveWant = "grows past 8 GiB from 1\n" +
+// memFaultLimitWant follows memFaultWant where the memory64 memory grows
+// to its limit.
+var memFaultLimitWant = "grows to 4 GiB from 1\n" +
+	"grows past 4 GiB: -1\n" +
+	"size: 65536\n" +
 	"keeps its contents: 99\n" +
 	"load64 at the end: 5\n" +
 	"load8 past the end: " + strings.TrimPrefix(oob, "trap ") + "\n"

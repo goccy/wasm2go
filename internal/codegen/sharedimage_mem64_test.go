@@ -15,8 +15,9 @@ import (
 // past 4 GiB in place: in memory of an instance's own (AnonymousMemory), in
 // the memory of a fork of such an instance (ForkMemory), and on an image
 // built in place on a memory already past 4 GiB, whose data segments end
-// above 2^32 (DataEnd). Every mapping holds a memory of up to 8 GiB (where
-// linear memory is a reservation it runs a guard region past that) and
+// above 2^32 (DataEnd). The module declares no maximum, and Memory64Max
+// sets its limit to 8 GiB: every mapping holds a memory of up to that much
+// (where linear memory is a reservation it runs a guard region past it) and
 // only a few of its pages are ever touched, so the process stays small; a
 // host that cannot map 8 GiB skips the test.
 func TestSharedImageMem64MappingsAboveFourGiB(t *testing.T) {
@@ -29,7 +30,7 @@ func TestSharedImageMem64MappingsAboveFourGiB(t *testing.T) {
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer
-	res, err := codegen.Translate(&buf, parsed, codegen.Options{Package: "pkg", OutputImportPath: "gentest/pkg"})
+	res, err := codegen.Translate(&buf, parsed, codegen.Options{Package: "pkg", OutputImportPath: "gentest/pkg", Memory64Max: 8 << 30})
 	if err != nil {
 		t.Fatal(err)
 	}

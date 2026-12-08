@@ -127,6 +127,14 @@ type Options struct {
 	// FuseLoops, whose loops are emitted without the Go code that takes
 	// the steps; a function an AsmOverrides body replaces takes none.
 	StepBudget bool
+	// Memory64Max is the most bytes a memory64 linear memory that declares
+	// no maximum may grow to; 0 is 4 GiB. Rounded up to whole wasm pages.
+	// A memory64 memory lives at the head of a reservation of address
+	// space as long as its limit (this, or its declared maximum) plus a
+	// guard region, and the generated code compares its addresses with
+	// the limit as a constant; memory.grow past it fails. A memory whose
+	// declared minimum exceeds its limit is not translated.
+	Memory64Max uint64
 	// KeepDeadFuncs disables whole-function dead-code elimination.
 	// Useful for diffing / debugging.
 	KeepDeadFuncs bool
@@ -326,6 +334,9 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 		helpers:      map[string]bool{},
 		sidecars:     map[string][]byte{},
 		multiPackage: autoMultiPackage,
+	}
+	if _, err := memory64Limit(m, opts); err != nil {
+		return Result{}, err
 	}
 	if opts.StepBudget && (len(opts.DirectAsmFuncs) > 0 || opts.FuseLoops) {
 		return Result{}, fmt.Errorf("wasm2go: StepBudget cannot be combined with DirectAsmFuncs or FuseLoops: their loops are emitted without the code that takes the steps")
@@ -785,22 +796,19 @@ func (t *translator) emitSharedImage(pkg string) (map[string][]byte, error) {
 	if t.multiPackage {
 		saveGlobals = "SaveGlobals"
 	}
-	limitMax, limitDefault, fixed := t.memReserveShape()
 	return sharedimage.Files(sharedimage.Names{
-		Pkg:            pkg,
-		Module:         "Module",
-		Memory:         t.fieldName("memory"),
-		MemMu:          t.fieldName("memMu"),
-		MemSize:        t.fieldName("memSize"),
-		DataEnd:        t.fieldName("dataEnd"),
-		MemRes:         t.fieldName("memRes"),
-		SaveGlobals:    saveGlobals,
-		Exported:       t.multiPackage,
-		ReserveGuard:   memReserveGuard,
-		ReserveMax:     limitMax,
-		ReserveDefault: limitDefault,
-		ReserveFixed:   fixed,
-		InitialBytes:   t.mod.MemorySpace()[0].Limits.Min * 65536,
+		Pkg:          pkg,
+		Module:       "Module",
+		Memory:       t.fieldName("memory"),
+		MemMu:        t.fieldName("memMu"),
+		MemSize:      t.fieldName("memSize"),
+		DataEnd:      t.fieldName("dataEnd"),
+		MemRes:       t.fieldName("memRes"),
+		SaveGlobals:  saveGlobals,
+		Exported:     t.multiPackage,
+		ReserveGuard: memReserveGuard,
+		ReserveLimit: t.memReserveLimit(),
+		InitialBytes: t.mod.MemorySpace()[0].Limits.Min * 65536,
 	})
 }
 
@@ -818,22 +826,48 @@ const memReserveGuard = 1<<32 + 1<<16
 // a request the host cannot place fails when it is mapped).
 const memReserveMax64 = 1 << 47
 
-// memReserveDefault64 is the limit of a memory64 reservation for a memory
-// nobody gave a ceiling (the allocating constructors' without a declared
-// maximum): 8 GiB.
-const memReserveDefault64 = 1 << 33
+// memory64DefaultMax is the limit of a memory64 memory that declares no
+// maximum, unless Options.Memory64Max gives another: 4 GiB.
+const memory64DefaultMax = 1 << 32
 
-// memReserveShape returns the shape of the module's memory reservations
-// (see memreserve.go.txt): the largest limit one may have, the limit of
-// one for a memory nobody gave a ceiling, and whether every reservation
-// has the largest limit. A wasm32 memory is below 4 GiB, so every one of
-// its reservations has that limit (fixed) and its accesses need no check.
-// A memory64 reservation is as large as its memory's ceiling asks.
-func (t *translator) memReserveShape() (limitMax, limitDefault uint64, fixed bool) {
-	if !t.mod.Memory64() || len(t.mod.MemorySpace()) == 0 {
-		return 1 << 32, 1 << 32, true
+// memReserveLimit is the limit of every reservation of the module's memory
+// (see memreserve.go.txt): the most bytes the memory may grow to. A wasm32
+// memory's is 4 GiB, which its addresses cannot pass, so its accesses need
+// no check. A memory64 memory's is its declared maximum, or
+// Options.Memory64Max (memory64DefaultMax) when it declares none; the
+// generated code compares memory64 addresses with it as a constant.
+// memory64Limit has validated it.
+func (t *translator) memReserveLimit() uint64 {
+	limit, _ := memory64Limit(t.mod, t.opts)
+	return limit
+}
+
+// memory64Limit is memReserveLimit for mod translated with opts, or why mod
+// cannot be: a memory64 limit past memReserveMax64, or below the memory's
+// declared minimum.
+func memory64Limit(mod *wasm.Module, opts Options) (uint64, error) {
+	mems := mod.MemorySpace()
+	if !mod.Memory64() || len(mems) == 0 {
+		return 1 << 32, nil
 	}
-	return memReserveMax64, memReserveDefault64, false
+	l := mems[0].Limits
+	var limit uint64
+	switch {
+	case l.HasMax && l.Max > memReserveMax64>>16:
+		return 0, fmt.Errorf("wasm2go: the memory64 memory declares a maximum of %d pages, more than the %d bytes a reservation of address space may hold", l.Max, uint64(memReserveMax64))
+	case l.HasMax:
+		limit = l.Max * 65536
+	case opts.Memory64Max > memReserveMax64:
+		return 0, fmt.Errorf("wasm2go: Memory64Max %d is more than the %d bytes a reservation of address space may hold", opts.Memory64Max, uint64(memReserveMax64))
+	case opts.Memory64Max != 0:
+		limit = (opts.Memory64Max + 0xffff) &^ 0xffff
+	default:
+		limit = memory64DefaultMax
+	}
+	if l.Min > limit>>16 {
+		return 0, fmt.Errorf("wasm2go: the memory64 memory's minimum of %d pages exceeds its limit of %d bytes (Memory64Max, -memory64-max, sets the limit of a memory that declares no maximum)", l.Min, limit)
+	}
+	return limit, nil
 }
 
 // finalizeSinglePkgWithAsm is the asm-always-on tail of single-package

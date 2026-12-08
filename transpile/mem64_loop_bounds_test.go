@@ -222,8 +222,10 @@ func TestMem64LoopEntryChecksPlacement(t *testing.T) {
 		if len(starts) == 0 {
 			t.Fatalf("%s: no loop in fn%d", tc.name, i)
 		}
-		inner := strings.Count(body[starts[len(starts)-1][0]:], ">= mRes")
-		before := strings.Count(body[:starts[len(starts)-1][0]], ">= mRes")
+		// The reservation check compares with the limit, the module's
+		// declared maximum of 8 pages.
+		inner := strings.Count(body[starts[len(starts)-1][0]:], ">= 524288 {")
+		before := strings.Count(body[:starts[len(starts)-1][0]], ">= 524288 {")
 		switch {
 		case tc.entry && (inner != 0 || before == 0):
 			t.Errorf("%s: %d reservation checks in the innermost loop and %d before it, want none in it and one before", tc.name, inner, before)
