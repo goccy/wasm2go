@@ -57,9 +57,6 @@ type Module struct {
 	// zeros above it. Zero until the start section has run. A uint64: a
 	// memory64's segments may lie anywhere in its 64-bit address space.
 	dataEnd uint64
-	// memRes is the reservation the instance owns, when its memory is one
-	// a constructor or memory.grow mapped for it (memreserve_on.go).
-	memRes *memReservation
 	// threadStart runs the guest's wasi_thread_start export. New() assigns it
 	// when the wasm exports one. A field (not an interface assertion on the
 	// Module) because multi-package output emits exports as FREE FUNCTIONS in

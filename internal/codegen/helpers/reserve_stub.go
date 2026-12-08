@@ -13,8 +13,6 @@ const (
 	memReserveLimit = 1 << 32
 )
 
-type memReservation struct{}
-
 func memProtect(mem []byte, from, to uint64, rw bool) error { return nil }
 
 func memEnter() bool { return false }

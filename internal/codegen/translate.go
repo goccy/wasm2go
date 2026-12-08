@@ -335,7 +335,7 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 		sidecars:     map[string][]byte{},
 		multiPackage: autoMultiPackage,
 	}
-	if _, err := memory64Limit(m, opts); err != nil {
+	if err := validateMemory64Limit(m, opts); err != nil {
 		return Result{}, err
 	}
 	if opts.StepBudget && (len(opts.DirectAsmFuncs) > 0 || opts.FuseLoops) {
@@ -836,38 +836,44 @@ const memory64DefaultMax = 1 << 32
 // no check. A memory64 memory's is its declared maximum, or
 // Options.Memory64Max (memory64DefaultMax) when it declares none; the
 // generated code compares memory64 addresses with it as a constant.
-// memory64Limit has validated it.
-func (t *translator) memReserveLimit() uint64 {
-	limit, _ := memory64Limit(t.mod, t.opts)
-	return limit
-}
+// Translate has refused the modules whose limit is not usable
+// (validateMemory64Limit).
+func (t *translator) memReserveLimit() uint64 { return memory64Limit(t.mod, t.opts) }
 
-// memory64Limit is memReserveLimit for mod translated with opts, or why mod
-// cannot be: a memory64 limit past memReserveMax64, or below the memory's
-// declared minimum.
-func memory64Limit(mod *wasm.Module, opts Options) (uint64, error) {
+// memory64Limit is memReserveLimit for mod translated with opts.
+func memory64Limit(mod *wasm.Module, opts Options) uint64 {
 	mems := mod.MemorySpace()
 	if !mod.Memory64() || len(mems) == 0 {
-		return 1 << 32, nil
+		return 1 << 32
+	}
+	switch l := mems[0].Limits; {
+	case l.HasMax:
+		return l.Max * 65536
+	case opts.Memory64Max != 0:
+		return (opts.Memory64Max + 0xffff) &^ 0xffff
+	}
+	return memory64DefaultMax
+}
+
+// validateMemory64Limit reports why mod cannot be translated with opts: a
+// memory64 limit past memReserveMax64, or below the memory's declared
+// minimum.
+func validateMemory64Limit(mod *wasm.Module, opts Options) error {
+	mems := mod.MemorySpace()
+	if !mod.Memory64() || len(mems) == 0 {
+		return nil
 	}
 	l := mems[0].Limits
-	var limit uint64
 	switch {
 	case l.HasMax && l.Max > memReserveMax64>>16:
-		return 0, fmt.Errorf("wasm2go: the memory64 memory declares a maximum of %d pages, more than the %d bytes a reservation of address space may hold", l.Max, uint64(memReserveMax64))
-	case l.HasMax:
-		limit = l.Max * 65536
-	case opts.Memory64Max > memReserveMax64:
-		return 0, fmt.Errorf("wasm2go: Memory64Max %d is more than the %d bytes a reservation of address space may hold", opts.Memory64Max, uint64(memReserveMax64))
-	case opts.Memory64Max != 0:
-		limit = (opts.Memory64Max + 0xffff) &^ 0xffff
-	default:
-		limit = memory64DefaultMax
+		return fmt.Errorf("wasm2go: the memory64 memory declares a maximum of %d pages, more than the %d bytes a reservation of address space may hold", l.Max, uint64(memReserveMax64))
+	case !l.HasMax && opts.Memory64Max > memReserveMax64:
+		return fmt.Errorf("wasm2go: Memory64Max %d is more than the %d bytes a reservation of address space may hold", opts.Memory64Max, uint64(memReserveMax64))
 	}
-	if l.Min > limit>>16 {
-		return 0, fmt.Errorf("wasm2go: the memory64 memory's minimum of %d pages exceeds its limit of %d bytes (Memory64Max, -memory64-max, sets the limit of a memory that declares no maximum)", l.Min, limit)
+	if limit := memory64Limit(mod, opts); l.Min > limit>>16 {
+		return fmt.Errorf("wasm2go: the memory64 memory's minimum of %d pages exceeds its limit of %d bytes (Memory64Max, -memory64-max, sets the limit of a memory that declares no maximum)", l.Min, limit)
 	}
-	return limit, nil
+	return nil
 }
 
 // finalizeSinglePkgWithAsm is the asm-always-on tail of single-package
