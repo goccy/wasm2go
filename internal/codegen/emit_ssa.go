@@ -32,13 +32,14 @@ type ssaEmitter struct {
 	// evaluation could run memory.grow. See emitFuncBody.
 	memBaseHoisted bool
 	// memGuardPlan (per function) is memGuardCoverage's plan of the
-	// bounds checks: the accesses whose check an earlier one implies, and
-	// the checks widened over the accesses after them. It is computed
+	// bounds checks: the accesses whose check an earlier one implies, the
+	// checks widened over the accesses after them, and the accesses whose
+	// loop's entry edges check them. It is computed
 	// once over the function's dominator tree because the emitters visit
 	// blocks in their own order (and duplicate some), so "did a covering
 	// check run on every path here" cannot be answered at the emission
 	// point.
-	memGuardPlan map[ssa.ValueID]memPlan
+	memGuardPlan memPlans
 	// memTrapsUsed (per function) records the trap helpers the
 	// function's bounds checks branch to, so that memTrapTail emits the
 	// blocks that are jumped to and no other (an unused label does not
@@ -583,6 +584,20 @@ func (ec *emitCtx) edge(pred, succ *ssa.Block, predIdx int) ([]ast.Stmt, error) 
 	return out, nil
 }
 
+// edge is ec.edge preceded by the checks the edge carries into a loop
+// (memLoopEntryGuards).
+func (em *ssaEmitter) edge(ec *emitCtx, pred, succ *ssa.Block, predIdx int) ([]ast.Stmt, error) {
+	guards, err := em.memLoopEntryGuards(pred, succ, predIdx, ec.emitExpr)
+	if err != nil {
+		return nil, err
+	}
+	s, err := ec.edge(pred, succ, predIdx)
+	if err != nil {
+		return nil, err
+	}
+	return append(guards, s...), nil
+}
+
 // ret emits a BlockRet terminator: a plain `return <vals>` at function level, or
 // — in the trampoline — a flag-set + `return nil` so the return escapes the
 // closure and is re-issued by the trampoline loop.
@@ -695,7 +710,7 @@ func (em *ssaEmitter) emitBlockInto(blk *ssa.Block, out *[]ast.Stmt, ec *emitCtx
 		if len(blk.Succs) != 1 {
 			return fmt.Errorf("ssa emit: Plain block b%d has %d successors", blk.ID, len(blk.Succs))
 		}
-		s, err := ec.edge(blk, blk.Succs[0].Block, blk.Succs[0].Index)
+		s, err := em.edge(ec, blk, blk.Succs[0].Block, blk.Succs[0].Index)
 		if err != nil {
 			return err
 		}
@@ -708,11 +723,11 @@ func (em *ssaEmitter) emitBlockInto(blk *ssa.Block, out *[]ast.Stmt, ec *emitCtx
 		if err != nil {
 			return err
 		}
-		thenS, err := ec.edge(blk, blk.Succs[0].Block, blk.Succs[0].Index)
+		thenS, err := em.edge(ec, blk, blk.Succs[0].Block, blk.Succs[0].Index)
 		if err != nil {
 			return err
 		}
-		elseS, err := ec.edge(blk, blk.Succs[1].Block, blk.Succs[1].Index)
+		elseS, err := em.edge(ec, blk, blk.Succs[1].Block, blk.Succs[1].Index)
 		if err != nil {
 			return err
 		}
@@ -731,7 +746,7 @@ func (em *ssaEmitter) emitBlockInto(blk *ssa.Block, out *[]ast.Stmt, ec *emitCtx
 		}
 		swBody := &ast.BlockStmt{}
 		for si, e := range blk.Succs {
-			arm, err := ec.edge(blk, e.Block, e.Index)
+			arm, err := em.edge(ec, blk, e.Block, e.Index)
 			if err != nil {
 				return err
 			}

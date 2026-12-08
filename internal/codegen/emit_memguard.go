@@ -35,7 +35,10 @@ import (
 //     compares the address with the reservation's end less offset and
 //     width instead. A constant address needs no test unless its access
 //     ends past where every reservation ends (the declared minimum plus
-//     the guard).
+//     the guard). In a loop, an access whose address advances by a
+//     constant each iteration leaves its test to the edges that enter the
+//     loop, and the guard pages catch the later iterations (see "Loop
+//     entry checks" in emit_memloop.go).
 //
 // Everywhere else (!memReserved) memory is a Go allocation with nothing
 // past it to fault on, and every access compares its whole byte range with
@@ -251,6 +254,18 @@ type memPlan struct {
 	k uint64
 	// resCovered: a check before it keeps it inside the reservation.
 	resCovered bool
+	// resLoopEntry: its loop's entry edges check its first address, and
+	// the reservation's guard pages the others (see "Loop entry checks"
+	// in emit_memloop.go).
+	resLoopEntry bool
+}
+
+// memPlans is memGuardCoverage's plan of one function's checks.
+type memPlans struct {
+	access map[ssa.ValueID]memPlan
+	// loops holds, by loop header, the checks of the edges that enter
+	// the loop.
+	loops map[ssa.BlockID]*memLoopEntry
 }
 
 // memAccessGuard returns the statements that check v's byte range before
@@ -266,7 +281,7 @@ func (em *ssaEmitter) memAccessGuard(v *ssa.Value, emitExpr func(*ssa.Value) (as
 		// it through memEA32.
 		return nil, nil
 	}
-	plan := em.memGuardPlan[v.ID]
+	plan := em.memGuardPlan.access[v.ID]
 	exact, err := em.memExactGuard(v, size, off, atomic, plan, emitExpr)
 	if err != nil {
 		return nil, err
@@ -329,7 +344,7 @@ func (em *ssaEmitter) memReservedGuard(v *ssa.Value, size, off uint64, plan memP
 			return nil, nil
 		}
 	}
-	if plan.resCovered {
+	if plan.resCovered || plan.resLoopEntry {
 		return nil, nil
 	}
 	a, err := em.memAddrExpr(v.Args[0], emitExpr)
@@ -562,14 +577,24 @@ const memGuardLookahead = 256
 // the sums wrapped, and stays inside the reservation when lo_v-lo_u plus
 // its offset and width is at most memReserveGuard.
 //
+// A memory64 access that no check covers may leave its check to its
+// loop's entry edges (see "Loop entry checks" in emit_memloop.go). Once
+// it has run, it covers the accesses after it as a check would.
+//
 // Atomic accesses cover others but keep their own exact checks, which
 // include alignment and trap with their own message. Functions with try
 // regions keep every check.
-func (em *ssaEmitter) memGuardCoverage(f *ssa.Func) map[ssa.ValueID]memPlan {
+func (em *ssaEmitter) memGuardCoverage(f *ssa.Func) memPlans {
 	if !em.memGuarded() || f.Entry == nil || len(f.TryRegions) > 0 {
-		return nil
+		return memPlans{}
 	}
 	idom := ssa.Dominators(f)
+	var loopInfo *memLoopInfo
+	var loops map[ssa.BlockID]*memLoopEntry
+	if em.mem64 {
+		loopInfo = newMemLoopInfo(f, idom)
+		loops = map[ssa.BlockID]*memLoopEntry{}
+	}
 	children := map[ssa.BlockID][]*ssa.Block{}
 	for _, b := range f.Blocks {
 		if d := idom[b.ID]; d != nil && b != f.Entry {
@@ -628,6 +653,20 @@ func (em *ssaEmitter) memGuardCoverage(f *ssa.Func) map[ssa.ValueID]memPlan {
 				}
 				exact[root] = append(exact[root], span{lo, hi})
 			}
+			if !atomic && !plan.resCovered && loopInfo != nil {
+				if l, s, ok := em.memStrideOf(loopInfo, v); ok {
+					plan.resLoopEntry = true
+					e := loops[l.header.ID]
+					if e == nil {
+						e = &memLoopEntry{entering: make([]bool, len(l.header.Preds))}
+						for i, p := range l.header.Preds {
+							e.entering[i] = !l.body[p.Block.ID]
+						}
+						loops[l.header.ID] = e
+					}
+					e.strides = append(e.strides, s)
+				}
+			}
 			if !plan.resCovered {
 				reserved[root] = append(reserved[root], lo)
 			}
@@ -654,7 +693,7 @@ func (em *ssaEmitter) memGuardCoverage(f *ssa.Func) map[ssa.ValueID]memPlan {
 		}
 	}
 	walk(f.Entry)
-	return plans
+	return memPlans{access: plans, loops: loops}
 }
 
 // memTrapKinds are the traps of the checks, each with the label of the
