@@ -1,0 +1,248 @@
+package codegen
+
+import (
+	"bytes"
+	_ "embed"
+	"fmt"
+	"go/ast"
+	"go/format"
+	"go/token"
+	"text/template"
+
+	"github.com/goccy/wasm2go/internal/ssa"
+)
+
+// The step budget (Options.StepBudget): the generated code counts its
+// steps, and the host limits them, reads them, and stops the code from
+// outside. steps.go.txt is the runtime and explains what a step is; this
+// file decides where a function takes its steps and emits the
+// statements that do it.
+//
+// A function that takes steps keeps its count in a local variable,
+// stepsLocal, loaded from the instance at its entry. It takes a step,
+// and tests the count, at each of its step blocks (stepBlocksOf), and
+// takes one at each call. Around a call the count goes through the
+// instance (stored before, loaded after), where the callee and the host
+// find it; it is stored at every return and throw.
+
+//go:embed steps.go.txt
+var stepsTmpl string
+
+// stepsLocal is the per-function copy of the instance's step count. Like
+// mBase, the name cannot collide with generated value names.
+const stepsLocal = "__steps"
+
+// stepsNames are the identifiers the step runtime takes from the
+// emitting package.
+type stepsNames struct {
+	Pkg, Module         string
+	Left, Slice, Shared string // Module's fields
+	Budget, Out         string // the shared state's type, the slice-out function
+}
+
+// stepsRuntime renders the step runtime for the package pkg.
+func (t *translator) stepsRuntime(pkg string) (map[string][]byte, error) {
+	if !t.opts.StepBudget {
+		return nil, nil
+	}
+	n := stepsNames{
+		Pkg: pkg, Module: "Module",
+		Left: t.fieldName("stepsLeft"), Slice: t.fieldName("stepsSlice"), Shared: t.fieldName("stepsShared"),
+		Budget: "stepBudget", Out: "stepsOut",
+	}
+	if t.multiPackage {
+		n.Budget, n.Out = "StepBudget", "StepsOut"
+	}
+	tmpl, err := template.New("steps.go").Parse(stepsTmpl)
+	if err != nil {
+		return nil, fmt.Errorf("wasm2go: step runtime: %w", err)
+	}
+	var buf bytes.Buffer
+	if err := tmpl.Execute(&buf, n); err != nil {
+		return nil, fmt.Errorf("wasm2go: step runtime: %w", err)
+	}
+	src, err := format.Source(buf.Bytes())
+	if err != nil {
+		return nil, fmt.Errorf("wasm2go: step runtime: %w", err)
+	}
+	return map[string][]byte{"steps.go": src}, nil
+}
+
+// stepBudgetType is the step runtime's shared-state type, as the
+// current package names it.
+func (t *translator) stepBudgetType() ast.Expr {
+	if t.multiPackage {
+		if t.currentChunk == chunkBase {
+			return newID("StepBudget")
+		}
+		return &ast.SelectorExpr{X: newID("base"), Sel: newID("StepBudget")}
+	}
+	return newID("stepBudget")
+}
+
+// stepsOutRef is the step runtime's slice-out function, as the current
+// package names it.
+func (t *translator) stepsOutRef() ast.Expr {
+	if t.multiPackage {
+		if t.currentChunk == chunkBase {
+			return newID("StepsOut")
+		}
+		return &ast.SelectorExpr{X: newID("base"), Sel: newID("StepsOut")}
+	}
+	return newID("stepsOut")
+}
+
+// stepBlocksOf are the blocks of f where a step is taken: the targets of
+// the edges that go back to a block a depth-first walk from the entry
+// has entered and not yet left. Every cycle of the graph has such an
+// edge, whichever the walk, so every pass of every loop, reducible or
+// not, goes through one of these blocks.
+func stepBlocksOf(f *ssa.Func) map[ssa.BlockID]bool {
+	if f == nil || f.Entry == nil {
+		return nil
+	}
+	const (
+		unseen = iota
+		open
+		done
+	)
+	state := map[ssa.BlockID]int{}
+	var targets map[ssa.BlockID]bool
+	// An explicit stack: a function can have more blocks than a
+	// recursive walk would want to nest.
+	type frame struct {
+		b    *ssa.Block
+		next int
+	}
+	stack := []frame{{b: f.Entry}}
+	state[f.Entry.ID] = open
+	for len(stack) > 0 {
+		top := &stack[len(stack)-1]
+		if top.next == len(top.b.Succs) {
+			state[top.b.ID] = done
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		s := top.b.Succs[top.next].Block
+		top.next++
+		switch state[s.ID] {
+		case unseen:
+			state[s.ID] = open
+			stack = append(stack, frame{b: s})
+		case open:
+			if targets == nil {
+				targets = map[ssa.BlockID]bool{}
+			}
+			targets[s.ID] = true
+		}
+	}
+	return targets
+}
+
+// isGuestCall reports whether v calls code that may take steps or read
+// them: a function of the module, directly or through the table, or a
+// host function.
+func isGuestCall(v *ssa.Value) bool {
+	switch v.Op {
+	case ssa.OpCallDirect, ssa.OpCallIndirect, ssa.OpCallImport:
+		return true
+	}
+	return false
+}
+
+// planSteps decides, for the function about to be emitted, where it
+// takes steps. A function with no step block and no call takes none and
+// keeps no count.
+func (em *ssaEmitter) planSteps(f *ssa.Func) {
+	em.stepBlocks, em.stepsCalls, em.stepsOn = nil, false, false
+	if em.t == nil || !em.t.opts.StepBudget {
+		return
+	}
+	em.stepBlocks = stepBlocksOf(f)
+	for _, b := range f.Blocks {
+		for _, v := range b.Values {
+			if isGuestCall(v) {
+				em.stepsCalls = true
+			}
+		}
+	}
+	em.stepsOn = len(em.stepBlocks) > 0 || em.stepsCalls
+}
+
+// stepsField is `m.<field>` for a step field of the instance.
+func (em *ssaEmitter) stepsField(name string) ast.Expr { return em.t.fieldRef(name) }
+
+// stepsTest is `if __steps < 0 { __steps = stepsOut(m, __steps) }`.
+func (em *ssaEmitter) stepsTest() ast.Stmt {
+	return &ast.IfStmt{
+		Cond: &ast.BinaryExpr{X: newID(stepsLocal), Op: token.LSS, Y: intLit(0)},
+		Body: &ast.BlockStmt{List: []ast.Stmt{&ast.AssignStmt{
+			Tok: token.ASSIGN,
+			Lhs: []ast.Expr{newID(stepsLocal)},
+			Rhs: []ast.Expr{&ast.CallExpr{Fun: em.t.stepsOutRef(), Args: []ast.Expr{newID("m"), newID(stepsLocal)}}},
+		}}},
+	}
+}
+
+// stepsPrologue loads the count at the function's entry; a function
+// that calls tests it there too, since recursion is a loop that has no
+// step block.
+func (em *ssaEmitter) stepsPrologue() []ast.Stmt {
+	if !em.stepsOn {
+		return nil
+	}
+	out := []ast.Stmt{
+		&ast.AssignStmt{Tok: token.DEFINE, Lhs: []ast.Expr{newID(stepsLocal)}, Rhs: []ast.Expr{em.stepsField("stepsLeft")}},
+		&ast.AssignStmt{Tok: token.ASSIGN, Lhs: []ast.Expr{newID("_")}, Rhs: []ast.Expr{newID(stepsLocal)}},
+	}
+	if em.stepsCalls {
+		out = append(out, em.stepsTest())
+	}
+	return out
+}
+
+// stepsAtBlock takes a step at the start of a step block.
+func (em *ssaEmitter) stepsAtBlock(id ssa.BlockID) []ast.Stmt {
+	if !em.stepsOn || !em.stepBlocks[id] {
+		return nil
+	}
+	return []ast.Stmt{&ast.IncDecStmt{X: newID(stepsLocal), Tok: token.DEC}, em.stepsTest()}
+}
+
+// stepsBeforeCall takes the call's step and stores the count where the
+// callee finds it.
+func (em *ssaEmitter) stepsBeforeCall(v *ssa.Value) []ast.Stmt {
+	if !em.stepsOn || !isGuestCall(v) {
+		return nil
+	}
+	return []ast.Stmt{&ast.AssignStmt{
+		Tok: token.ASSIGN,
+		Lhs: []ast.Expr{em.stepsField("stepsLeft")},
+		Rhs: []ast.Expr{&ast.BinaryExpr{X: newID(stepsLocal), Op: token.SUB, Y: intLit(1)}},
+	}}
+}
+
+// stepsAfterCall loads the count the callee left.
+func (em *ssaEmitter) stepsAfterCall(stmts []ast.Stmt, v *ssa.Value) []ast.Stmt {
+	if !em.stepsOn || !isGuestCall(v) {
+		return stmts
+	}
+	return append(stmts, &ast.AssignStmt{
+		Tok: token.ASSIGN,
+		Lhs: []ast.Expr{newID(stepsLocal)},
+		Rhs: []ast.Expr{em.stepsField("stepsLeft")},
+	})
+}
+
+// stepsStore stores the count where the caller finds it, before the
+// function returns or throws.
+func (em *ssaEmitter) stepsStore() []ast.Stmt {
+	if !em.stepsOn {
+		return nil
+	}
+	return []ast.Stmt{&ast.AssignStmt{
+		Tok: token.ASSIGN,
+		Lhs: []ast.Expr{em.stepsField("stepsLeft")},
+		Rhs: []ast.Expr{newID(stepsLocal)},
+	}}
+}

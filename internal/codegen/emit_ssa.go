@@ -53,6 +53,13 @@ type ssaEmitter struct {
 	spinHeaders      map[ssa.BlockID]int
 	spinGuardEmitted bool
 
+	// The step budget (per function, see steps.go): the blocks where the
+	// function takes a step, whether it calls, and whether it keeps a
+	// count at all.
+	stepBlocks map[ssa.BlockID]bool
+	stepsCalls bool
+	stepsOn    bool
+
 	// catchExcVar is the Go variable holding the *wasmExc currently being
 	// handled, set while the structured emitter renders an EH catch handler
 	// region so OpCatchArg can read its operand slots. Empty outside a
@@ -139,6 +146,7 @@ func (em *ssaEmitter) emitFuncBody(f *ssa.Func) (*ast.BlockStmt, error) {
 	em.curFn = f
 	em.spinHeaders = spinGuardHeaders(f)
 	em.spinGuardEmitted = false
+	em.planSteps(f)
 	// Hoist the linear-memory base pointer into a function-level local
 	// when the function touches memory at all. `m.M` is a Module FIELD,
 	// so the Go compiler must conservatively reload it after every
@@ -231,6 +239,9 @@ func (em *ssaEmitter) emitFuncBody(f *ssa.Func) (*ast.BlockStmt, error) {
 					Rhs: []ast.Expr{newID(memResLocal)},
 				})
 		}
+		body.List = append(prologue, body.List...)
+	}
+	if prologue := em.stepsPrologue(); len(prologue) > 0 {
 		body.List = append(prologue, body.List...)
 	}
 	if em.spinGuardEmitted {
@@ -633,6 +644,7 @@ func (em *ssaEmitter) emitBlockInto(blk *ssa.Block, out *[]ast.Stmt, ec *emitCtx
 	if mask, ok := em.spinHeaders[blk.ID]; ok {
 		*out = append(*out, em.spinGuardStmts(mask)...)
 	}
+	*out = append(*out, em.stepsAtBlock(blk.ID)...)
 
 	valuesEnd := len(blk.Values)
 	if blk.Kind == ssa.BlockRet {
@@ -656,6 +668,7 @@ func (em *ssaEmitter) emitBlockInto(blk *ssa.Block, out *[]ast.Stmt, ec *emitCtx
 		} else if len(guard) > 0 {
 			*out = append(*out, guard...)
 		}
+		*out = append(*out, em.stepsBeforeCall(v)...)
 		if ec.hoist[v.ID] {
 			rhs, err := em.emitOp(v, ec.emitExpr)
 			if err != nil {
@@ -674,6 +687,7 @@ func (em *ssaEmitter) emitBlockInto(blk *ssa.Block, out *[]ast.Stmt, ec *emitCtx
 			*out = append(*out, stmt)
 		}
 		*out = em.maybeMemBaseRefresh(*out, v)
+		*out = em.stepsAfterCall(*out, v)
 	}
 
 	switch blk.Kind {
@@ -736,6 +750,7 @@ func (em *ssaEmitter) emitBlockInto(blk *ssa.Block, out *[]ast.Stmt, ec *emitCtx
 		if err != nil {
 			return err
 		}
+		*out = append(*out, em.stepsStore()...)
 		*out = append(*out, s...)
 	case ssa.BlockUnreachable:
 		*out = append(*out, &ast.ExprStmt{X: &ast.CallExpr{
@@ -747,6 +762,7 @@ func (em *ssaEmitter) emitBlockInto(blk *ssa.Block, out *[]ast.Stmt, ec *emitCtx
 		if err != nil {
 			return err
 		}
+		*out = append(*out, em.stepsStore()...)
 		*out = append(*out, ts)
 	default:
 		return fmt.Errorf("ssa emit: unknown block kind %v on b%d", blk.Kind, blk.ID)

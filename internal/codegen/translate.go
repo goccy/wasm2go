@@ -116,6 +116,17 @@ type Options struct {
 	// exports; bulk-dispatch exports are not affected. An exported
 	// global the list names gets an accessor that returns its value.
 	EntryExports []string
+	// StepBudget has the generated code count its steps, so that the
+	// host can limit them (SetStepLimit), read them (Steps) and stop the
+	// code from any goroutine (Interrupt): a deterministic measure of the
+	// work done, enforced from outside, in place of a timer. A step is a
+	// pass through a place every loop of a function goes through, or a
+	// call (see steps.go.txt). The count lives in a local variable of the
+	// running function and is tested where a step is taken; when it is
+	// off, nothing of it is emitted. Not available with DirectAsmFuncs or
+	// FuseLoops, whose loops are emitted without the Go code that takes
+	// the steps; a function an AsmOverrides body replaces takes none.
+	StepBudget bool
 	// KeepDeadFuncs disables whole-function dead-code elimination.
 	// Useful for diffing / debugging.
 	KeepDeadFuncs bool
@@ -315,6 +326,9 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 		helpers:      map[string]bool{},
 		sidecars:     map[string][]byte{},
 		multiPackage: autoMultiPackage,
+	}
+	if opts.StepBudget && (len(opts.DirectAsmFuncs) > 0 || opts.FuseLoops) {
+		return Result{}, fmt.Errorf("wasm2go: StepBudget cannot be combined with DirectAsmFuncs or FuseLoops: their loops are emitted without the code that takes the steps")
 	}
 	if len(opts.DirectAsmFuncs) > 0 {
 		t.directAsmSet = make(map[string]bool, len(opts.DirectAsmFuncs))
@@ -584,7 +598,11 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	for _, aux := range []map[string][]byte{shared, t.emitWasip1Platform(opts.Package)} {
+	steps, err := t.stepsRuntime(opts.Package)
+	if err != nil {
+		return Result{}, err
+	}
+	for _, aux := range []map[string][]byte{shared, t.emitWasip1Platform(opts.Package), steps} {
 		for name, content := range aux {
 			if t.auxFiles == nil {
 				t.auxFiles = map[string][]byte{}
@@ -1950,6 +1968,19 @@ func (t *translator) emitModuleStruct() ast.Decl {
 		})
 	}
 
+	// The step budget (see steps.go.txt): the count of the running code
+	// and the slice it was given are value fields, so that a wasi-threads
+	// agent, which runs on a struct copy, counts its own; what the
+	// instance and its agents share is behind the pointer. Declared last,
+	// with the other fields no asm hardcodes the offset of.
+	if t.opts.StepBudget {
+		fields = append(fields,
+			&ast.Field{Names: []*ast.Ident{newID(t.fieldName("stepsLeft"))}, Type: newID("int64")},
+			&ast.Field{Names: []*ast.Ident{newID(t.fieldName("stepsSlice"))}, Type: newID("int64")},
+			&ast.Field{Names: []*ast.Ident{newID(t.fieldName("stepsShared"))}, Type: &ast.StarExpr{X: t.stepBudgetType()}},
+		)
+	}
+
 	return &ast.GenDecl{
 		Tok: token.TYPE,
 		Specs: []ast.Spec{&ast.TypeSpec{
@@ -2164,6 +2195,12 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 		composite.Elts = append(composite.Elts, &ast.KeyValueExpr{
 			Key:   newID(t.fieldName(MangleModuleField(mod))),
 			Value: newID(MangleModuleField(mod)),
+		})
+	}
+	if t.opts.StepBudget {
+		composite.Elts = append(composite.Elts, &ast.KeyValueExpr{
+			Key:   newID(t.fieldName("stepsShared")),
+			Value: &ast.UnaryExpr{Op: token.AND, X: &ast.CompositeLit{Type: t.stepBudgetType()}},
 		})
 	}
 	body.List = append(body.List, &ast.AssignStmt{
@@ -2861,10 +2898,35 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 		// function value itself is what goes in the field — a closure over
 		// the PRIMARY module here would defeat the per-agent clone that
 		// threadSpawn passes in.
+		start := ast.Expr(t.funcRef(exp.Index))
+		if t.opts.StepBudget {
+			// An agent's copy of the module starts without the slice of
+			// steps the spawning code held: it takes its own (see
+			// steps.go.txt), so no step is counted twice.
+			argType := "int32"
+			if t.mod.Memory64() {
+				argType = "int64"
+			}
+			start = &ast.FuncLit{
+				Type: &ast.FuncType{Params: &ast.FieldList{List: []*ast.Field{
+					{Names: []*ast.Ident{newID("m")}, Type: t.moduleType()},
+					{Names: []*ast.Ident{newID("tid")}, Type: newID("int32")},
+					{Names: []*ast.Ident{newID("arg")}, Type: newID(argType)},
+				}}},
+				Body: &ast.BlockStmt{List: []ast.Stmt{
+					&ast.AssignStmt{
+						Tok: token.ASSIGN,
+						Lhs: []ast.Expr{t.fieldRef("stepsLeft"), t.fieldRef("stepsSlice")},
+						Rhs: []ast.Expr{intLit(0), intLit(0)},
+					},
+					&ast.ExprStmt{X: &ast.CallExpr{Fun: start, Args: []ast.Expr{newID("m"), newID("tid"), newID("arg")}}},
+				}},
+			}
+		}
 		body.List = append(body.List, &ast.AssignStmt{
 			Tok: token.ASSIGN,
 			Lhs: []ast.Expr{&ast.SelectorExpr{X: newID("m"), Sel: newID(t.fieldName(threadStartField))}},
-			Rhs: []ast.Expr{t.funcRef(exp.Index)},
+			Rhs: []ast.Expr{start},
 		})
 		break
 	}
