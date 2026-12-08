@@ -541,13 +541,23 @@ import (
 	"gentest/pkg"
 )
 
-// mapped counts the mappings of the process that are memory images.
+// mapped counts the mappings of the process that are memory images: the
+// lines of /proc/self/maps that map an image from its start (a mapping
+// whose pages differ in protection is a line per run of them).
 func mapped() int {
 	maps, err := os.ReadFile("/proc/self/maps")
 	if err != nil {
 		panic(err)
 	}
-	return strings.Count(string(maps), "/memfd:wasm2go-image")
+	n := 0
+	for _, line := range strings.Split(string(maps), "\n") {
+		// address perms offset dev inode path
+		f := strings.Fields(line)
+		if len(f) >= 6 && strings.HasPrefix(f[5], "/memfd:wasm2go-image") && strings.Trim(f[2], "0") == "" {
+			n++
+		}
+	}
+	return n
 }
 
 // telling is CopyForker, telling whether it returned a done.

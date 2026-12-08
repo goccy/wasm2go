@@ -550,9 +550,14 @@ func (se *structEmitter) insideLoop(h *ssa.Block) bool {
 }
 
 // phiCopies returns the phi edge-assignment statements for the
-// pred→succ edge at predIdx.
+// pred→succ edge at predIdx, after the checks the edge carries into a
+// loop (memLoopEntryGuards).
 func (se *structEmitter) phiCopies(pred, succ *ssa.Block, predIdx int) ([]ast.Stmt, bool) {
-	tmp := &ast.BlockStmt{}
+	guards, err := se.em.memLoopEntryGuards(pred, succ, predIdx, se.emitExpr)
+	if err != nil {
+		return nil, false
+	}
+	tmp := &ast.BlockStmt{List: guards}
 	if err := emitPhiAssignsFor(tmp, pred, succ, predIdx, se.emitExpr, se.stagedPhi); err != nil {
 		return nil, false
 	}
@@ -579,7 +584,7 @@ func (se *structEmitter) blockValues(blk *ssa.Block) ([]ast.Stmt, error) {
 		if v.Op == ssa.OpPhi {
 			continue
 		}
-		if pre, err := se.em.callPrelude(v, se.emitExpr); err != nil {
+		if pre, err := se.em.valuePrelude(v, se.emitExpr); err != nil {
 			return nil, err
 		} else if len(pre) > 0 {
 			out = append(out, pre...)

@@ -37,6 +37,7 @@ func main() {
 	keepDeadFuncs := flag.Bool("keep-dead-funcs", false, "disable whole-function dead-code elimination (useful for diffing)")
 	entryExports := flag.String("entry-exports", "", "comma-separated list of export names that are DCE roots; the literal value \"NONE\" means no export is a root; the fork child export __wasip1_posix_extension_fork_child is always a root")
 	promotionReport := flag.String("promotion-report", "", "write the SSA memory-promotion report (JSON: per-function frame/rodata/slab classification) to this path")
+	memory64Max := flag.Uint64("memory64-max", 0, "the most bytes a memory64 linear memory that declares no maximum may grow to (0: 4 GiB); its accesses are compared with this limit")
 	pureOnly := flag.Bool("pure", false, "emit the pure-Go backend only (no asm bundle, no arch build tags); the ABIInternal reference for benchmarking")
 	outlineMin := flag.Int("outline", 0, "outline large loops into their own functions; the value is the minimum loop body size in SSA values (0 disables)")
 	simdUnroll := flag.Int("simd-unroll", 0, "unroll eligible SIMD loops by this factor (2..8; 0 disables)")
@@ -96,6 +97,7 @@ func main() {
 		BulkExportPrefix:    *bulkExportPrefix,
 		KeepDeadFuncs:       *keepDeadFuncs,
 		EntryExports:        parseEntryExports(*entryExports),
+		Memory64Max:         *memory64Max,
 		PromotionReportPath: *promotionReport,
 		PureOnly:            *pureOnly,
 		OutlineMinValues:    *outlineMin,

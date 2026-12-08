@@ -31,6 +31,14 @@ type ssaEmitter struct {
 	// emitters insert `mBase = m.M` refreshes after every value whose
 	// evaluation could run memory.grow. See emitFuncBody.
 	memBaseHoisted bool
+	// memGuardPlan (per function) is memGuardCoverage's plan of the
+	// memory64 bounds checks: the accesses whose check an earlier one
+	// implies, and those whose loop's entry edges check them. It is
+	// computed once over the function's dominator tree because the
+	// emitters visit blocks in their own order (and duplicate some), so
+	// "did a covering check run on every path here" cannot be answered at
+	// the emission point.
+	memGuardPlan memPlans
 
 	// spinHeaders maps the loop headers (per function) that need a
 	// spinRelax preemption guard to their guard mask (interval-1, see
@@ -135,6 +143,7 @@ func (em *ssaEmitter) emitFuncBody(f *ssa.Func) (*ast.BlockStmt, error) {
 	// (no raw base pointer at the access site), so hoisting mBase would
 	// only leave an unused local behind.
 	em.memBaseHoisted = funcTouchesMemory(f)
+	em.memGuardPlan = em.memGuardCoverage(f)
 
 	// EH in multi-package output: the wasmExc type + wasm_catch helper live in
 	// the base package (exported as WasmExc / Wasm_catch); the generated body
@@ -228,7 +237,7 @@ func (em *ssaEmitter) emitFuncBody(f *ssa.Func) (*ast.BlockStmt, error) {
 		em.packedPrologue = nil
 	}
 	em.scalarizeSimd(body, paramsV128)
-	return body, nil
+	return em.withMemTrapBlock(f, body), nil
 }
 
 // spinGuardLocal is the per-function iteration counter the spinRelax
@@ -479,6 +488,20 @@ type trampCtx struct {
 	edgeClears func(pred, succ ssa.BlockID) []string
 }
 
+// edge is ec.edge preceded by the checks the edge carries into a loop
+// (memLoopEntryGuards).
+func (em *ssaEmitter) edge(ec *emitCtx, pred, succ *ssa.Block, predIdx int) ([]ast.Stmt, error) {
+	guards, err := em.memLoopEntryGuards(pred, succ, predIdx, ec.emitExpr)
+	if err != nil {
+		return nil, err
+	}
+	s, err := ec.edge(pred, succ, predIdx)
+	if err != nil {
+		return nil, err
+	}
+	return append(guards, s...), nil
+}
+
 // edge emits the pred→succ transition: phi edge-copies, the __inTryN clears
 // for every try body this edge leaves (trampoline), then the goto.
 func (ec *emitCtx) edge(pred, succ *ssa.Block, predIdx int) ([]ast.Stmt, error) {
@@ -570,7 +593,7 @@ func (em *ssaEmitter) emitBlockInto(blk *ssa.Block, out *[]ast.Stmt, ec *emitCtx
 		if v.Op == ssa.OpPhi {
 			continue
 		}
-		if pre, err := em.callPrelude(v, ec.emitExpr); err != nil {
+		if pre, err := em.valuePrelude(v, ec.emitExpr); err != nil {
 			return err
 		} else if len(pre) > 0 {
 			*out = append(*out, pre...)
@@ -600,7 +623,7 @@ func (em *ssaEmitter) emitBlockInto(blk *ssa.Block, out *[]ast.Stmt, ec *emitCtx
 		if len(blk.Succs) != 1 {
 			return fmt.Errorf("ssa emit: Plain block b%d has %d successors", blk.ID, len(blk.Succs))
 		}
-		s, err := ec.edge(blk, blk.Succs[0].Block, blk.Succs[0].Index)
+		s, err := em.edge(ec, blk, blk.Succs[0].Block, blk.Succs[0].Index)
 		if err != nil {
 			return err
 		}
@@ -613,11 +636,11 @@ func (em *ssaEmitter) emitBlockInto(blk *ssa.Block, out *[]ast.Stmt, ec *emitCtx
 		if err != nil {
 			return err
 		}
-		thenS, err := ec.edge(blk, blk.Succs[0].Block, blk.Succs[0].Index)
+		thenS, err := em.edge(ec, blk, blk.Succs[0].Block, blk.Succs[0].Index)
 		if err != nil {
 			return err
 		}
-		elseS, err := ec.edge(blk, blk.Succs[1].Block, blk.Succs[1].Index)
+		elseS, err := em.edge(ec, blk, blk.Succs[1].Block, blk.Succs[1].Index)
 		if err != nil {
 			return err
 		}
@@ -636,7 +659,7 @@ func (em *ssaEmitter) emitBlockInto(blk *ssa.Block, out *[]ast.Stmt, ec *emitCtx
 		}
 		swBody := &ast.BlockStmt{}
 		for si, e := range blk.Succs {
-			arm, err := ec.edge(blk, e.Block, e.Index)
+			arm, err := em.edge(ec, blk, e.Block, e.Index)
 			if err != nil {
 				return err
 			}
@@ -1019,7 +1042,7 @@ func (em *ssaEmitter) emitOp(v *ssa.Value, emit func(*ssa.Value) (ast.Expr, erro
 		}
 		// Full-width aligned loads/stores skip the helper chain and
 		// emit sync/atomic intrinsics directly; see emit_memops.go.
-		if expr, done, err := em.emitAtomicInline(v, name, emit); err != nil {
+		if expr, done, err := em.emitAtomicInline(v, emit); err != nil {
 			return nil, err
 		} else if done {
 			return expr, nil
@@ -1337,7 +1360,7 @@ func (em *ssaEmitter) fieldRef(field string) ast.Expr {
 func (em *ssaEmitter) emitCallDirect(v *ssa.Value, emit func(*ssa.Value) (ast.Expr, error)) (ast.Expr, error) {
 	// A synthetic callee (an outlined loop) with a packed boundary
 	// reads its arguments from the per-module scratch slots that
-	// callPrelude filled right before this statement; the call itself
+	// valuePrelude filled right before this statement; the call itself
 	// carries only the module pointer.
 	synthName, _ := v.Aux.(string)
 	if synthName != "" && em.t != nil && em.t.outlinedSigs[synthName].Packed {
@@ -1364,11 +1387,15 @@ func (em *ssaEmitter) emitCallDirect(v *ssa.Value, emit func(*ssa.Value) (ast.Ex
 	return &ast.CallExpr{Fun: fun, Args: args}, nil
 }
 
-// callPrelude returns the statements a value's emission must be
-// preceded by: a packed outlined call fills the per-module scratch
-// slots with its boundary values here, immediately before the call
-// statement, so nothing can overwrite them in between.
-func (em *ssaEmitter) callPrelude(v *ssa.Value, emit func(*ssa.Value) (ast.Expr, error)) ([]ast.Stmt, error) {
+// valuePrelude returns the statements a value's emission must be
+// preceded by: a memory64 access's bounds check (see memAccessGuard),
+// and the boundary values a packed outlined call fills the per-module
+// scratch slots with, immediately before the call statement, so nothing
+// can overwrite them in between.
+func (em *ssaEmitter) valuePrelude(v *ssa.Value, emit func(*ssa.Value) (ast.Expr, error)) ([]ast.Stmt, error) {
+	if guard, err := em.memAccessGuard(v, emit); err != nil || guard != nil {
+		return guard, err
+	}
 	if v.Op != ssa.OpCallDirect || em.t == nil {
 		return nil, nil
 	}

@@ -296,7 +296,8 @@ func (s *SharedImage) DataEnd() uint32 { return s.dataEnd }
 func (s *SharedImage) Globals() []uint64 { return s.globals }
 
 // Memory returns a private, copy-on-write mapping of the image, ceiling bytes
-// long. The instance built on it must still run the start section and the
+// long, or as long as the memory's limit, past which memory.grow never goes,
+// where ceiling is more. The instance built on it must still run the start section and the
 // module's initializers: memory.init will find the segments already in place
 // and write nothing, while the initializers build this instance's own BSS.
 //
@@ -320,7 +321,8 @@ func (s *SharedImage) Memory(ceiling int) ([]byte, error) {
 }
 
 // MapMemory returns memory for one instance that initializes itself on it,
-// ceiling bytes long and all zeros: install the module's active data
+// ceiling bytes long (at most the memory's limit, as for SharedImage.Memory)
+// and all zeros: install the module's active data
 // segments in it with the generated InstallDataSegments, build the instance
 // with NewWithMemory (memory size InitialMemoryBytes) and initialize it as
 // an instance whose constructor allocates its memory. Nothing is imaged or
@@ -460,7 +462,17 @@ func (r *runtimeMapping) fork(size uint64, threads bool) ([]byte, error) {
 					return nil, err
 				}
 				if img != nil {
-					return r.rebase(img, mem)
+					child, err := r.rebase(img, mem)
+					if err != nil {
+						return nil, err
+					}
+					// The remap opened m's mapping whole: the pages past
+					// its memory.size are closed again, as the instance
+					// took them (see adoptCallerMemory).
+					if err := decommitLinearMemory(mem, size, uint64(len(mem))); err != nil {
+						return nil, errors.Join(err, unmapMemory(child))
+					}
+					return child, nil
 				}
 			}
 		}
