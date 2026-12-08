@@ -134,7 +134,7 @@ func outlinedWasmSig(sig ssa.FuncSig) (wasm.FuncType, bool) {
 // appendDirectAsmLayoutFile pins them with compile-time assertions.
 func (t *translator) moduleGlobalOffsets() []int {
 	off := 0
-	if len(t.mod.Memories) > 0 {
+	if len(t.mod.MemorySpace()) > 0 {
 		off += 24 // memory []byte
 		off += 8  // maxMem uint64
 		off += 8  // M unsafe.Pointer
@@ -199,7 +199,7 @@ func (t *translator) moduleExcOffsets() *DirectAsmExcLayout {
 		return nil
 	}
 	off := 0
-	if len(t.mod.Memories) > 0 {
+	if len(t.mod.MemorySpace()) > 0 {
 		off += 24 + 8 + 8 // memory []byte + maxMem uint64 + M unsafe.Pointer
 	}
 	if t.opts.OutlineMinValues > 0 {
@@ -228,7 +228,7 @@ func (t *translator) appendDirectAsmLayoutFile(files map[string][]byte) {
 		fmt.Fprintf(&b, "\t_ = [1]struct{}{}[unsafe.Offsetof(directAsmLayoutProbe.%s)-%d]\n", field, want)
 		asserted++
 	}
-	if len(t.mod.Memories) > 0 {
+	if len(t.mod.MemorySpace()) > 0 {
 		assert(t.fieldName("memory"), 0)
 		assert("M", 32)
 	}

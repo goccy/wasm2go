@@ -50,7 +50,10 @@ import (
 // store, a call, a helper that may trap, ...) and without going around a
 // cycle: a failing comparison then traps where v would have trapped, with
 // nothing in between that the guest or the host can tell apart. A load on
-// the way may trap first in the original program, with the same trap.
+// the way may trap first in the original program, with the same trap. The
+// step budget (Options.StepBudget), which counts at h, is the one
+// exception: a step limit that would run out at h in the first iteration
+// is reported as the trap instead.
 //
 // A completed access of v also proves A below the limit for the accesses
 // it dominates, as a check does: memGuardCoverage keeps it as a covering

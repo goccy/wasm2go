@@ -48,6 +48,13 @@ type ssaEmitter struct {
 	spinHeaders      map[ssa.BlockID]int
 	spinGuardEmitted bool
 
+	// The step budget (per function, see steps.go): the blocks where the
+	// function takes a step, whether it calls, and whether it keeps a
+	// count at all.
+	stepBlocks map[ssa.BlockID]bool
+	stepsCalls bool
+	stepsOn    bool
+
 	// catchExcVar is the Go variable holding the *wasmExc currently being
 	// handled, set while the structured emitter renders an EH catch handler
 	// region so OpCatchArg can read its operand slots. Empty outside a
@@ -129,6 +136,7 @@ func (em *ssaEmitter) emitFuncBody(f *ssa.Func) (*ast.BlockStmt, error) {
 	em.curFn = f
 	em.spinHeaders = spinGuardHeaders(f)
 	em.spinGuardEmitted = false
+	em.planSteps(f)
 	// Hoist the linear-memory base pointer into a function-level local
 	// when the function touches memory at all. `m.M` is a Module FIELD,
 	// so the Go compiler must conservatively reload it after every
@@ -185,6 +193,9 @@ func (em *ssaEmitter) emitFuncBody(f *ssa.Func) (*ast.BlockStmt, error) {
 			Rhs: []ast.Expr{newID(memBaseLocal)},
 		}
 		body.List = append([]ast.Stmt{decl, keep}, body.List...)
+	}
+	if prologue := em.stepsPrologue(); len(prologue) > 0 {
+		body.List = append(prologue, body.List...)
 	}
 	if em.spinGuardEmitted {
 		// The guard statements always increment the counter, so no
@@ -580,6 +591,7 @@ func (em *ssaEmitter) emitBlockInto(blk *ssa.Block, out *[]ast.Stmt, ec *emitCtx
 	if mask, ok := em.spinHeaders[blk.ID]; ok {
 		*out = append(*out, em.spinGuardStmts(mask)...)
 	}
+	*out = append(*out, em.stepsAtBlock(blk.ID)...)
 
 	valuesEnd := len(blk.Values)
 	if blk.Kind == ssa.BlockRet {
@@ -598,6 +610,7 @@ func (em *ssaEmitter) emitBlockInto(blk *ssa.Block, out *[]ast.Stmt, ec *emitCtx
 		} else if len(pre) > 0 {
 			*out = append(*out, pre...)
 		}
+		*out = append(*out, em.stepsBeforeCall(v)...)
 		if ec.hoist[v.ID] {
 			rhs, err := em.emitOp(v, ec.emitExpr)
 			if err != nil {
@@ -616,6 +629,7 @@ func (em *ssaEmitter) emitBlockInto(blk *ssa.Block, out *[]ast.Stmt, ec *emitCtx
 			*out = append(*out, stmt)
 		}
 		*out = em.maybeMemBaseRefresh(*out, v)
+		*out = em.stepsAfterCall(*out, v)
 	}
 
 	switch blk.Kind {
@@ -678,6 +692,7 @@ func (em *ssaEmitter) emitBlockInto(blk *ssa.Block, out *[]ast.Stmt, ec *emitCtx
 		if err != nil {
 			return err
 		}
+		*out = append(*out, em.stepsStore()...)
 		*out = append(*out, s...)
 	case ssa.BlockUnreachable:
 		*out = append(*out, &ast.ExprStmt{X: &ast.CallExpr{
@@ -689,6 +704,7 @@ func (em *ssaEmitter) emitBlockInto(blk *ssa.Block, out *[]ast.Stmt, ec *emitCtx
 		if err != nil {
 			return err
 		}
+		*out = append(*out, em.stepsStore()...)
 		*out = append(*out, ts)
 	default:
 		return fmt.Errorf("ssa emit: unknown block kind %v on b%d", blk.Kind, blk.ID)
@@ -1709,11 +1725,47 @@ func tokenShift(op ssa.Op) token.Token {
 	return token.ILLEGAL
 }
 
+// hasVariableShl32Operand reports whether v is a 32-bit add, or, or xor
+// with an operand that is a left shift by a count that is not a
+// constant. Such an operation is emitted in 64 bits and truncated,
+// which gives the same low 32 bits.
+//
+// The Go compiler's arm64 back end folds a left shift into the 32-bit
+// ADD, ORR or EOR that uses it, and one of its rules for that folded
+// form evaluates a bit-field width of zero when the count turned out to
+// be the constant 0 only after the generic optimizations ran (the prove
+// pass removed a branch): the compiler panics with "ARM(64) bit field
+// width constant out of range" (go1.25 to go1.27). The rule applies to
+// a 32-bit result only, so the 64-bit form never reaches it. A count
+// that is a constant here is folded by the compiler's first pass and is
+// not affected.
+func hasVariableShl32Operand(v *ssa.Value) bool {
+	switch v.Op {
+	case ssa.OpAdd32, ssa.OpOr32, ssa.OpXor32:
+	default:
+		return false
+	}
+	for _, arg := range v.Args {
+		if arg.Op == ssa.OpShl32 && arg.Args[1].Op != ssa.OpConst32 {
+			return true
+		}
+	}
+	return false
+}
+
 func (em *ssaEmitter) wrapBinary(mode binaryMode, lhs, rhs ast.Expr, tok token.Token, v *ssa.Value) ast.Expr {
 	isUnsigned := mode&(1<<4) != 0
 	pureMode := mode &^ binaryMode(1<<4)
 	switch pureMode {
 	case binaryDirect:
+		if hasVariableShl32Operand(v) {
+			wide := &ast.BinaryExpr{
+				X:  &ast.CallExpr{Fun: newID("int64"), Args: []ast.Expr{lhs}},
+				Op: tok,
+				Y:  &ast.CallExpr{Fun: newID("int64"), Args: []ast.Expr{rhs}},
+			}
+			return &ast.CallExpr{Fun: newID("int32"), Args: []ast.Expr{wide}}
+		}
 		return &ast.BinaryExpr{X: lhs, Op: tok, Y: rhs}
 	case binaryShift:
 		var width int64 = 32

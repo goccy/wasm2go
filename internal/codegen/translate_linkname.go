@@ -246,6 +246,14 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 	for name, content := range platform {
 		files["base/"+name] = content
 	}
+	// And the step runtime, when the code counts its steps.
+	steps, err := t.stepsRuntime("base")
+	if err != nil {
+		return Result{}, err
+	}
+	for name, content := range steps {
+		files["base/"+name] = content
+	}
 
 	// Step 7: serialize main file.
 	t.currentChunk = chunkMain

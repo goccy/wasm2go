@@ -19,6 +19,12 @@ import (
 //go:embed helpers/linearmem_guard.go
 var linearMemGuardSrc string
 
+//go:embed helpers/linearmem_norace.go
+var linearMemNoRaceSrc string
+
+//go:embed helpers/linearmem_race.go
+var linearMemRaceSrc string
+
 //go:embed helpers/linearmem_mmap.go
 var linearMemMmapSrc string
 
@@ -29,7 +35,7 @@ var linearMemOtherSrc string
 // a module with linear memory, next to the Module struct (base/ in
 // multi-package output).
 func (t *translator) appendLinearMemoryFiles(files map[string][]byte) {
-	if len(t.mod.Memories) == 0 {
+	if len(t.mod.MemorySpace()) == 0 {
 		return
 	}
 	dir, pkg := "", t.opts.Package
@@ -37,9 +43,11 @@ func (t *translator) appendLinearMemoryFiles(files map[string][]byte) {
 		dir, pkg = "base/", "base"
 	}
 	for name, src := range map[string]string{
-		"linearmem_guard.go": linearMemGuardSrc,
-		"linearmem_mmap.go":  linearMemMmapSrc,
-		"linearmem_other.go": linearMemOtherSrc,
+		"linearmem_guard.go":  linearMemGuardSrc,
+		"linearmem_norace.go": linearMemNoRaceSrc,
+		"linearmem_race.go":   linearMemRaceSrc,
+		"linearmem_mmap.go":   linearMemMmapSrc,
+		"linearmem_other.go":  linearMemOtherSrc,
 	} {
 		files[dir+name] = []byte(strings.Replace(src, "package helpers", "package "+pkg, 1))
 	}
@@ -98,10 +106,10 @@ func (t *translator) linearMemoryLimit() uint64 { return memory64Limit(t.mod, t.
 
 // memory64Limit is linearMemoryLimit for mod translated with opts.
 func memory64Limit(mod *wasm.Module, opts Options) uint64 {
-	if !mod.Memory64() || len(mod.Memories) == 0 {
+	if !mod.Memory64() || len(mod.MemorySpace()) == 0 {
 		return 1 << 32
 	}
-	switch l := mod.Memories[0].Limits; {
+	switch l := mod.MemorySpace()[0].Limits; {
 	case l.HasMax:
 		return l.Max * 65536
 	case opts.Memory64Max != 0:
@@ -114,10 +122,10 @@ func memory64Limit(mod *wasm.Module, opts Options) uint64 {
 // memory64 limit past memReserveMax64, or below the memory's declared
 // minimum.
 func validateMemory64Limit(mod *wasm.Module, opts Options) error {
-	if !mod.Memory64() || len(mod.Memories) == 0 {
+	if !mod.Memory64() || len(mod.MemorySpace()) == 0 {
 		return nil
 	}
-	l := mod.Memories[0].Limits
+	l := mod.MemorySpace()[0].Limits
 	switch {
 	case l.HasMax && l.Max > memReserveMax64>>16:
 		return fmt.Errorf("wasm2go: the memory64 memory declares a maximum of %d pages, more than the %d bytes a reservation of address space may hold", l.Max, uint64(memReserveMax64))

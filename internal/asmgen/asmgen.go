@@ -3529,7 +3529,7 @@ func goAsmSymbol(qualified string) string {
 // outlining.)
 func ComputeGlobalOffsets(mod *wasm.Module) []int {
 	off := 0
-	if len(mod.Memories) > 0 {
+	if len(mod.MemorySpace()) > 0 {
 		off += 24 // Memory []byte slice header (data, len, cap on amd64/arm64)
 		off += 8  // MaxMem uint64
 		off += 8  // M unsafe.Pointer
@@ -3591,7 +3591,7 @@ func ComputeExcOffsets(mod *wasm.Module) *ExcOffsets {
 		return nil
 	}
 	off := 0
-	if len(mod.Memories) > 0 {
+	if len(mod.MemorySpace()) > 0 {
 		off += 24 + 8 + 8 // Memory + MaxMem + M
 	}
 	return &ExcOffsets{Pending: off, Tag: off + 4, Vals: off + 8}

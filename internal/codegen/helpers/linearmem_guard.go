@@ -80,10 +80,10 @@ var linearMappings = struct {
 	length map[uintptr]int
 }{length: map[uintptr]int{}}
 
-// mmapLinearMemory is syscall.Mmap of length bytes at offset 0, recorded in
-// linearMappings.
+// mmapLinearMemory maps length bytes from offset 0 of fd (mapAddressSpace)
+// and records the mapping in linearMappings.
 func mmapLinearMemory(fd, length, prot, flags int) ([]byte, error) {
-	mem, err := syscall.Mmap(fd, 0, length, prot, flags)
+	mem, err := mapAddressSpace(fd, length, prot, flags)
 	if err != nil {
 		return nil, err
 	}

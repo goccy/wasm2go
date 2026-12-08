@@ -308,6 +308,7 @@ func (se *structEmitter) region(b, stop *ssa.Block) ([]ast.Stmt, bool) {
 			if err != nil {
 				return nil, false
 			}
+			out = append(out, se.em.stepsStore()...)
 			out = append(out, rs)
 			b = nil
 		case ssa.BlockUnreachable:
@@ -326,6 +327,7 @@ func (se *structEmitter) region(b, stop *ssa.Block) ([]ast.Stmt, bool) {
 			if err != nil {
 				return nil, false
 			}
+			out = append(out, se.em.stepsStore()...)
 			out = append(out, ts)
 			b = nil
 		case ssa.BlockPlain:
@@ -572,6 +574,7 @@ func (se *structEmitter) blockValues(blk *ssa.Block) ([]ast.Stmt, error) {
 	if mask, ok := se.em.spinHeaders[blk.ID]; ok {
 		out = append(out, se.em.spinGuardStmts(mask)...)
 	}
+	out = append(out, se.em.stepsAtBlock(blk.ID)...)
 	valuesEnd := len(blk.Values)
 	if blk.Kind == ssa.BlockRet {
 		valuesEnd -= len(se.f.Sig.Results)
@@ -589,6 +592,7 @@ func (se *structEmitter) blockValues(blk *ssa.Block) ([]ast.Stmt, error) {
 		} else if len(pre) > 0 {
 			out = append(out, pre...)
 		}
+		out = append(out, se.em.stepsBeforeCall(v)...)
 		if se.hoist[v.ID] {
 			rhs, err := se.em.emitOp(v, se.emitExpr)
 			if err != nil {
@@ -607,6 +611,7 @@ func (se *structEmitter) blockValues(blk *ssa.Block) ([]ast.Stmt, error) {
 			out = append(out, stmt)
 		}
 		out = se.em.maybeMemBaseRefresh(out, v)
+		out = se.em.stepsAfterCall(out, v)
 	}
 	return out, nil
 }
