@@ -196,6 +196,7 @@ func TestWasi_HostFSAccessAsksTheHost(t *testing.T) {
 // symbolic link that leads out, absolute or relative, at the root or
 // deeper, to a file or to none, is refused as os.Root refuses it (EACCES).
 func TestWasi_HostFSAccessStaysInTheRoot(t *testing.T) {
+	requireRootRefusesTrailingSlashOut(t)
 	dir, outside := t.TempDir(), t.TempDir()
 	secret := filepath.Join(outside, "secret")
 	if err := os.WriteFile(secret, nil, 0o644); err != nil {
@@ -234,6 +235,33 @@ func TestWasi_HostFSAccessStaysInTheRoot(t *testing.T) {
 	// the call for it.
 	if err := fsys.Access("d/", uint32(wasiAccessRead|wasiAccessExec), false); runtime.GOOS == "linux" && err != nil || runtime.GOOS != "linux" && !errors.Is(err, errors.ErrUnsupported) {
 		t.Errorf("Access(d/): %v", err)
+	}
+}
+
+// requireRootRefusesTrailingSlashOut fails t, saying why, when the os.Root
+// of the Go the test is built with follows a symbolic link out of the root
+// where the name ends in "/", as releases before go1.25.12 in the 1.25
+// series and go1.26.5 in the 1.26 series do: HostFS leaves that refusal to
+// os.Root (see HostFS), so a runtime built with such a release does not
+// keep the guest in the root, and the tests of that would fail with no
+// word of the cause.
+func requireRootRefusesTrailingSlashOut(t *testing.T) {
+	t.Helper()
+	dir, outside := t.TempDir(), t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(dir, "out")); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := root.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if _, err := root.Stat("out/"); err == nil {
+		t.Fatalf("the os.Root of %s follows a link named with a trailing \"/\" out of the root, which go1.25.12 and go1.26.5 fixed; HostFS needs a release with the fix (see HostFS)", runtime.Version())
 	}
 }
 

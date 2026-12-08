@@ -47,7 +47,7 @@ type DirectAsmFn struct {
 // emits but fails to link would break the build instead of falling
 // back.
 func emitDirectAsmBody(mod *wasm.Module, name string, df DirectAsmFn, archName string, cfg Config, modOffs *ModuleOffsets, pool *ConstPool, importPath, rel string, calleeSig calleeResolver, fnOwner map[string]string, stats *BuildStats) (string, bool) {
-	if len(mod.Memories) > 0 && (modOffs == nil || modOffs.M != asmgen.ModuleMOffset) {
+	if len(mod.MemorySpace()) > 0 && (modOffs == nil || modOffs.M != asmgen.ModuleMOffset) {
 		fmt.Fprintf(os.Stderr, "wasm2go: direct-asm (%s): %s falls back: Module layout unverified (probe %v)\n",
 			archName, name, modOffs)
 		return "", false

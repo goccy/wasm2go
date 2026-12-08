@@ -871,9 +871,31 @@ func adoptLinearMemory(m *Module, minBytes, capBytes uint64) ([]byte, error) {
 	}
 	if reserve != nil {
 		m.memReserve = reserve
-		runtime.AddCleanup(m.threads, releaseLinearMemory, reserve)
+		m.threads.memCleanup = runtime.AddCleanup(m.threads, releaseLinearMemory, reserve)
 	}
 	return mem, nil
+}
+
+// releaseMemory gives back now the reservation the runtime made for m's
+// memory, instead of when the garbage collector finds the instance
+// unreachable: a reservation is address space, which a process that makes
+// instances faster than it collects them runs out of. The caller vouches
+// that nothing runs the instance's code or touches its memory any more;
+// the instance is left without a memory. A memory the constructor was
+// handed stays its caller's to release, and heap memory the collector's.
+// Once the runtime has made a reservation for m, the memory never moves
+// again, so the reservation is m.memReserve.
+func releaseMemory(m *Module) {
+	c := m.threads.memCleanup
+	if c == (runtime.Cleanup{}) {
+		return
+	}
+	c.Stop()
+	m.threads.memCleanup = runtime.Cleanup{}
+	reserve := m.memReserve
+	m.memory, m.memReserve, m.M = nil, nil, nil
+	m.memSize.Store(0)
+	releaseLinearMemory(reserve)
 }
 
 // adoptCallerMemory returns the memory a constructor was handed, memSize
@@ -2618,6 +2640,12 @@ type threadPool struct {
 	// parkedHook, when not nil, is told the address of each wait once it is
 	// parked: a test's notice that a waiter is there to be released.
 	parkedHook chan<- uint64
+	// memCleanup releases the reservation the runtime made for the
+	// instance's memory once neither the Module nor an agent copy of it is
+	// reachable (adoptLinearMemory); releaseMemory stops it when it gives
+	// the reservation back first, so that it cannot unmap a later mapping
+	// at the same address. Zero when the runtime made no reservation.
+	memCleanup runtime.Cleanup
 }
 
 // stop ends the waits of the agents on the memory once the instance has

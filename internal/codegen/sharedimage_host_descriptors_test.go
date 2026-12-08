@@ -38,15 +38,21 @@ import (
 	"gentest/pkg"
 )
 
-// open returns the descriptors the process has open.
+// open returns the descriptors the process has open. It reads the names
+// of /dev/fd only: os.ReadDir also looks at each entry, and on darwin the
+// entry of the Go runtime's kqueue cannot be looked at (EBADF).
 func open() map[int]bool {
-	entries, err := os.ReadDir("/dev/fd")
+	dir, err := os.Open("/dev/fd")
 	if err != nil {
 		panic(err)
 	}
+	names, err := dir.Readdirnames(-1)
+	if err := errors.Join(err, dir.Close()); err != nil {
+		panic(err)
+	}
 	fds := map[int]bool{}
-	for _, e := range entries {
-		fd, err := strconv.Atoi(e.Name())
+	for _, name := range names {
+		fd, err := strconv.Atoi(name)
 		if err != nil {
 			panic(err)
 		}

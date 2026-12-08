@@ -12157,9 +12157,10 @@ func (w *WasiStubs) pollOneoff(m *Module, abi wasiABI, inPtr, outPtr, nsubs, nev
 		// which then ends with nothing.
 		e := hostWaitFD{source: reader}
 		if file, isFile := reader.hostFile(); isFile {
+			// Asked for a Read only once poll(2) has found the descriptor
+			// without input (askReaders).
 			e.stream, e.want = file, hostWantInput
-		}
-		if _, nonblocking := reader.nonblockingFile(); !nonblocking {
+		} else {
 			// Asked for input from here on: what it reads ends the wait.
 			reader.request()
 		}
@@ -12181,6 +12182,23 @@ func (w *WasiStubs) pollOneoff(m *Module, abi wasiABI, inPtr, outPtr, nsubs, nev
 	if len(hostSet) > 0 {
 		hostErr = waitHostReady(hostSet, time.Now(), nil)
 		markHost()
+	}
+	// askReaders asks the readers of descriptors of the host's in blocking
+	// mode for a Read where poll(2) found no input: what the Read takes ends
+	// the wait, as does the end of a FIFO's input, which poll(2) does not
+	// report everywhere (hostPollReportsFIFOEnd). Input that is there stays
+	// in the descriptor, where this call and the next count it and a read
+	// takes it, instead of being in flight in a Read that has taken it and
+	// not yet kept it. (In non-blocking mode the descriptor is read without
+	// the reader once a Read it has in progress ends: readThroughReader.)
+	if hostErr == nil {
+		for _, e := range hostSet {
+			if reader, isReader := e.source.(*streamReader); isReader && e.stream != nil && !e.ready {
+				if _, nonblocking := reader.nonblockingFile(); !nonblocking {
+					reader.request()
+				}
+			}
+		}
 	}
 
 	// The call blocks the guest when nothing is ready yet and there is
@@ -12358,7 +12376,15 @@ func (w *WasiStubs) pollOneoff(m *Module, abi wasiABI, inPtr, outPtr, nsubs, nev
 		}
 		if op := ops[i]; op != nil && ev.isRead && errnos[i] == 0 {
 			if reader != nil {
+				// What the reader keeps, and what the descriptor of the
+				// host's behind it still holds (askReaders leaves input
+				// there).
 				nbytes = uint64(reader.pending())
+				if stream := hostSet[hostIndex[i]].stream; stream != nil {
+					n, err := streamPending(stream, hostSet[hostIndex[i]].hungUp)
+					w.reportError("poll_oneoff", err)
+					nbytes += n
+				}
 			} else if _, pending := op.aheadReady(); pending > 0 {
 				nbytes = uint64(pending)
 			} else if op.f != nil && hostIndex[i] < 0 {

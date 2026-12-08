@@ -358,3 +358,35 @@ func TestUnmapLinearMemory(t *testing.T) {
 		t.Fatal("unmapping an unmapped memory succeeded")
 	}
 }
+
+// releaseMemory gives the runtime's reservation back at once, and only
+// once; the instance is left without a memory.
+func TestReleaseMemoryGivesTheReservationBack(t *testing.T) {
+	m := newReservedModule(t, page)
+	reserve := m.memReserve
+	releaseMemory(m)
+	if m.memory != nil || m.memReserve != nil || m.M != nil || m.memSize.Load() != 0 {
+		t.Fatal("the released instance still has a memory")
+	}
+	if err := releaseReservation(reserve); err == nil {
+		t.Fatal("the reservation was still mapped after releaseMemory")
+	}
+	releaseMemory(m) // nothing left to give back
+}
+
+// A memory the constructor was handed is its caller's: releaseMemory
+// leaves it mapped.
+func TestReleaseMemoryLeavesAHandedMapping(t *testing.T) {
+	mem, err := mapLinearMemory(-1, 2*page, syscall.MAP_PRIVATE|syscall.MAP_ANON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := adoptedModule(mem, page, false)
+	releaseMemory(m)
+	if m.M == nil {
+		t.Fatal("releaseMemory took the caller's memory from the instance")
+	}
+	if err := unmapLinearMemory(mem); err != nil {
+		t.Fatalf("the caller's mapping was released: %v", err)
+	}
+}

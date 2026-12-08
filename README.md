@@ -55,7 +55,9 @@ wasm2go -dump -i module.wasm
 | `-dump`               | Print a summary of the parsed module instead of generating code. |
 | `-bulk-export-prefix` | Treat exports matching `<prefix><svc>_<mt>` as bulk-dispatch entries (one standalone `Inv_<svc>_<mt>` per match so the linker can drop unused ones). |
 | `-keep-dead-funcs`    | Disable whole-function dead-code elimination (useful for diffing). |
-| `-entry-exports`      | Comma-separated list of export names that are DCE roots; the literal value `NONE` means no export is a root. |
+| `-entry-exports`      | Comma-separated list of export names that are DCE roots; the literal value `NONE` means no export is a root. A list also limits the per-export wrappers to the listed exports, and an exported global it names gets an accessor. |
+| `-memory64-max`       | The most bytes a memory64 linear memory that declares no maximum may grow to (default 4 GiB); its accesses are compared with this limit. |
+| `-step-budget`        | Have the generated code count its steps, so that the host can limit them (`SetStepLimit`), read them (`Steps`) and stop the code from any goroutine (`Interrupt`). |
 | `-promotion-report`   | Write the memory-promotion report (JSON: per-function frame/rodata/slab classification) to this path. |
 
 The translator's output shape (SSA pipeline, data-sidecar layout,
