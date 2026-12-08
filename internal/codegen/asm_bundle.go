@@ -68,7 +68,7 @@ func isLinknameTrampolineBody(body *ast.BlockStmt) bool {
 // `//go:build !amd64 && !arm64` so it is dormant on the asm-target
 // GOARCHs (where the asm files supply the bodies); in PureOnly mode
 // the empty string, so the pure bodies compile everywhere.
-func splitForAsm(src []byte, pkg string, fallbackTag string) (shared, fallback []byte, err error) {
+func splitForAsm(src []byte, pkg string, fallbackTag string) (shared []byte, fallbacks [][]byte, err error) {
 	fset := token.NewFileSet()
 	// SkipObjectResolution: this split only reshuffles top-level decls
 	// and never inspects ident.Obj / file.Scope, so the parser's
@@ -126,11 +126,51 @@ func splitForAsm(src []byte, pkg string, fallbackTag string) (shared, fallback [
 	if err != nil {
 		return nil, nil, fmt.Errorf("render shared: %w", err)
 	}
-	fallbackSrc, err := renderFile(fset, pkg, fallbackTag, bodyDecls, imports)
-	if err != nil {
-		return nil, nil, fmt.Errorf("render fallback: %w", err)
+	for _, part := range splitByLines(fset, bodyDecls, pureFileMaxLines) {
+		fallbackSrc, err := renderFile(fset, pkg, fallbackTag, part, imports)
+		if err != nil {
+			return nil, nil, fmt.Errorf("render fallback: %w", err)
+		}
+		fallbacks = append(fallbacks, fallbackSrc)
 	}
-	return sharedSrc, fallbackSrc, nil
+	return sharedSrc, fallbacks, nil
+}
+
+// pureFileMaxLines bounds the lines of one file of function bodies. The Go
+// compiler keeps a line number in 20 bits: every line from 2^20 - 1 on is
+// reported as that line, and positions that collide confuse its inliner,
+// which takes two calls at one position for a recursive cycle and refuses
+// to inline them. A large module's bodies would then keep calls of helpers
+// that must be inlined (b2i32), which gcasm cannot carry into its assembly.
+// Half the limit leaves room for what the rendering adds.
+const pureFileMaxLines = 1 << 19
+
+// splitByLines cuts decls, in order, into runs whose source spans at most
+// max lines in all (a single longer declaration is a run of its own).
+// There is always at least one run, maybe empty.
+func splitByLines(fset *token.FileSet, decls []ast.Decl, max int) [][]ast.Decl {
+	var parts [][]ast.Decl
+	var cur []ast.Decl
+	lines := 0
+	for _, d := range decls {
+		n := fset.Position(d.End()).Line - fset.Position(d.Pos()).Line + 1
+		if len(cur) > 0 && lines+n > max {
+			parts = append(parts, cur)
+			cur, lines = nil, 0
+		}
+		cur = append(cur, d)
+		lines += n
+	}
+	return append(parts, cur)
+}
+
+// pureFileName is the name of the i-th file of function bodies of a
+// package whose first one is first (pkg_pure.go): pkg_pure_1.go, ...
+func pureFileName(first string, i int) string {
+	if i == 0 {
+		return first
+	}
+	return strings.TrimSuffix(first, ".go") + fmt.Sprintf("_%d.go", i)
 }
 
 // importInfo is one parsed import: its path and (when present) its

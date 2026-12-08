@@ -317,16 +317,19 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 		if !ok {
 			return Result{}, fmt.Errorf("missing %s after chunk serialization", origPath)
 		}
-		shared, fallback, err := splitForAsm(orig, fmt.Sprintf("p%d", chunkIdx), pureFallbackTag(t.opts))
+		shared, fallbacks, err := splitForAsm(orig, fmt.Sprintf("p%d", chunkIdx), pureFallbackTag(t.opts))
 		if err != nil {
 			return Result{}, fmt.Errorf("split %s: %w", origPath, err)
 		}
 		files[origPath] = shared
-		files[fmt.Sprintf("p%d/p%d_pure.go", chunkIdx, chunkIdx)] = fallback
+		for i, fallback := range fallbacks {
+			files[pureFileName(fmt.Sprintf("p%d/p%d_pure.go", chunkIdx, chunkIdx), i)] = fallback
+		}
 	}
 
 	t.reportMemMetrics()
 	t.appendSimdHelperFiles(files)
+	t.appendLinearMemoryFiles(files)
 	t.appendDirectAsmLayoutFile(files)
 	res := Result{Files: files, Sidecars: sidecars, FusedSimd: t.FusedTrees(), FusedLoops: t.FusedLoops(), Outlined: t.outlinedByChunk, OutlinedSigs: t.outlinedSigs, DirectAsmSSA: t.directAsmSSA}
 	if len(t.directAsmSSA) > 0 {

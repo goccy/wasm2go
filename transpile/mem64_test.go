@@ -20,6 +20,13 @@ func buildMem64(t *testing.T, fixture, mainBody string) string {
 	return buildMem64Main(t, fixture, "package main\n\nimport (\n\t\"fmt\"\n\n\t\"m64test/pkg\"\n)\n\nfunc main() {\n"+mainBody+"}\n", transpile.Options{})
 }
 
+// buildMem64With is buildMem64 with transpile options (Package and
+// OutputImportPath are set here).
+func buildMem64With(t *testing.T, fixture, mainBody string, opts transpile.Options) string {
+	t.Helper()
+	return buildMem64Main(t, fixture, "package main\n\nimport (\n\t\"fmt\"\n\n\t\"m64test/pkg\"\n)\n\nfunc main() {\n"+mainBody+"}\n", opts)
+}
+
 // buildMem64Main is buildMem64 with the whole main.go source and transpile
 // options (Package and OutputImportPath are set here).
 func buildMem64Main(t *testing.T, fixture, mainSrc string, opts transpile.Options) string {
@@ -139,10 +146,12 @@ func TestMem64BeyondFourGiB(t *testing.T) {
 	// 2 initial pages; +65536 pages lands at 4 GiB + 128 KiB, so the
 	// address 1<<32 is in bounds — one byte past everything wasm32
 	// can ever express.
-	dir := buildMem64(t, "cg_mem64big.wasm", `	m := pkg.New()
+	// The module declares no maximum: Memory64Max raises its limit past
+	// the 4 GiB default.
+	dir := buildMem64With(t, "cg_mem64big.wasm", `	m := pkg.New()
 	fmt.Println(m.Grow(65536))
 	fmt.Println(m.Rw(1<<32, 424242))
-`)
+`, transpile.Options{Memory64Max: 8 << 30})
 	got := runMem64(t, dir)
 	lines := strings.Split(got, "\n")
 	if len(lines) != 2 {

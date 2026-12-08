@@ -1,0 +1,131 @@
+package codegen
+
+import (
+	_ "embed"
+	"fmt"
+	"strings"
+
+	"github.com/goccy/wasm2go/internal/wasm"
+)
+
+// The linear-memory allocation runtime ships as whole files, like the SIMD
+// set: the guarded reservation needs syscall.Mmap and syscall.Mprotect, which
+// the syscall package provides together only on linux and darwin, so the
+// implementation is split by build tag rather than name-filtered out of
+// helpers.go. Its functions keep their lowercase names in both layouts — only
+// the helpers.go helpers that call them (initLinearMemory, memoryGrow) are
+// referenced across packages.
+
+//go:embed helpers/linearmem_guard.go
+var linearMemGuardSrc string
+
+//go:embed helpers/linearmem_mmap.go
+var linearMemMmapSrc string
+
+//go:embed helpers/linearmem_other.go
+var linearMemOtherSrc string
+
+// appendLinearMemoryFiles adds the allocation runtime to the output tree of
+// a module with linear memory, next to the Module struct (base/ in
+// multi-package output).
+func (t *translator) appendLinearMemoryFiles(files map[string][]byte) {
+	if len(t.mod.Memories) == 0 {
+		return
+	}
+	dir, pkg := "", t.opts.Package
+	if t.multiPackage {
+		dir, pkg = "base/", "base"
+	}
+	for name, src := range map[string]string{
+		"linearmem_guard.go": linearMemGuardSrc,
+		"linearmem_mmap.go":  linearMemMmapSrc,
+		"linearmem_other.go": linearMemOtherSrc,
+	} {
+		files[dir+name] = []byte(strings.Replace(src, "package helpers", "package "+pkg, 1))
+	}
+	files[dir+"linearmem_limit.go"] = []byte(t.linearMemoryLimitFile(pkg))
+}
+
+// linearMemoryLimitFile is the source of the generated package's
+// linearmem_limit.go: the bounds of the linear memory's reservation, which
+// the allocation runtime and memory.grow read (the helpers package has
+// stand-ins for them, linearmem_limit_stub.go). In multi-package output the
+// function bodies of the other packages test guardedLinearMemory through an
+// exported name, as they reach every helper (helperRef).
+func (t *translator) linearMemoryLimitFile(pkg string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "package %s\n\n", pkg)
+	b.WriteString("// The bounds of the linear memory's reservation (see linearmem_guard.go).\n")
+	b.WriteString("const (\n")
+	b.WriteString("\t// linearMemoryLimit is the most bytes the linear memory may grow to.\n")
+	fmt.Fprintf(&b, "\tlinearMemoryLimit uint64 = %d\n", t.linearMemoryLimit())
+	b.WriteString("\t// linearMemoryGuard is how far the reservation runs past the limit.\n")
+	fmt.Fprintf(&b, "\tlinearMemoryGuard uint64 = %d\n", uint64(linearMemoryGuardBytes))
+	b.WriteString(")\n")
+	if t.multiPackage {
+		b.WriteString("\n// GuardedLinearMemory is guardedLinearMemory for the module's other packages.\n")
+		b.WriteString("const GuardedLinearMemory = guardedLinearMemory\n")
+	}
+	return b.String()
+}
+
+// linearMemoryGuardBytes is how far a linear memory's reservation runs past
+// its limit (the most the memory may grow to): as far as a u32 static
+// offset plus the widest plain access can reach. A wasm32 access (a u32
+// address plus a u32 offset, computed without wrapping) then always lands
+// inside the reservation, and so does a memory64 one whose address is
+// below the limit and whose offset plus width is at most this much.
+const linearMemoryGuardBytes = 1<<32 + 1<<16
+
+// memReserveMax64 is the largest limit a memory64 reservation may have:
+// half the 48-bit address space the 64-bit hosts give a process (Linux
+// and macOS on amd64 and arm64 give it 2^47 bytes, which this would fill;
+// a request the host cannot place fails when it is mapped).
+const memReserveMax64 = 1 << 47
+
+// memory64DefaultMax is the limit of a memory64 memory that declares no
+// maximum, unless Options.Memory64Max gives another: 4 GiB.
+const memory64DefaultMax = 1 << 32
+
+// linearMemoryLimit is the most bytes the module's linear memory may grow
+// to, the limit of its reservation. A wasm32 memory's is 4 GiB, which its
+// addresses cannot pass, so its accesses need no check. A memory64
+// memory's is its declared maximum, or Options.Memory64Max
+// (memory64DefaultMax) when it declares none; the generated code compares
+// memory64 addresses with it as a constant. Translate has refused the
+// modules whose limit is not usable (validateMemory64Limit).
+func (t *translator) linearMemoryLimit() uint64 { return memory64Limit(t.mod, t.opts) }
+
+// memory64Limit is linearMemoryLimit for mod translated with opts.
+func memory64Limit(mod *wasm.Module, opts Options) uint64 {
+	if !mod.Memory64() || len(mod.Memories) == 0 {
+		return 1 << 32
+	}
+	switch l := mod.Memories[0].Limits; {
+	case l.HasMax:
+		return l.Max * 65536
+	case opts.Memory64Max != 0:
+		return (opts.Memory64Max + 0xffff) &^ 0xffff
+	}
+	return memory64DefaultMax
+}
+
+// validateMemory64Limit reports why mod cannot be translated with opts: a
+// memory64 limit past memReserveMax64, or below the memory's declared
+// minimum.
+func validateMemory64Limit(mod *wasm.Module, opts Options) error {
+	if !mod.Memory64() || len(mod.Memories) == 0 {
+		return nil
+	}
+	l := mod.Memories[0].Limits
+	switch {
+	case l.HasMax && l.Max > memReserveMax64>>16:
+		return fmt.Errorf("wasm2go: the memory64 memory declares a maximum of %d pages, more than the %d bytes a reservation of address space may hold", l.Max, uint64(memReserveMax64))
+	case !l.HasMax && opts.Memory64Max > memReserveMax64:
+		return fmt.Errorf("wasm2go: Memory64Max %d is more than the %d bytes a reservation of address space may hold", opts.Memory64Max, uint64(memReserveMax64))
+	}
+	if limit := memory64Limit(mod, opts); l.Min > limit>>16 {
+		return fmt.Errorf("wasm2go: the memory64 memory's minimum of %d pages exceeds its limit of %d bytes (Memory64Max, -memory64-max, sets the limit of a memory that declares no maximum)", l.Min, limit)
+	}
+	return nil
+}

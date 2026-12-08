@@ -20,6 +20,10 @@ const mmapSupported = true
 // mappable and everything past the image reads as zeros — which is what a
 // freshly grown wasm page must contain. Mapping past the end of the file
 // instead would fault with SIGBUS on first access.
+//
+// A wasm32 image sits at the start of a guarded reservation (mapLinearMemory):
+// everything past the ceiling faults, so no access the instance makes reaches
+// outside it. A memory64 image maps exactly the ceiling.
 func mmapImage(f *os.File, ceiling int) ([]byte, error) {
 	fi, err := f.Stat()
 	if err != nil {
@@ -33,8 +37,7 @@ func mmapImage(f *os.File, ceiling int) ([]byte, error) {
 			return nil, fmt.Errorf("wasm2go: sizing the shared memory image: %w", err)
 		}
 	}
-	mem, err := syscall.Mmap(int(f.Fd()), 0, ceiling,
-		syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|mapNoReserve)
+	mem, err := mapLinearMemory(int(f.Fd()), ceiling, syscall.MAP_PRIVATE|mapNoReserve)
 	if err != nil {
 		return nil, fmt.Errorf("wasm2go: mapping the shared memory image: %w", err)
 	}
@@ -46,8 +49,7 @@ func mmapImage(f *os.File, ceiling int) ([]byte, error) {
 // and IS the image — no intermediate buffer, no copy, no write-out. The
 // caller has already sized the file (sparse) to length.
 func mmapShared(f *os.File, length int) ([]byte, error) {
-	mem, err := syscall.Mmap(int(f.Fd()), 0, length,
-		syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
+	mem, err := mapLinearMemory(int(f.Fd()), length, syscall.MAP_SHARED)
 	if err != nil {
 		return nil, fmt.Errorf("wasm2go: mapping the image for in-place build: %w", err)
 	}
@@ -56,17 +58,18 @@ func mmapShared(f *os.File, length int) ([]byte, error) {
 
 // mmapAnonymous maps length bytes of zeros, private to the process: memory
 // of an instance's own that stays at one address, charged as it is written
-// (mapNoReserve).
+// (mapNoReserve), at the start of a guarded reservation like mmapImage's.
 func mmapAnonymous(length int) ([]byte, error) {
-	mem, err := syscall.Mmap(-1, 0, length,
-		syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANON|mapNoReserve)
+	mem, err := mapLinearMemory(-1, length, syscall.MAP_PRIVATE|syscall.MAP_ANON|mapNoReserve)
 	if err != nil {
 		return nil, fmt.Errorf("wasm2go: mapping memory of the instance's own: %w", err)
 	}
 	return mem, nil
 }
 
-func munmap(mem []byte) error { return syscall.Munmap(mem) }
+// munmap releases a mapping from mmapImage, mmapShared or mmapAnonymous:
+// the whole of it, reservation included, whatever length the slice has.
+func munmap(mem []byte) error { return unmapLinearMemory(mem) }
 
 // errImageLimit is the failure to make or extend an image of linear memory
 // past the process's limit on the size of a file (see imageFits).

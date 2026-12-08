@@ -117,6 +117,14 @@ type Options struct {
 	// () -> i32 in a module that imports the wasi runtime and has a linear
 	// memory, is a root either way.
 	EntryExports []string
+	// Memory64Max is the most bytes a memory64 linear memory that declares
+	// no maximum may grow to; 0 is 4 GiB. Rounded up to whole wasm pages.
+	// A memory64 memory lives at the head of a reservation of address
+	// space as long as its limit (this, or its declared maximum) plus a
+	// guard region, and the generated code compares its addresses with
+	// the limit as a constant; memory.grow past it fails. A memory whose
+	// declared minimum exceeds its limit is not translated.
+	Memory64Max uint64
 	// KeepDeadFuncs disables whole-function dead-code elimination.
 	// Useful for diffing / debugging.
 	KeepDeadFuncs bool
@@ -318,6 +326,9 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 		sidecars:     map[string][]byte{},
 		multiPackage: autoMultiPackage,
 	}
+	if err := validateMemory64Limit(m, opts); err != nil {
+		return Result{}, err
+	}
 	if len(opts.DirectAsmFuncs) > 0 {
 		t.directAsmSet = make(map[string]bool, len(opts.DirectAsmFuncs))
 		for _, name := range opts.DirectAsmFuncs {
@@ -369,6 +380,9 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	// emitHelpers runs (the pure fallback render), so lazy helperRef
 	// registration is too late — pre-register like the others.
 	t.helpers["wasm_trap_unreachable"] = true
+	// wasm_trap_memory_oob is the CALL target of gcasmTrapMemoryOOB,
+	// which every package of an asm bundle defines.
+	t.helpers["wasm_trap_memory_oob"] = true
 
 	// accessMemory is the host-facing synchronised window into linear
 	// memory (out-of-band writers like go-python's interrupter use it;
@@ -381,6 +395,13 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 		t.helpers["stopAgents"] = true
 		// onAgentEnd tells the WASI host of each agent that ends.
 		t.helpers["onAgentEnd"] = true
+		// The constructors and the export entry points reference these from
+		// the main package, which multi-package output renders after base's
+		// helper set is fixed.
+		t.helpers["initLinearMemory"] = true
+		t.helpers["adoptCallerMemory"] = true
+		t.helpers["memoryAccessTrap"] = true
+		t.helpers["setPanicOnFault"] = true
 		// The Module struct's memMu field needs "sync" — register it
 		// HERE, not only in emitModuleStruct: the multi-package path
 		// snapshots base's import set after emitHelpers but BEFORE
@@ -596,6 +617,7 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 		return res, err
 	}
 	t.appendSimdHelperFiles(res.Files)
+	t.appendLinearMemoryFiles(res.Files)
 	t.appendDirectAsmLayoutFile(res.Files)
 	res.FusedSimd = t.FusedTrees()
 	res.FusedLoops = t.FusedLoops()
@@ -791,7 +813,7 @@ func (t *translator) emitSharedImage(pkg string) (map[string][]byte, error) {
 // into Result.Files. On asm-target GOARCHs the pure file is dormant
 // and the asm bodies in `<pkg>/amd64.s` (and arm64.s) take over.
 func finalizeSinglePkgWithAsm(m *wasm.Module, opts Options, w io.Writer, goSrc []byte, sidecars map[string][]byte, auxFiles map[string][]byte) (Result, error) {
-	shared, fallback, err := splitForAsm(goSrc, opts.Package, pureFallbackTag(opts))
+	shared, fallbacks, err := splitForAsm(goSrc, opts.Package, pureFallbackTag(opts))
 	if err != nil {
 		return Result{}, fmt.Errorf("asm-bundle split: %w", err)
 	}
@@ -801,8 +823,9 @@ func finalizeSinglePkgWithAsm(m *wasm.Module, opts Options, w io.Writer, goSrc [
 	// The gcasm backend (transpile.Translate) captures these pure bodies
 	// and emits the per-arch asm that replaces them; codegen produces the
 	// shared file (to w) and the `<pkg>_pure.go` fallback only.
-	files := map[string][]byte{
-		opts.Package + "_pure.go": fallback,
+	files := map[string][]byte{}
+	for i, fallback := range fallbacks {
+		files[pureFileName(opts.Package+"_pure.go", i)] = fallback
 	}
 	return Result{
 		Files:    files,
@@ -1962,6 +1985,13 @@ func (t *translator) emitModuleStruct() ast.Decl {
 					Type:  t.forkModuleType(),
 				})
 		}
+		// memReserve is the part of the guarded reservation backing the
+		// memory that memory.grow may open in place (see the
+		// initLinearMemory and adoptCallerMemory helpers); nil otherwise.
+		fields = append(fields, &ast.Field{
+			Names: []*ast.Ident{newID(t.fieldName("memReserve"))},
+			Type:  &ast.ArrayType{Elt: newID("byte")},
+		})
 	}
 
 	return &ast.GenDecl{
@@ -2297,6 +2327,8 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 		Lhs: []ast.Expr{newID("m")},
 		Rhs: []ast.Expr{&ast.UnaryExpr{Op: token.AND, X: composite}},
 	})
+	// The start section runs guest code here.
+	body.List = append(body.List, t.propagatingEntryStmts()...)
 
 	// defaultReserveCap is the initial linear-memory slice capacity that
 	// NewWithWASI (and the non-WASI New) pass when emitReserve: minBytes plus
@@ -2408,20 +2440,18 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 		if memFromArg {
 			memRhs = newID("memory")
 		} else {
+			// The memory goes in a guarded reservation, which confines
+			// every access the generated code can form to the instance
+			// (see helpers/linearmem_guard.go).
 			memRhs = &ast.CallExpr{
-				Fun: newID("make"),
+				Fun: t.helperRef("initLinearMemory"),
 				Args: []ast.Expr{
-					&ast.ArrayType{Elt: newID("byte")},
-					lenArg,
-					capArg,
+					newID("m"),
+					&ast.CallExpr{Fun: newID("uint64"), Args: []ast.Expr{lenArg}},
+					&ast.CallExpr{Fun: newID("uint64"), Args: []ast.Expr{capArg}},
 				},
 			}
 		}
-		body.List = append(body.List, &ast.AssignStmt{
-			Tok: token.ASSIGN,
-			Lhs: []ast.Expr{t.fieldRef("memory")},
-			Rhs: []ast.Expr{memRhs},
-		})
 		// memSize is the size the guest sees; for a shared memory it is the
 		// only thing growth changes.
 		// The pointered shared-state fields exist exactly once, on the
@@ -2446,6 +2476,13 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 			Rhs: []ast.Expr{&ast.UnaryExpr{Op: token.AND, X: &ast.CompositeLit{
 				Type: t.threadPoolTypeExpr(),
 			}}},
+		})
+		// After the shared state: initLinearMemory ties the reservation's
+		// release to memSize, which every agent copy shares.
+		body.List = append(body.List, &ast.AssignStmt{
+			Tok: token.ASSIGN,
+			Lhs: []ast.Expr{t.fieldRef("memory")},
+			Rhs: []ast.Expr{memRhs},
 		})
 		sizeArg := ast.Expr(uintLit(minBytesU))
 		if memFromArg {
@@ -2482,6 +2519,18 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 					&ast.ExprStmt{X: &ast.CallExpr{Fun: newID("panic"), Args: []ast.Expr{
 						stringLit("wasm2go: memory size exceeds the memory handed in"),
 					}}},
+				}},
+			})
+			// The memory handed in is taken in place where its pages past
+			// the memory fault (a mapping of the runtime's), and copied
+			// into a reservation of the instance's own otherwise (see
+			// adoptCallerMemory).
+			body.List = append(body.List, &ast.AssignStmt{
+				Tok: token.ASSIGN,
+				Lhs: []ast.Expr{t.fieldRef("memory")},
+				Rhs: []ast.Expr{&ast.CallExpr{
+					Fun:  t.helperRef("adoptCallerMemory"),
+					Args: []ast.Expr{newID("m"), newID("memory"), newID("memSize"), newID(strconv.FormatBool(mem.Limits.Shared))},
 				}},
 			})
 		}
@@ -3537,7 +3586,7 @@ func (t *translator) emitShardedElementInit(initBody *ast.BlockStmt, defsEmitted
 //	return
 func (t *translator) buildSafeInvokeBody(callExpr ast.Expr) []ast.Stmt {
 	t.use("fmt")
-	var stmts []ast.Stmt
+	stmts := t.panicOnFaultStmts()
 	type snap struct{ saved, field string }
 	var snaps []snap
 	for i := range t.mod.Globals {
@@ -3561,6 +3610,18 @@ func (t *translator) buildSafeInvokeBody(callExpr ast.Expr) []ast.Stmt {
 		Rhs: []ast.Expr{&ast.CallExpr{Fun: newID("recover")}},
 	})
 	ifBody := &ast.BlockStmt{}
+	if t.guardsLinearMemory() {
+		// r = memoryAccessTrap(m, r): a fault in the linear-memory
+		// reservation is the guest's out-of-bounds access.
+		ifBody.List = append(ifBody.List, &ast.AssignStmt{
+			Tok: token.ASSIGN,
+			Lhs: []ast.Expr{newID("r")},
+			Rhs: []ast.Expr{&ast.CallExpr{
+				Fun:  t.helperRef("memoryAccessTrap"),
+				Args: []ast.Expr{newID("m"), newID("r")},
+			}},
+		})
+	}
 	for _, s := range snaps {
 		ifBody.List = append(ifBody.List, &ast.AssignStmt{
 			Tok: token.ASSIGN,
@@ -3607,6 +3668,83 @@ func (t *translator) buildSafeInvokeBody(callExpr ast.Expr) []ast.Stmt {
 	})
 	stmts = append(stmts, &ast.ReturnStmt{})
 	return stmts
+}
+
+// guardsLinearMemory reports whether the module has a linear memory, which
+// the constructors place in a guarded reservation.
+func (t *translator) guardsLinearMemory() bool {
+	return len(t.mod.Memories) > 0
+}
+
+// panicOnFaultStmts returns the entry-point preamble
+//
+//	defer setPanicOnFault(setPanicOnFault(true))
+//
+// for a module with a guarded memory: a guest access outside its memory
+// faults in the guard reservation, and this makes that fault a recoverable
+// panic on the calling goroutine instead of a fatal error, restoring the
+// caller's setting on return. Nil otherwise.
+func (t *translator) panicOnFaultStmts() []ast.Stmt {
+	if !t.guardsLinearMemory() {
+		return nil
+	}
+	set := func(arg ast.Expr) *ast.CallExpr {
+		return &ast.CallExpr{Fun: t.helperRef("setPanicOnFault"), Args: []ast.Expr{arg}}
+	}
+	return []ast.Stmt{&ast.DeferStmt{Call: set(set(newID("true")))}}
+}
+
+// propagatingEntryStmts returns the preamble of an entry point that lets a
+// trap reach its caller as a panic (the direct export wrappers, the
+// constructors that run the start section):
+//
+//	defer func(old bool) {
+//		setPanicOnFault(old)
+//		if r := recover(); r != nil {
+//			panic(memoryAccessTrap(m, r))
+//		}
+//	}(setPanicOnFault(true))
+//
+// One deferred call restores the caller's SetPanicOnFault setting and
+// re-raises a fault in the linear-memory reservation as the out-of-bounds
+// trap; its reference to m keeps the Module — and so the memory the guest is
+// running in — reachable for the whole call. Nil for a module without a
+// guarded memory.
+func (t *translator) propagatingEntryStmts() []ast.Stmt {
+	if !t.guardsLinearMemory() {
+		return nil
+	}
+	set := func(arg ast.Expr) *ast.CallExpr {
+		return &ast.CallExpr{Fun: t.helperRef("setPanicOnFault"), Args: []ast.Expr{arg}}
+	}
+	repanic := &ast.IfStmt{
+		Init: &ast.AssignStmt{
+			Tok: token.DEFINE,
+			Lhs: []ast.Expr{newID("r")},
+			Rhs: []ast.Expr{&ast.CallExpr{Fun: newID("recover")}},
+		},
+		Cond: &ast.BinaryExpr{X: newID("r"), Op: token.NEQ, Y: newID("nil")},
+		Body: &ast.BlockStmt{List: []ast.Stmt{&ast.ExprStmt{X: &ast.CallExpr{
+			Fun: newID("panic"),
+			Args: []ast.Expr{&ast.CallExpr{
+				Fun:  t.helperRef("memoryAccessTrap"),
+				Args: []ast.Expr{newID("m"), newID("r")},
+			}},
+		}}}},
+	}
+	return []ast.Stmt{&ast.DeferStmt{Call: &ast.CallExpr{
+		Fun: &ast.FuncLit{
+			Type: &ast.FuncType{Params: &ast.FieldList{List: []*ast.Field{{
+				Names: []*ast.Ident{newID("old")},
+				Type:  newID("bool"),
+			}}}},
+			Body: &ast.BlockStmt{List: []ast.Stmt{
+				&ast.ExprStmt{X: set(newID("old"))},
+				repanic,
+			}},
+		},
+		Args: []ast.Expr{set(newID("true"))},
+	}}}
 }
 
 // emitOneExportFunc emits one standalone dispatch function for a single
@@ -3744,7 +3882,7 @@ func (t *translator) emitExportWrappers() ([]ast.Decl, error) {
 			Recv: recv,
 			Name: newID(methodName),
 			Type: &ast.FuncType{Params: params, Results: results},
-			Body: &ast.BlockStmt{List: []ast.Stmt{bodyStmt}},
+			Body: &ast.BlockStmt{List: append(t.propagatingEntryStmts(), bodyStmt)},
 		})
 	}
 	// Per-export dispatch is always on whenever BulkExportPrefix
@@ -3780,6 +3918,12 @@ func (t *translator) emitExportWrappers() ([]ast.Decl, error) {
 			}}}
 		}
 		out = append(out, &ast.FuncDecl{
+			Doc: &ast.CommentGroup{List: []*ast.Comment{{
+				Text: "// Memory returns the linear memory. A memory in a guarded reservation\n" +
+					"// (wasm32 on 64-bit linux and darwin) lives outside the Go heap, so\n" +
+					"// the slice is valid only while m is reachable and its memory has\n" +
+					"// not been released.",
+			}}},
 			Recv: recv,
 			Name: newID("Memory"),
 			Type: &ast.FuncType{
@@ -4032,6 +4176,25 @@ func (t *translator) emitHelpers() ([]ast.Decl, error) {
 			out = append(out, fn)
 		}
 	}
+	// memoryOutOfBounds, the value the out-of-bounds traps panic with, is a
+	// type with a method, which the function-only extraction above cannot
+	// see. It stays unexported in both layouts: only base's helpers make it.
+	if t.helpers["wasm_trap_memory_oob"] {
+		for _, decl := range t.helpersFile.Decls {
+			switch d := decl.(type) {
+			case *ast.GenDecl:
+				if d.Tok == token.TYPE && len(d.Specs) == 1 && d.Specs[0].(*ast.TypeSpec).Name.Name == "memoryOutOfBounds" {
+					out = append(out, d)
+				}
+			case *ast.FuncDecl:
+				if d.Recv != nil && len(d.Recv.List) == 1 {
+					if id, ok := d.Recv.List[0].Type.(*ast.Ident); ok && id.Name == "memoryOutOfBounds" {
+						out = append(out, d)
+					}
+				}
+			}
+		}
+	}
 	if t.usesWasmExc {
 		for _, decl := range t.helpersFile.Decls {
 			gd, ok := decl.(*ast.GenDecl)
@@ -4086,6 +4249,8 @@ func (t *translator) emitHelpers() ([]ast.Decl, error) {
 				t.use("time")
 			case "sync":
 				t.use("sync")
+			case "debug":
+				t.use("runtime/debug")
 			}
 			return true
 		})

@@ -1,6 +1,7 @@
 package gcasm
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -1080,22 +1081,31 @@ func buildPkg(
 			names = append(names, n)
 		}
 		sort.Strings(names)
-		var pureSrc []byte
+		// A package's function bodies may span several files (codegen
+		// keeps each below the compiler's line limit), so a body is looked
+		// for in every pure file of the package.
+		var pureSrcs [][]byte
 		for name, data := range pure {
 			d := filepath.Dir(name)
 			if d == "." {
 				d = ""
 			}
-			if d == rel && strings.Contains(string(data), "func "+names[0]+"(") {
-				pureSrc = data
-				break
+			if d == rel {
+				pureSrcs = append(pureSrcs, data)
 			}
 		}
-		if pureSrc == nil {
+		if len(pureSrcs) == 0 {
 			return nil, fmt.Errorf("pure source with fallback fn %s not found", names[0])
 		}
 		for _, n := range names {
-			m := fnBodyRe(n).Find(pureSrc)
+			var m []byte
+			decl := []byte("func " + n + "(")
+			for _, src := range pureSrcs {
+				if bytes.Contains(src, decl) {
+					m = fnBodyRe(n).Find(src)
+					break
+				}
+			}
 			if m == nil {
 				return nil, fmt.Errorf("fallback body %s not extractable", n)
 			}
@@ -1197,12 +1207,14 @@ func buildPkg(
 		decl.WriteString("\t\"sync/atomic\"\n")
 	}
 	decl.WriteString("\t\"unsafe\"\n")
-	if rel != "" && rel != "base" {
+	// Multi-package output keeps the Module and the helpers in base.
+	_, multi := pkgSigs["base"]
+	if multi && rel != "base" {
 		fmt.Fprintf(&decl, "\n\tbase %q\n", importPath+"/base")
 	}
 	decl.WriteString(")\n\n")
 	decl.WriteString("var _ = unsafe.Pointer(nil)\n\n")
-	if rel != "" && rel != "base" {
+	if multi && rel != "base" {
 		decl.WriteString("var _ = base.Module{}\n\n")
 	}
 	decl.WriteString(declFns.String())
@@ -1261,9 +1273,19 @@ func buildPkg(
 		}
 		decl.WriteString("\n")
 	}
-	// Never-returning trap targets. Self-contained per package: the
-	// wasm_trap_* helpers live in base only under the multi-package
-	// layout. Messages match the pure trap helpers.
+	// Never-returning trap targets, one set per package. Messages match
+	// the pure trap helpers. gcasmTrapMemoryOOB, the direct-asm memory64
+	// access trap, panics with the helpers' out-of-bounds trap value
+	// itself, through wasm_trap_memory_oob (base's Wasm_trap_memory_oob
+	// in multi-package output).
+	trapOOB := "wasm_trap_memory_oob"
+	switch {
+	case rel == "base":
+		trapOOB = "Wasm_trap_memory_oob"
+	case multi:
+		trapOOB = "base.Wasm_trap_memory_oob"
+	}
+	fmt.Fprintf(&decl, "//go:noinline\nfunc gcasmTrapMemoryOOB() { %s() }\n\n", trapOOB)
 	decl.WriteString(`//go:noinline
 func gcasmTrapBounds() { panic("wasm: out of bounds access") }
 
@@ -1280,6 +1302,7 @@ func gcasmTrapOverflow() { panic("wasm: integer overflow") }
 func gcasmTrapUnreachable() { panic("wasm: unreachable") }
 
 var (
+	_ = gcasmTrapMemoryOOB
 	_ = gcasmTrapBounds
 	_ = gcasmTrapIndirectSig
 	_ = gcasmTrapDivZero

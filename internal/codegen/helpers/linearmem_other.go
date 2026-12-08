@@ -1,0 +1,27 @@
+//go:build !unix
+
+package helpers
+
+// Platforms without mmap keep linear memory on the Go heap. Nothing there
+// confines an out-of-bounds guest access to the instance's own memory; see
+// linearmem_guard.go for the guarded layout.
+
+const linearMemoryReserve = linearMemoryLimit + linearMemoryGuard
+
+const guardedLinearMemory = false
+
+func newLinearMemory(minBytes, capBytes uint64) (mem, reserve []byte, err error) {
+	return make([]byte, minBytes, capBytes), nil, nil
+}
+
+func commitLinearMemory(reserve []byte, from, to uint64) error { return nil }
+
+func releaseLinearMemory(mem []byte) {}
+
+// isLinearMapping is false: no memory here is guarded, so a constructor
+// takes every memory it is handed as it is.
+func isLinearMapping([]byte) bool { return false }
+
+func linearMappingReservation([]byte) ([]byte, bool) { return nil, false }
+
+func decommitLinearMemory(reserve []byte, from, to uint64) error { return nil }

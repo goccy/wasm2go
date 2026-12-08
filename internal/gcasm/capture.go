@@ -58,12 +58,15 @@ func Capture(pkgDir, pkgPath string) ([]*Fn, []*DataSym, error) {
 
 // captureArch compiles for a specific GOARCH and parses the listing.
 // Bundle generation must produce identical output on any host, so the
-// arch is pinned explicitly rather than inherited from the environment
-// (the primary dev machine is darwin/arm64 under Rosetta).
+// target is pinned explicitly rather than inherited from the environment
+// (the primary dev machine is darwin/arm64 under Rosetta). The OS is
+// linux: the bundle serves every OS of its arch, and the generated
+// bodies take the form of the bounds checks linux selects, where linear
+// memory is a guarded reservation (see the helpers' linearmem files).
 func captureArch(pkgDir, pkgPath, arch string) ([]*Fn, []*DataSym, error) {
 	cmd := exec.Command("go", "build", "-gcflags", pkgPath+"=-S", "./...")
 	cmd.Dir = pkgDir
-	cmd.Env = append(os.Environ(), "GOARCH="+arch)
+	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+arch)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return nil, nil, fmt.Errorf("gcasm capture: go build: %w\n%s", err, diagnostics(out))
