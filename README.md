@@ -18,18 +18,18 @@ flowchart LR
 
 ## Features
 
-| | Feature | What you get |
-|---|---|---|
-| 🔒 | **[Sandboxed memory](docs/security.md#memory-confinement)** | Linear memory lives in a guarded address-space reservation. An out-of-bounds access traps and never reaches host memory, with **zero per-access checks** for wasm32. (64-bit Linux and macOS) |
-| 🚫 | **[Deny-by-default host access](docs/security.md#host-access)** | The guest starts with no files, no network, no environment and no process spawn. Each capability is one field you set. |
-| ⏱️ | **[Deterministic CPU limits](docs/security.md#cpu-limits)** | A step budget stops a runaway guest after an exact amount of work; `Interrupt()` stops it from any goroutine. |
-| 🐄 | **[Copy-on-write instances](docs/memory-sharing.md)** | Snapshot an initialized instance once; every new instance maps it copy-on-write and re-runs nothing. An order of magnitude more instances fit in the same memory. |
-| 🏗️ | **[Builds at any size](docs/large-modules.md)** | Modules of tens of megabytes are split into a chain of packages automatically, which bounds the Go compiler's peak memory. Dead functions are dropped. |
-| ⚡ | **[Fast `go build` and `golangci-lint`](docs/large-modules.md#assembly-bodies)** | On arm64 and amd64 (`GOAMD64=v2`+), function bodies ship as assembly precompiled by the Go compiler itself, so tools do not parse millions of lines: lint **36.5 s → 3.3 s**. |
-| 🚀 | **[Native speed, instant start](docs/performance.md)** | No engine compiles the module at start-up, and a call into it is a Go function call: up to **81×** faster than a wasm runtime on short calls. |
-| 🧰 | **[POSIX-grade WASI](docs/wasi.md)** | A native WASI preview1 runtime is generated with the module: files, sockets, `fork`/`exec`, signals and threads. It builds for every `GOOS`. |
-| 🧬 | **Modern WebAssembly** | SIMD, threads and atomics, exception handling, memory64, bulk memory. |
-| 📦 | **No dependencies** | Generated code imports only the Go standard library. |
+| Feature | What you get |
+|---|---|
+| **[Sandboxed memory](docs/security.md#memory-confinement)** | Linear memory lives in a guarded address-space reservation. An out-of-bounds access traps and never reaches host memory, with **zero per-access checks** for wasm32. (64-bit Linux and macOS) |
+| **[Deny-by-default host access](docs/security.md#host-access)** | The guest starts with no files, no network, no environment and no process spawn. Each capability is one field you set. |
+| **[Deterministic CPU limits](docs/security.md#cpu-limits)** | A step budget stops a runaway guest after an exact amount of work; `Interrupt()` stops it from any goroutine. |
+| **[Copy-on-write instances](docs/memory-sharing.md)** | Snapshot an initialized instance once; every new instance maps it copy-on-write and re-runs nothing. An order of magnitude more instances fit in the same memory. |
+| **[Builds at any size](docs/large-modules.md)** | Modules of tens of megabytes are split into a chain of packages automatically, which bounds the Go compiler's peak memory. Dead functions are dropped. |
+| **[Fast `go build` and `golangci-lint`](docs/large-modules.md#assembly-bodies)** | On arm64 and amd64 (`GOAMD64=v2`+), function bodies ship as assembly precompiled by the Go compiler itself, so tools do not parse millions of lines: lint **36.5 s → 3.3 s**. |
+| **[Native speed, instant start](docs/performance.md)** | No engine compiles the module at start-up, and a call into it is a Go function call: up to **81×** faster than a wasm runtime on short calls. |
+| **[POSIX-grade WASI](docs/wasi.md)** | A native WASI preview1 runtime is generated with the module: files, sockets, `fork`/`exec`, signals and threads. It builds for every `GOOS`. |
+| **Modern WebAssembly** | SIMD, threads and atomics, exception handling, memory64, bulk memory. |
+| **No dependencies** | Generated code imports only the Go standard library. |
 
 ## Motivation
 
