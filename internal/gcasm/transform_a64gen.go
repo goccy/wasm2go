@@ -9,6 +9,11 @@ import (
 	"strings"
 )
 
+// a64SlotNamePat matches a gc frame-slot symbol name as printed in an
+// arm64 listing: an optional import-path-qualified prefix ending at the
+// last `.`/`·` (which may contain `-`), followed by a hyphen-free name.
+const a64SlotNamePat = `[A-Za-z_.·~](?:[A-Za-z0-9_./·~\-]*[.·])?[A-Za-z0-9_·~]*`
+
 var (
 	// arm64 numeric branch: `B<cond>\t<off>` / `JMP\t<off>`. gc prints
 	// conditional branches as BEQ/BNE/BLT/BHI/... and unconditional as
@@ -24,10 +29,15 @@ var (
 	a64FconstRe = regexp.MustCompile(`\$f(32|64)\.([0-9a-f]+)\(SB\)`)
 	// Named frame slot: `pkg.name<+->N(SP)` or `pkg.name(SP)`. gc's
 	// local names include import paths and autotmp tildes
-	// (`pkg.~408(SP)`), so the char class covers `~` too.
-	a64NamedSlotRe = regexp.MustCompile(`[A-Za-z_.·~][A-Za-z0-9_./·~]*(?:([+\-]\d+))?\(SP\)`)
+	// (`pkg.~408(SP)`), so the char class covers `~` too. The import
+	// path may contain `-` (`example.com/hy-phen/mod.x-8(SP)`), but
+	// arm64 also writes negative virtual-SP offsets with `-`, so `-`
+	// is only accepted inside the path part that ends at the final
+	// `.`/`·` separator; the name after it never contains `-`, which
+	// keeps the offset group bound to the trailing `[+-]N`.
+	a64NamedSlotRe = regexp.MustCompile(a64SlotNamePat + `(?:([+\-]\d+))?\(SP\)`)
 	// FP-relative arg reference: `pkg.name(FP)` / `pkg.name+N(FP)`.
-	a64FPRe = regexp.MustCompile(`[A-Za-z_.·~][A-Za-z0-9_./·~]*(?:([+\-]\d+))?\(FP\)`)
+	a64FPRe = regexp.MustCompile(a64SlotNamePat + `(?:([+\-]\d+))?\(FP\)`)
 	// Hardware-SP reference with a plain numeric offset: `N(RSP)`. gc
 	// emits these for ABIInternal outgoing stack-args it spills below a
 	// call (e.g. `MOVW R16, 8(RSP)`); base+index memory ops like
