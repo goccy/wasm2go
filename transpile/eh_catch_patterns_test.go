@@ -92,6 +92,13 @@ func TestTranspileEHCatchAllRethrow(t *testing.T) {
 	runEHFixture(t, "eh_catch_all_rethrow", "42")
 }
 
+// TestTranspileEHDeadCatchNestedTry: a typed catch whose try body cannot
+// raise, with a try + catch_all + rethrow in its handler. The dead clause
+// must be dropped instead of left as blocks unreachable from the entry.
+func TestTranspileEHDeadCatchNestedTry(t *testing.T) {
+	runEHFixture(t, "eh_dead_catch_nested_try", "7")
+}
+
 // TestTranspileEHDelegateSkip: delegate 1 forwards past the middle try's
 // catch_all straight to the outer catch $a. The middle handler must not run.
 func TestTranspileEHDelegateSkip(t *testing.T) {

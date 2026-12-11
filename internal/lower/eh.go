@@ -262,6 +262,15 @@ func (ls *lowerState) beginClause(f *ctrlFrame, catchAll bool, tagIdx uint32) (*
 	}
 	handler := ls.b.NewBlock(ssa.BlockPlain)
 	next := ls.b.NewBlock(ssa.BlockPlain)
+	if f.excDead {
+		// No exception reaches this try, so the tag test is never run.
+		// Leave the clause blocks without edges, so that PruneDeadBlocks
+		// drops them with the dispatch. Wiring the test here would make
+		// them look live and unreachable at once.
+		f.excChain = next
+		ls.b.SetCurrent(handler)
+		return handler, nil
+	}
 	cur := ls.b.Current()
 	cmp := ls.b.NewValue(ssa.OpEq32, ssa.TypeBool, f.excTagVal, ls.b.Const32(int32(tagIdx)))
 	cur.Kind = ssa.BlockIf
@@ -278,6 +287,11 @@ func (ls *lowerState) beginClause(f *ctrlFrame, catchAll bool, tagIdx uint32) (*
 // flag and forwards the exception outward.
 func (ls *lowerState) closeChain(f *ctrlFrame) {
 	if f.excChain == nil {
+		return
+	}
+	if f.excDead {
+		// No exception reaches this try, so it has nothing to forward.
+		f.excChain = nil
 		return
 	}
 	// The chain's no-match edge is emitted OUT OF LINE: the caller is in
