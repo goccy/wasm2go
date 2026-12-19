@@ -63,10 +63,13 @@ func Capture(pkgDir, pkgPath string) ([]*Fn, []*DataSym, error) {
 // linux: the bundle serves every OS of its arch, and the generated
 // bodies take the form of the bounds checks linux selects, where linear
 // memory is a guarded reservation (see the helpers' linearmem files).
+// GOARM64 is pinned to the baseline too: above v8.0 the compiler emits the
+// LSE atomics (LDADDAL, CASAL, ...) of the inline atomics without the
+// run-time feature test, and the bundle would fault on an ARMv8.0 machine.
 func captureArch(pkgDir, pkgPath, arch string) ([]*Fn, []*DataSym, error) {
 	cmd := exec.Command("go", "build", "-gcflags", pkgPath+"=-S", "./...")
 	cmd.Dir = pkgDir
-	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+arch)
+	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+arch, "GOARM64=v8.0")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return nil, nil, fmt.Errorf("gcasm capture: go build: %w\n%s", err, diagnostics(out))

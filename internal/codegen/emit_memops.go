@@ -472,23 +472,44 @@ func storeSpec(v *ssa.Value) (memOpSpec, bool) {
 // LDAR/STLR fault, and Go's race-free unaligned 64-bit atomics panic on
 // 32-bit-aligned addresses.)
 //
-// Everything else — sub-word loads/stores (CAS-loop lane math), RMW
-// families, cmpxchg, wait/notify, fence — keeps the helper form; those
-// either take closures or are far off any hot path.
+// Read-modify-write atomics (every family: add, sub, and, or, xor, xchg,
+// cmpxchg, at every width) are emitted as a call of a small helper that
+// takes the pointer computed here (helpers.go, "Read-modify-write atomics on
+// a pointer"):
+//
+//	int32(atomicRmwAddU32((*uint32)(unsafe.Add(mBase, <off>)), ui32(vN)))
+//	int32(atomicRmwAddLane(unsafe.Add(mBase, <off>), 0xffff, ui32(vN)))
+//
+// The helpers take no Module and no closure, so the Go compiler inlines
+// them: a full-width add becomes one LOCK XADD / LDADDAL. Lanes of 8 and 16
+// bits go through the ...Lane helpers, which work on the 32-bit word
+// holding the lane; the rmw32 forms of i64 are the 32-bit helpers with the
+// result zero-extended. Bounds and alignment are handled as for the inline
+// loads and stores above, which means two differences from the helpers
+// these replace: a misaligned access does not trap, and on a shared memory,
+// whose pages are committed up to its declared maximum, an access past
+// memory.size but within that maximum does not trap either (the helpers
+// compared every access with memory.size).
+//
+// Sub-word loads and stores, wait/notify and fence keep the helper form;
+// they are far off any hot path.
 
-// atomicInlineSpec describes one inlineable atomic helper: the
-// sync/atomic function stem, the unsigned element type, the load
-// result cast, and where the value operand sits for stores.
+// atomicInlineSpec describes one atomic op emitted inline: the width it
+// accesses and how it is rendered. A load or store names the sync/atomic
+// function (fn) and a read-modify-write the helper it calls (rmw).
 type atomicInlineSpec struct {
-	elemType string // uint32 / uint64: deref target and atomic operand type
-	fn       string // sync/atomic function name
-	loadCast string // int32 / int64 wrap on load results; "" for stores
+	elemType string // uint8 / uint16 / uint32 / uint64: the width accessed
+	fn       string // sync/atomic function name of a load or store
+	loadCast string // int32 / int64 wrap on load and read-modify-write results; "" for stores
 	isStore  bool
+
+	rmw     string // the read-modify-write helper; "" for a load or store
+	operand string // uint32 / uint64: the helper's operand type
+	cmpxchg bool   // two operands, expected and replacement
 }
 
 // atomicInlineSpecs maps OpAtomicCall helper names (lower.go feAtomics)
-// to their inline form. Only the four full-width aligned accesses
-// appear here — in both address widths, since the op itself is
+// to their inline form, in both address widths, since the op itself is
 // identical and only the effective-address arithmetic differs (see
 // memOffsetExpr / memOffsetExpr64); absence means "keep the helper
 // call".
@@ -501,6 +522,42 @@ var atomicInlineSpecs = map[string]atomicInlineSpec{
 	"atomicLoad64_m64":  {elemType: "uint64", fn: "LoadUint64", loadCast: "int64"},
 	"atomicStore32_m64": {elemType: "uint32", fn: "StoreUint32", isStore: true},
 	"atomicStore64_m64": {elemType: "uint64", fn: "StoreUint64", isStore: true},
+}
+
+func init() {
+	// The read-modify-write families, named as lower.go names them.
+	families := []string{"Add", "Sub", "And", "Or", "Xor", "Xchg", "Cmpxchg"}
+	sizes := []struct {
+		suffix   string
+		elemType string // the width accessed
+		result   string // the wasm result type
+	}{
+		{"32", "uint32", "int32"}, {"64", "uint64", "int64"},
+		{"32_8u", "uint8", "int32"}, {"32_16u", "uint16", "int32"},
+		{"64_8u", "uint8", "int64"}, {"64_16u", "uint16", "int64"}, {"64_32u", "uint32", "int64"},
+	}
+	for _, f := range families {
+		for _, sz := range sizes {
+			spec := atomicInlineSpec{
+				elemType: sz.elemType,
+				loadCast: sz.result,
+				operand:  "uint32",
+				cmpxchg:  f == "Cmpxchg",
+			}
+			switch sz.elemType {
+			case "uint8", "uint16":
+				spec.rmw = "atomicRmw" + f + "Lane"
+			case "uint32":
+				spec.rmw = "atomicRmw" + f + "U32"
+			case "uint64":
+				spec.rmw = "atomicRmw" + f + "U64"
+				spec.operand = "uint64"
+			}
+			name := "atomicRmw" + f + sz.suffix
+			atomicInlineSpecs[name] = spec
+			atomicInlineSpecs[name+"_m64"] = spec
+		}
+	}
 }
 
 // atomicInlineAccess reports whether the OpAtomicCall v is emitted inline
@@ -630,7 +687,6 @@ func (em *ssaEmitter) emitAtomicInline(v *ssa.Value, emitExpr func(*ssa.Value) (
 		return nil, false, err
 	}
 	em.useImport("unsafe")
-	em.useImport("sync/atomic")
 	added := &ast.CallExpr{
 		Fun: &ast.SelectorExpr{X: newID("unsafe"), Sel: newID("Add")},
 		Args: []ast.Expr{
@@ -638,6 +694,11 @@ func (em *ssaEmitter) emitAtomicInline(v *ssa.Value, emitExpr func(*ssa.Value) (
 			em.memOffsetExpr(baseExpr, offU, v.Args[0]),
 		},
 	}
+	if spec.rmw != "" {
+		expr, err := em.emitAtomicRmw(v, spec, added, emitExpr)
+		return expr, err == nil, err
+	}
+	em.useImport("sync/atomic")
 	ptr := &ast.CallExpr{
 		Fun:  &ast.ParenExpr{X: &ast.StarExpr{X: newID(spec.elemType)}},
 		Args: []ast.Expr{added},
@@ -655,4 +716,56 @@ func (em *ssaEmitter) emitAtomicInline(v *ssa.Value, emitExpr func(*ssa.Value) (
 	}
 	loaded := &ast.CallExpr{Fun: atomicFn, Args: []ast.Expr{ptr}}
 	return &ast.CallExpr{Fun: newID(spec.loadCast), Args: []ast.Expr{loaded}}, true, nil
+}
+
+// emitAtomicRmw renders a read-modify-write OpAtomicCall as a call of its
+// pointer helper (see "Inline atomics" above), given the address expression
+// the caller built:
+//
+//	int32(atomicRmwAddU32((*uint32)(<addr>), ui32(vN)))
+//	int64(atomicRmwCmpxchgU32((*uint32)(<addr>), uint32(ui64(vE)), uint32(ui64(vR))))
+//	int32(atomicRmwOrLane(<addr>, 0xff, ui32(vN)))
+//
+// A lane helper takes the byte address unconverted and the lane's mask.
+func (em *ssaEmitter) emitAtomicRmw(v *ssa.Value, spec atomicInlineSpec, addr ast.Expr, emitExpr func(*ssa.Value) (ast.Expr, error)) (ast.Expr, error) {
+	args := []ast.Expr{addr}
+	switch spec.elemType {
+	case "uint8", "uint16":
+		args = append(args, uintLit(1<<(8*memElemSize(spec.elemType))-1))
+	default:
+		args[0] = &ast.CallExpr{
+			Fun:  &ast.ParenExpr{X: &ast.StarExpr{X: newID(spec.operand)}},
+			Args: []ast.Expr{addr},
+		}
+	}
+	operands := v.Args[2:]
+	if len(operands) != 1 && !spec.cmpxchg || len(operands) != 2 && spec.cmpxchg {
+		return nil, fmt.Errorf("ssa emit: %v has %d operands", v.Aux, len(operands))
+	}
+	for _, o := range operands {
+		e, err := emitExpr(o)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, em.atomicOperandExpr(e, o.Type, spec.operand))
+	}
+	em.useHelper(spec.rmw)
+	call := &ast.CallExpr{Fun: em.helperRef(spec.rmw), Args: args}
+	return &ast.CallExpr{Fun: newID(spec.loadCast), Args: []ast.Expr{call}}, nil
+}
+
+// atomicOperandExpr converts e, a wasm i32 or i64 operand, to the helper's
+// unsigned operand type. The conversion goes through ui32/ui64 so that it
+// is a run-time one: uint32 of a negative constant does not compile.
+func (em *ssaEmitter) atomicOperandExpr(e ast.Expr, t ssa.Type, operand string) ast.Expr {
+	helper := "ui32"
+	if t == ssa.TypeI64 {
+		helper = "ui64"
+	}
+	em.useHelper(helper)
+	u := ast.Expr(&ast.CallExpr{Fun: em.helperRef(helper), Args: []ast.Expr{e}})
+	if helper == "ui64" && operand == "uint32" {
+		u = &ast.CallExpr{Fun: newID("uint32"), Args: []ast.Expr{u}}
+	}
+	return u
 }

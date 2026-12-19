@@ -1400,10 +1400,11 @@ func memoryCopy(m *Module, dst int32, src int32, n int32) {
 
 // ----- Threads-proposal atomics ---------------------------------------------
 //
-// Module-aware helpers behind OpAtomicCall (helper(m, addr, offset, ...)).
-// Effective addresses are computed in uint64 so base+offset cannot wrap;
-// misalignment traps, as the proposal requires (unlike plain loads/stores,
-// which tolerate it). 8/16-bit RMWs emulate subword atomicity with a CAS
+// Module-aware helpers behind OpAtomicCall (helper(m, addr, offset, ...)),
+// for the atomics the emitter does not render in line (codegen/emit_memops.go,
+// "Inline atomics"). Effective addresses are computed in uint64 so
+// base+offset cannot wrap; misalignment traps, as the proposal requires
+// (unlike plain loads/stores, which tolerate it). 8/16-bit RMWs emulate subword atomicity with a CAS
 // loop on the containing aligned 32-bit word — little-endian hosts only,
 // which is every architecture wasm2go targets.
 
@@ -1724,6 +1725,173 @@ func atomicRmwCmpxchg64_32uAt(m *Module, ea uint64, expected, replacement int64)
 		}
 		if atomic.CompareAndSwapUint32(p, cur, uint32(replacement)) {
 			return int64(cur)
+		}
+	}
+}
+
+// ----- Read-modify-write atomics on a pointer -------------------------------
+//
+// The emitter renders every read-modify-write atomic as a call of one of
+// these, with the pointer computed in line as for the inline atomic loads
+// and stores (emit_memops.go, atomicInlineSpecs). They take no Module and
+// no func value and are not marked //go:noinline, so the Go compiler inlines
+// them into the generated function: a full-width add, sub, and, or or xchg
+// becomes the one instruction sync/atomic's intrinsic is (LOCK XADD, LDADDAL,
+// SWPAL, ...), the rest a compare-and-swap loop. The full-width ones fit the
+// budget the inliner keeps for very large functions; in such a function the
+// lane ones stay a call, one deep instead of the helper chain's four.
+//
+// Every access is an atomic instruction, whether or not a thread was
+// spawned, so they also hold when agents the module did not spawn share the
+// memory. They return the old value, as the wasm instructions do.
+
+func atomicRmwAddU32(p *uint32, v uint32) uint32 { return atomic.AddUint32(p, v) - v }
+
+func atomicRmwSubU32(p *uint32, v uint32) uint32 { return atomic.AddUint32(p, -v) + v }
+
+func atomicRmwAndU32(p *uint32, v uint32) uint32 { return atomic.AndUint32(p, v) }
+
+func atomicRmwOrU32(p *uint32, v uint32) uint32 { return atomic.OrUint32(p, v) }
+
+func atomicRmwXchgU32(p *uint32, v uint32) uint32 { return atomic.SwapUint32(p, v) }
+
+func atomicRmwXorU32(p *uint32, v uint32) uint32 {
+	for {
+		cur := atomic.LoadUint32(p)
+		if atomic.CompareAndSwapUint32(p, cur, cur^v) {
+			return cur
+		}
+	}
+}
+
+// atomicRmwCmpxchgU32 stores replacement if *p is expected and returns what
+// *p held: a value it read that differs from expected, or expected once its
+// swap took place.
+func atomicRmwCmpxchgU32(p *uint32, expected, replacement uint32) uint32 {
+	for {
+		cur := atomic.LoadUint32(p)
+		if cur != expected || atomic.CompareAndSwapUint32(p, cur, replacement) {
+			return cur
+		}
+	}
+}
+
+func atomicRmwAddU64(p *uint64, v uint64) uint64 { return atomic.AddUint64(p, v) - v }
+
+func atomicRmwSubU64(p *uint64, v uint64) uint64 { return atomic.AddUint64(p, -v) + v }
+
+func atomicRmwAndU64(p *uint64, v uint64) uint64 { return atomic.AndUint64(p, v) }
+
+func atomicRmwOrU64(p *uint64, v uint64) uint64 { return atomic.OrUint64(p, v) }
+
+func atomicRmwXchgU64(p *uint64, v uint64) uint64 { return atomic.SwapUint64(p, v) }
+
+func atomicRmwXorU64(p *uint64, v uint64) uint64 {
+	for {
+		cur := atomic.LoadUint64(p)
+		if atomic.CompareAndSwapUint64(p, cur, cur^v) {
+			return cur
+		}
+	}
+}
+
+// atomicRmwCmpxchgU64 is atomicRmwCmpxchgU32 on 64 bits.
+func atomicRmwCmpxchgU64(p *uint64, expected, replacement uint64) uint64 {
+	for {
+		cur := atomic.LoadUint64(p)
+		if cur != expected || atomic.CompareAndSwapUint64(p, cur, replacement) {
+			return cur
+		}
+	}
+}
+
+// The lane helpers apply an op to the 8- or 16-bit lane at p, whose mask
+// (0xff or 0xffff) the emitter passes, in a 32-bit word holding it, and
+// return the lane's old value. and and or are one atomic instruction on the
+// word, the bits outside the lane left as they are; the others are a
+// compare-and-swap loop that changes only the lane's bits. Little-endian
+// lane order, as every target wasm2go has.
+
+// atomicLane returns the word holding the lane of the given mask at p and
+// the lane's shift in it. The word is the aligned one holding p, except for
+// a 16-bit lane at 3 mod 4, which the aligned word does not hold whole: that
+// lane gets the misaligned word ending with it (2 bytes before p). A
+// misaligned lane is not trapped, as a misaligned full-width inline atomic
+// is not; the word holding it is accessed as one where the hardware allows
+// it (amd64, arm64 with LSE2) and faults where it does not. Either word ends
+// within the lane or is aligned, so no access reaches past the lane's last
+// byte into a word that memory.size does not cover. The linear memory starts
+// at an address aligned to at least 8 bytes, so p's low bits are the
+// effective address's.
+func atomicLane(p unsafe.Pointer, mask uint32) (*uint32, uint32) {
+	a := uintptr(p) & 3
+	off := a - (a+uintptr(mask>>15))>>2 // 2 for a 16-bit lane at 3, else a
+	return (*uint32)(unsafe.Add(p, -off)), uint32(off) * 8
+}
+
+func atomicRmwAndLane(p unsafe.Pointer, mask, v uint32) uint32 {
+	word, shift := atomicLane(p, mask)
+	return (atomic.AndUint32(word, ^((^v&mask)<<shift)) >> shift) & mask
+}
+
+func atomicRmwOrLane(p unsafe.Pointer, mask, v uint32) uint32 {
+	word, shift := atomicLane(p, mask)
+	return (atomic.OrUint32(word, (v&mask)<<shift) >> shift) & mask
+}
+
+func atomicRmwAddLane(p unsafe.Pointer, mask, v uint32) uint32 {
+	word, shift := atomicLane(p, mask)
+	for {
+		cur := atomic.LoadUint32(word)
+		lane := (cur >> shift) & mask
+		if atomic.CompareAndSwapUint32(word, cur, cur^((lane^(lane+v))&mask)<<shift) {
+			return lane
+		}
+	}
+}
+
+func atomicRmwSubLane(p unsafe.Pointer, mask, v uint32) uint32 {
+	word, shift := atomicLane(p, mask)
+	for {
+		cur := atomic.LoadUint32(word)
+		lane := (cur >> shift) & mask
+		if atomic.CompareAndSwapUint32(word, cur, cur^((lane^(lane-v))&mask)<<shift) {
+			return lane
+		}
+	}
+}
+
+func atomicRmwXorLane(p unsafe.Pointer, mask, v uint32) uint32 {
+	word, shift := atomicLane(p, mask)
+	for {
+		cur := atomic.LoadUint32(word)
+		if atomic.CompareAndSwapUint32(word, cur, cur^(v&mask)<<shift) {
+			return (cur >> shift) & mask
+		}
+	}
+}
+
+func atomicRmwXchgLane(p unsafe.Pointer, mask, v uint32) uint32 {
+	word, shift := atomicLane(p, mask)
+	for {
+		cur := atomic.LoadUint32(word)
+		lane := (cur >> shift) & mask
+		if atomic.CompareAndSwapUint32(word, cur, cur^((lane^v)&mask)<<shift) {
+			return lane
+		}
+	}
+}
+
+// atomicRmwCmpxchgLane is the compare-exchange of the lane at p: expected
+// and replacement are wrapped to the lane's width, as the wasm instruction
+// wraps them.
+func atomicRmwCmpxchgLane(p unsafe.Pointer, mask, expected, replacement uint32) uint32 {
+	word, shift := atomicLane(p, mask)
+	for {
+		cur := atomic.LoadUint32(word)
+		lane := (cur >> shift) & mask
+		if lane != expected&mask || atomic.CompareAndSwapUint32(word, cur, cur^((lane^replacement)&mask)<<shift) {
+			return lane
 		}
 	}
 }
