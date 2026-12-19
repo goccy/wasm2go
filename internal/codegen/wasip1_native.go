@@ -3403,6 +3403,18 @@ type WASIConfig struct {
 	// host process's working directory, which it inherits without changing
 	// into it. Its error is the guest's spawn's errno. nil starts it in dir.
 	CommandDir func(dir string) (string, error)
+	// StartProcess starts each command the guest starts (Proc_spawn,
+	// Proc_exec), once Exec allowed it, in place of syscall.StartProcess,
+	// with the same arguments: path and argv are the command's, and attr
+	// gives its directory, its environment, its descriptors (attr.Files,
+	// which the command must get under their indexes) and its process
+	// group and terminal (attr.Sys). It returns the pid of the child it
+	// started, which the runtime signals and reaps by that pid, so it must
+	// neither wait for the child nor keep a descriptor for it (as
+	// os.StartProcess does on Linux). Its error is the guest's spawn's
+	// errno. nil is syscall.StartProcess. The runtime calls it on Linux and
+	// darwin; elsewhere it starts commands with os/exec.
+	StartProcess func(path string, argv []string, attr *syscall.ProcAttr) (pid int, err error)
 	// Process supplies the guest's identity and accounting: what getpid,
 	// getppid, the getuid family and times report, the pid whose
 	// /proc/PID/fd lists the guest's descriptors, and the umask the guest
