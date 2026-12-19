@@ -141,6 +141,15 @@ type Options struct {
 	// FuseLoops, whose loops are emitted without the Go code that takes
 	// the steps; a function an AsmOverrides body replaces takes none.
 	StepBudget bool
+	// CompressData stores the data segments compressed with
+	// compress/flate, in the sidecar data.bin.flate in place of data.bin.
+	// Each allocating constructor and InstallDataSegments inflate the
+	// active segments straight into linear memory, so the uncompressed
+	// bytes stay nowhere else. The passive segments, which memory.init
+	// reads at any time, are inflated once per process into a slice on
+	// the heap. A binary is smaller by what the compression saves, and
+	// an instance takes the time of the inflation to start.
+	CompressData bool
 	// KeepDeadFuncs disables whole-function dead-code elimination.
 	// Useful for diffing / debugging.
 	KeepDeadFuncs bool
@@ -421,6 +430,17 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 		t.helpers["adoptCallerMemory"] = true
 		t.helpers["memoryAccessTrap"] = true
 		t.helpers["setPanicOnFault"] = true
+		// The constructors inflate the compressed data segments from the
+		// main package, too.
+		if opts.CompressData {
+			for _, ds := range m.Datas {
+				if ds.Passive {
+					t.helpers["inflatePassiveData"] = true
+				} else {
+					t.helpers["inflateData"] = true
+				}
+			}
+		}
 		// The Module struct's memMu field needs "sync" — register it
 		// HERE, not only in emitModuleStruct: the multi-package path
 		// snapshots base's import set after emitHelpers but BEFORE
@@ -902,6 +922,9 @@ func (t *translator) emitSidecarDecls() []ast.Decl {
 		}
 		decls = append(decls, gd)
 	}
+	if fb := t.flateData; fb != nil && t.hasPassiveData() {
+		decls = append(decls, t.passiveDataDecl(fb))
+	}
 	return decls
 }
 
@@ -1016,6 +1039,9 @@ type translator struct {
 	// passiveLocs maps original data-segment index → its span in the data.bin
 	// blob, for passive segments only (dataSegs views are sliced from these).
 	passiveLocs map[int]blobSpan
+	// flateData is the compressed data blob of CompressData, built once
+	// for every constructor that emits the data segments (nil until then).
+	flateData *flateBlob
 
 	// sidecars maps sidecar filename → bytes (populated when DataSidecar is true).
 	sidecars map[string][]byte
@@ -2819,7 +2845,9 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 	// `data.bin` file (//go:embed in the output package) and the generated
 	// code slices it by offset/length per segment. This avoids producing
 	// thousands of tiny sidecar files for wasm modules that emit one
-	// segment per string literal.
+	// segment per string literal. With CompressData the blob is
+	// data.bin.flate instead, and one call inflates the active spans into
+	// memory (see flatedata.go).
 	//
 	// installCalls collects the calls of the copies for InstallDataSegments,
 	// emitted with the allocating constructors.
@@ -2918,6 +2946,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 		// guest's request (for LLVM shared-memory output, from the
 		// __wasm_init_memory start function, exactly once).
 		t.passiveLocs = make(map[int]blobSpan)
+		activeLen := len(concat)
 		for i, ds := range t.mod.Datas {
 			if !ds.Passive {
 				continue
@@ -2925,7 +2954,39 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 			t.passiveLocs[i] = blobSpan{start: len(concat), length: len(ds.Bytes)}
 			concat = append(concat, ds.Bytes...)
 		}
-		t.sidecars["data.bin"] = concat
+		if t.opts.CompressData {
+			if t.flateData == nil {
+				spans := make([]dataSpan, len(segs))
+				for i, s := range segs {
+					spans[i] = dataSpan{memOff: s.memOff, bytes: concat[s.start : s.start+s.length]}
+				}
+				t.flateData = newFlateBlob(spans, concat[activeLen:])
+			}
+			// The passive views below are relative to the inflated passive
+			// bytes, not to the whole blob.
+			for i, loc := range t.passiveLocs {
+				loc.start -= activeLen
+				t.passiveLocs[i] = loc
+			}
+			t.sidecars[flateDataName] = t.flateData.data
+			if len(segs) > 0 && !memFromArg {
+				call := &ast.ExprStmt{X: &ast.CallExpr{
+					Fun: t.helperRef("inflateData"),
+					Args: []ast.Expr{
+						&ast.SelectorExpr{X: newID("m"), Sel: newID(t.fieldName("memory"))},
+						&ast.SliceExpr{
+							X:    newID("wasm2goData_" + sanitizeFilename(flateDataName)),
+							High: uintLit(uint64(t.flateData.activeLen)),
+						},
+					},
+				}}
+				body.List = append(body.List, call)
+				installCalls = append(installCalls, call)
+			}
+			segs = nil
+		} else {
+			t.sidecars["data.bin"] = concat
+		}
 		blobIdent := newID("wasm2goData_" + sanitizeFilename("data.bin"))
 		const dataChunkSize = 256
 		nChunks := (len(segs) + dataChunkSize - 1) / dataChunkSize
@@ -2985,7 +3046,18 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 	// data-section indices so memory.init can name them. The blob is the same
 	// embedded data.bin the active segments use; passive bytes were appended
 	// after the active spans by the emission above.
+	// With CompressData the views are into the passive bytes, which are
+	// inflated once per process (see emitSidecarDecls).
 	if t.hasPassiveData() {
+		blob := ast.Expr(newID("wasm2goData_" + sanitizeFilename("data.bin")))
+		if t.opts.CompressData {
+			blob = newID("__passiveData")
+			body.List = append(body.List, &ast.AssignStmt{
+				Tok: token.DEFINE,
+				Lhs: []ast.Expr{blob},
+				Rhs: []ast.Expr{&ast.CallExpr{Fun: newID(passiveDataVar)}},
+			})
+		}
 		elts := make([]ast.Expr, len(t.mod.Datas))
 		for i, ds := range t.mod.Datas {
 			if !ds.Passive {
@@ -2994,7 +3066,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 			}
 			loc := t.passiveLocs[i]
 			elts[i] = &ast.SliceExpr{
-				X:    newID("wasm2goData_" + sanitizeFilename("data.bin")),
+				X:    blob,
 				Low:  uintLit(uint64(loc.start)),
 				High: uintLit(uint64(loc.start + loc.length)),
 			}
@@ -4246,6 +4318,10 @@ func (t *translator) emitHelpers() ([]ast.Decl, error) {
 				t.use("time")
 			case "bytes":
 				t.use("bytes")
+			case "flate":
+				t.use("compress/flate")
+			case "io":
+				t.use("io")
 			case "sync":
 				t.use("sync")
 			}

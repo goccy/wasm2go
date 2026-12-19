@@ -4,7 +4,8 @@ A wasm build of a language runtime holds tens of megabytes of code. A
 naive translation produces one Go package that the Go compiler cannot
 build in reasonable time or memory, and that every linter has to parse.
 wasm2go shapes its output so that the module builds, and so that tools
-stay fast. All of it is automatic; there is no option to tune.
+stay fast. All of it is automatic. The one option is the compression
+of the data segments.
 
 | Problem | What wasm2go does |
 |---|---|
@@ -14,7 +15,29 @@ stay fast. All of it is automatic; there is no option to tune.
 | Unused code is still compiled | [drops unreachable functions](#dead-code-elimination) |
 | `go build` and linters parse every function body | [ships function bodies as assembly on amd64 and arm64](#assembly-bodies) |
 | Deeply nested control flow overflows `go/parser` | falls back to `goto` form past a nesting cap |
-| Data segments bloat the source | stores them in an embedded `data.bin` |
+| Data segments bloat the source | stores them in an embedded `data.bin`, [compressed](#compressed-data) on request |
+
+## Compressed data
+
+`-compress-data` stores the data segments compressed with the standard
+library's `compress/flate`, in `data.bin.flate` in place of `data.bin`.
+The binary is smaller, and each instance spends the time to inflate
+the segments when it starts.
+
+| Module | `data.bin` | `data.bin.flate` | Stripped binary | `New` |
+|---|---:|---:|---:|---:|
+| CPython 3.14 | 2.9 MB | 1.2 MB | 26.5 → 24.9 MB | 0.7 → 11 ms |
+| Perl 5 | 7.3 MB | 2.2 MB | 23.7 → 18.8 MB | 1.3 → 16 ms |
+
+The binaries above hold the module and a program that creates one
+instance, built with `-pure` on linux/amd64.
+
+- `New` and `InstallDataSegments` inflate the active segments straight
+  into linear memory. No other copy of them stays in the process.
+- The passive segments, which `memory.init` reads, are inflated once
+  per process into a slice on the heap that every instance shares.
+- `NewWithMemory` and `NewFromSnapshot` inflate no active segment, as
+  they copy none: the memory they take holds them already.
 
 ## Package chain
 

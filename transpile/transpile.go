@@ -45,7 +45,8 @@ type Options = codegen.Options
 
 // Result holds the auxiliary outputs of Translate:
 //
-//   - Sidecars: data files (e.g. the data.bin //go:embed blob).
+//   - Sidecars: data files (e.g. the data.bin //go:embed blob, or
+//     data.bin.flate with CompressData).
 //   - Files: in multi-package mode, the relative-path → contents map of
 //     every generated Go file; nil in single-file mode.
 //   - AuxFiles: extra Go-source files that must land next to the main

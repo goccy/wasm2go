@@ -404,3 +404,25 @@ func TestPureOnlyFlag(t *testing.T) {
 		t.Fatal("pure mode must not emit arch-tagged asm bodies")
 	}
 }
+
+// TestCompressDataFlag writes the data segments to data.bin.flate, not to
+// data.bin, and embeds that file.
+func TestCompressDataFlag(t *testing.T) {
+	dir := t.TempDir()
+	outFile := filepath.Join(dir, "out.go")
+	runMain(t, "-i", memoryWasm(t), "-o", outFile, "-import", "example.com/test/pkg", "-pure", "-compress-data")
+
+	data, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatalf("reading output: %v", err)
+	}
+	if !strings.Contains(string(data), "//go:embed data.bin.flate") {
+		t.Errorf("output does not embed data.bin.flate:\n%s", data)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "data.bin.flate")); err != nil {
+		t.Errorf("data.bin.flate: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "data.bin")); !os.IsNotExist(err) {
+		t.Errorf("data.bin written with -compress-data (stat error %v)", err)
+	}
+}
