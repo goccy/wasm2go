@@ -164,6 +164,43 @@ var fixtures = []fixture{
 		},
 	},
 	{
+		// Every read-modify-write atomic family at every width and lane
+		// position, emitted through the pointer helpers.
+		name:    "cg_atomics_rmw.wasm",
+		threads: true,
+		calls: []call{
+			{export: "add", args: []uint64{1}, argTypes: []wasm.ValType{wasm.ValI64}, resType: wasm.ValI64},
+			{export: "add", args: []uint64{0xffffffffffffffff}, argTypes: []wasm.ValType{wasm.ValI64}, resType: wasm.ValI64},
+			{export: "add", args: []uint64{0x8000000000000001}, argTypes: []wasm.ValType{wasm.ValI64}, resType: wasm.ValI64},
+			{export: "add", args: []uint64{0x123456789}, argTypes: []wasm.ValType{wasm.ValI64}, resType: wasm.ValI64},
+			{export: "sub", args: []uint64{1}, argTypes: []wasm.ValType{wasm.ValI64}, resType: wasm.ValI64},
+			{export: "sub", args: []uint64{0xffffffffffffffff}, argTypes: []wasm.ValType{wasm.ValI64}, resType: wasm.ValI64},
+			{export: "sub", args: []uint64{0x8000000000000001}, argTypes: []wasm.ValType{wasm.ValI64}, resType: wasm.ValI64},
+			{export: "sub", args: []uint64{0x123456789}, argTypes: []wasm.ValType{wasm.ValI64}, resType: wasm.ValI64},
+			{export: "and", args: []uint64{1}, argTypes: []wasm.ValType{wasm.ValI64}, resType: wasm.ValI64},
+			{export: "and", args: []uint64{0xffffffffffffffff}, argTypes: []wasm.ValType{wasm.ValI64}, resType: wasm.ValI64},
+			{export: "and", args: []uint64{0x8000000000000001}, argTypes: []wasm.ValType{wasm.ValI64}, resType: wasm.ValI64},
+			{export: "and", args: []uint64{0x123456789}, argTypes: []wasm.ValType{wasm.ValI64}, resType: wasm.ValI64},
+			{export: "or", args: []uint64{1}, argTypes: []wasm.ValType{wasm.ValI64}, resType: wasm.ValI64},
+			{export: "or", args: []uint64{0xffffffffffffffff}, argTypes: []wasm.ValType{wasm.ValI64}, resType: wasm.ValI64},
+			{export: "or", args: []uint64{0x8000000000000001}, argTypes: []wasm.ValType{wasm.ValI64}, resType: wasm.ValI64},
+			{export: "or", args: []uint64{0x123456789}, argTypes: []wasm.ValType{wasm.ValI64}, resType: wasm.ValI64},
+			{export: "xor", args: []uint64{1}, argTypes: []wasm.ValType{wasm.ValI64}, resType: wasm.ValI64},
+			{export: "xor", args: []uint64{0xffffffffffffffff}, argTypes: []wasm.ValType{wasm.ValI64}, resType: wasm.ValI64},
+			{export: "xor", args: []uint64{0x8000000000000001}, argTypes: []wasm.ValType{wasm.ValI64}, resType: wasm.ValI64},
+			{export: "xor", args: []uint64{0x123456789}, argTypes: []wasm.ValType{wasm.ValI64}, resType: wasm.ValI64},
+			{export: "xchg", args: []uint64{1}, argTypes: []wasm.ValType{wasm.ValI64}, resType: wasm.ValI64},
+			{export: "xchg", args: []uint64{0xffffffffffffffff}, argTypes: []wasm.ValType{wasm.ValI64}, resType: wasm.ValI64},
+			{export: "xchg", args: []uint64{0x8000000000000001}, argTypes: []wasm.ValType{wasm.ValI64}, resType: wasm.ValI64},
+			{export: "xchg", args: []uint64{0x123456789}, argTypes: []wasm.ValType{wasm.ValI64}, resType: wasm.ValI64},
+			{export: "cmpxchg", args: []uint64{1}, argTypes: []wasm.ValType{wasm.ValI64}, resType: wasm.ValI64},
+			{export: "cmpxchg", args: []uint64{0xffffffffffffffff}, argTypes: []wasm.ValType{wasm.ValI64}, resType: wasm.ValI64},
+			{export: "cmpxchg", args: []uint64{0x8000000000000001}, argTypes: []wasm.ValType{wasm.ValI64}, resType: wasm.ValI64},
+			{export: "cmpxchg", args: []uint64{0x123456789}, argTypes: []wasm.ValType{wasm.ValI64}, resType: wasm.ValI64},
+			{export: "const_operands", resType: wasm.ValI64},
+		},
+	},
+	{
 		// br_table selecting on a comparison result (SSA type bool): must
 		// verify and route 0/1 correctly. Mirrors SpiderMonkey's Intl build.
 		name: "cg_brtable_bool.wasm",

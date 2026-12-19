@@ -33,26 +33,27 @@ func translateSpinguard(t *testing.T) (string, string, codegen.Result) {
 }
 
 // TestSpinGuardInjection pins where the bare-atomic-spin preemption
-// guard lands: exactly the two bare spin loops (i32 and i64 waits with
-// no call in the body) get a spinRelax call and the counter local; the
+// guard lands: exactly the bare spin loops (i32 and i64 waits with no
+// call in the body, a big-bodied one, and a compare-exchange retried with
+// no call) get a spinRelax call and the counter local; the
 // same wait with a direct call in the body, and a loop spinning on a
 // plain (non-atomic) load, must stay untouched.
 func TestSpinGuardInjection(t *testing.T) {
 	_, all, _ := translateSpinguard(t)
-	if got := strings.Count(all, "__spinGuard++"); got != 3 {
-		t.Errorf("spin guard sites = %d, want 3 (bare_spin, bare_spin64, big_spin)", got)
+	if got := strings.Count(all, "__spinGuard++"); got != 4 {
+		t.Errorf("spin guard sites = %d, want 4 (bare_spin, bare_spin64, big_spin, rmw_spin)", got)
 	}
 	// The minimal spins get the widest interval; big_spin's body carries
 	// dozens of values, so its derived interval is proportionally
 	// shorter — the guard budget is time, not iterations.
-	if got := strings.Count(all, "if __spinGuard&16383 == 0 {"); got != 2 {
-		t.Errorf("spin guard cold branches at max interval = %d, want 2", got)
+	if got := strings.Count(all, "if __spinGuard&16383 == 0 {"); got != 3 {
+		t.Errorf("spin guard cold branches at max interval = %d, want 3", got)
 	}
 	if got := strings.Count(all, "if __spinGuard&2047 == 0 {"); got != 1 {
 		t.Errorf("spin guard cold branches at derived big-body interval = %d, want 1", got)
 	}
-	if got := strings.Count(all, "var __spinGuard uint32"); got != 3 {
-		t.Errorf("__spinGuard declarations = %d, want 3", got)
+	if got := strings.Count(all, "var __spinGuard uint32"); got != 4 {
+		t.Errorf("__spinGuard declarations = %d, want 4", got)
 	}
 	if !strings.Contains(all, "func spinRelax(") {
 		t.Error("spinRelax helper source not included")
@@ -81,11 +82,11 @@ import (
 func main() {
 	m := pkg.New()
 	m.BigSpin(1) // exits on the first check; pins that the guarded big-body loop runs
-	fmt.Println(m.BareSpin(1), m.BareSpin64(1), m.SpinWithCall(1), m.PlainLoop(1))
+	fmt.Println(m.BareSpin(1), m.BareSpin64(1), m.SpinWithCall(1), m.PlainLoop(1), m.RmwSpin(7))
 }
 `
 	got := runGoSnippetNoRace(t, src, main, res.Sidecars, filesWithAux(res))
-	if strings.TrimSpace(got) != "0 0 0 0" {
-		t.Errorf("guarded spins: got %q, want \"0 0 0 0\"", got)
+	if strings.TrimSpace(got) != "0 0 0 0 7" {
+		t.Errorf("guarded spins: got %q, want \"0 0 0 0 7\"", got)
 	}
 }
