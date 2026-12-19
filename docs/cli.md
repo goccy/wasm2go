@@ -19,6 +19,7 @@ runtime) is derived from the input.
 | `-pkg` | Go package name (default: `wasm2go`). |
 | `-import` | Go import path of the generated package (required). |
 | `-dump` | Print a summary of the module instead of generating code. |
+| `-compress-data` | Store the data segments compressed, in `data.bin.flate`. See [Large modules](large-modules.md#compressed-data). |
 
 ## Exports and dead code
 

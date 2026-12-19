@@ -226,14 +226,36 @@ func TestFixtures(t *testing.T) {
 	for _, fx := range fixtures {
 		fx := fx
 		t.Run(fx.name, func(t *testing.T) {
-			runFixture(t, fx)
+			runFixture(t, fx, codegen.Options{})
 		})
 	}
 }
 
-func runFixture(t *testing.T, fx fixture) {
+// TestFixturesCompressData runs the fixtures that have data segments with
+// CompressData: the module must see the same bytes as without it.
+func TestFixturesCompressData(t *testing.T) {
+	for _, fx := range fixtures {
+		fx := fx
+		t.Run(fx.name, func(t *testing.T) {
+			mod, err := wasm.Parse(bytes.NewReader(testfixture.Wasm(t, fx.name)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(mod.Datas) == 0 {
+				t.Skip("no data segments")
+			}
+			runFixture(t, fx, codegen.Options{CompressData: true})
+		})
+	}
+}
+
+// runFixture compares the module's answers under wazero with those of its
+// translation. opts adds to the options of the translation.
+func runFixture(t *testing.T, fx fixture, opts codegen.Options) {
 	t.Helper()
 	bin := testfixture.Wasm(t, fx.name)
+	opts.Package = "pkg"
+	opts.OutputImportPath = "gentest/pkg"
 
 	// Reference: wazero.
 	ctx := context.Background()
@@ -284,9 +306,17 @@ func runFixture(t *testing.T, fx fixture) {
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer
-	res, err := codegen.Translate(&buf, parsed, codegen.Options{Package: "pkg", OutputImportPath: "gentest/pkg"})
+	res, err := codegen.Translate(&buf, parsed, opts)
 	if err != nil {
 		t.Fatalf("translate: %v\n", err)
+	}
+	if opts.CompressData {
+		if _, ok := res.Sidecars["data.bin"]; ok {
+			t.Fatal("CompressData wrote data.bin")
+		}
+		if _, ok := res.Sidecars["data.bin.flate"]; !ok {
+			t.Fatal("CompressData wrote no data.bin.flate")
+		}
 	}
 
 	// The SSA pipeline is always on now; the previous "regenerate with
@@ -295,9 +325,7 @@ func runFixture(t *testing.T, fx fixture) {
 	// second, independent compilation of the module — useful as a
 	// regression guard against any non-deterministic emit path.
 	var ssaBuf bytes.Buffer
-	if _, err := codegen.Translate(&ssaBuf, parsed, codegen.Options{
-		Package: "pkg", OutputImportPath: "gentest/pkg",
-	}); err != nil {
+	if _, err := codegen.Translate(&ssaBuf, parsed, opts); err != nil {
 		t.Fatalf("translate (second pass): %v\n", err)
 	}
 

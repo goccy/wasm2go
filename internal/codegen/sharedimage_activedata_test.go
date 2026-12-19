@@ -92,7 +92,17 @@ as it is: 0 0 start ran 1
 snapshot: 97 90 start ran 1
 image: 97 90 start ran 2
 `
-	opts := codegen.Options{Package: "pkg", OutputImportPath: "gentest/pkg"}
+	for _, compress := range []bool{false, true} {
+		t.Run(fmt.Sprintf("compress=%v", compress), func(t *testing.T) {
+			testFreshMemoryGetsTheActiveDataSegments(t, parsed, compress, want)
+		})
+	}
+}
+
+// testFreshMemoryGetsTheActiveDataSegments runs the instances of
+// TestFreshMemoryGetsTheActiveDataSegments with or without CompressData.
+func testFreshMemoryGetsTheActiveDataSegments(t *testing.T, parsed *wasm.Module, compress bool, want string) {
+	opts := codegen.Options{Package: "pkg", OutputImportPath: "gentest/pkg", CompressData: compress}
 	t.Run("single", func(t *testing.T) {
 		var buf bytes.Buffer
 		res, err := codegen.Translate(&buf, parsed, opts)

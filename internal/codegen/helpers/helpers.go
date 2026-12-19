@@ -7,7 +7,9 @@ package helpers
 
 import (
 	"bytes"
+	"compress/flate"
 	"encoding/binary"
+	"io"
 	"math"
 	"math/bits"
 	"runtime"
@@ -1345,6 +1347,50 @@ func memoryInit(m *Module, seg int, dst int32, src int32, n int32) {
 		return
 	}
 	copy(d, s)
+}
+
+// inflateData writes the active data segments of a module translated with
+// CompressData into memory. z is a raw DEFLATE stream of records: the memory
+// offset and the length of a span, each a little-endian uint64, then the
+// bytes of the span. A span lands as copy(memory[off:], span) puts it. The
+// bytes go straight into memory, so no other copy of them stays in the
+// process. z is embedded in the binary, so an error in it is a bug.
+func inflateData(memory []byte, z []byte) {
+	r := flate.NewReader(bytes.NewReader(z))
+	var hdr [16]byte
+	for {
+		if _, err := io.ReadFull(r, hdr[:]); err != nil {
+			if err == io.EOF {
+				return
+			}
+			panic("wasm2go: inflate the embedded data segments: " + err.Error())
+		}
+		off := binary.LittleEndian.Uint64(hdr[:8])
+		n := binary.LittleEndian.Uint64(hdr[8:])
+		dst := memory[off:]
+		if uint64(len(dst)) > n {
+			dst = dst[:n]
+		}
+		if _, err := io.ReadFull(r, dst); err != nil {
+			panic("wasm2go: inflate the embedded data segments: " + err.Error())
+		}
+		if rest := n - uint64(len(dst)); rest > 0 {
+			if _, err := io.CopyN(io.Discard, r, int64(rest)); err != nil {
+				panic("wasm2go: inflate the embedded data segments: " + err.Error())
+			}
+		}
+	}
+}
+
+// inflatePassiveData returns the n bytes of the passive data segments of a
+// module translated with CompressData, inflated from the raw DEFLATE stream
+// z. z is embedded in the binary, so an error in it is a bug.
+func inflatePassiveData(z []byte, n int) []byte {
+	b := make([]byte, n)
+	if _, err := io.ReadFull(flate.NewReader(bytes.NewReader(z)), b); err != nil {
+		panic("wasm2go: inflate the embedded passive data segments: " + err.Error())
+	}
+	return b
 }
 
 // dataDrop implements data.drop: discard passive segment seg. A later
