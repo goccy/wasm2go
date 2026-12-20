@@ -246,8 +246,10 @@ var (
 	fconstRe = regexp.MustCompile(`\$f(32|64)\.([0-9a-f]+)\(SB\)`)
 	// Cross-package data symbol operands (e.g. gc's CPU-feature gate
 	// `internal/cpu.X86+108(SB)`): the '/' cannot be lexed by the
-	// assembler — respell with U+2215 ∕ and the package·name dot.
-	crossSymRe = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_./]*)((?:\+-?\d+)?\(SB\))`)
+	// assembler — respell with U+2215 ∕ and the package·name dot. The
+	// import path may contain `-` (only before the final `.`), so the
+	// match covers the whole path instead of starting after a hyphen.
+	crossSymRe = regexp.MustCompile(`([A-Za-z_](?:[A-Za-z0-9_./\-]*\.)?[A-Za-z0-9_]*)((?:\+-?\d+)?\(SB\))`)
 	// Runtime type descriptor loads (interface assertions from the
 	// call_indirect lowering).
 	typeLeaqRe = regexp.MustCompile(`^LEAQ\ttype:(.+)\(SB\), ([A-Z][A-Z0-9]*)$`)
@@ -932,8 +934,8 @@ func Transform(fn *Fn, opts TransformOptions) (string, error) {
 				return m
 			}
 			re := respellCrossSym(sub[1])
-			if pkg, _, ok := strings.Cut(re, "·"); ok && strings.Contains(pkg, ".") {
-				crossErr = fmt.Errorf("unrepresentable cross-package symbol %q at +%d (dotted import path)", sub[1], in.Off)
+			if pkg, _, ok := strings.Cut(re, "·"); ok && strings.ContainsAny(pkg, ".-") {
+				crossErr = fmt.Errorf("unrepresentable cross-package symbol %q at +%d (dotted or hyphenated import path)", sub[1], in.Off)
 			}
 			return re + sub[2]
 		})
