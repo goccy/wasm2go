@@ -26,14 +26,18 @@ import (
 // lowered.
 //
 // A loop qualifies when its body
-//   - performs an inline atomic load (the atomicInlineSpecs load
-//     entries — sync/atomic intrinsics, a bare LDAR/MOV in machine
-//     code), and
+//   - performs an inline atomic load or read-modify-write (the
+//     atomicInlineSpecs entries other than stores — sync/atomic
+//     intrinsics, a bare LDAR/MOV in machine code, or a helper the Go
+//     compiler inlines), and
 //   - contains no call that survives to machine code: direct, indirect,
 //     and import calls, and the helper-form atomic ops (their //go:noinline
-//     helper chain) all count as calls. OpHelperCall does NOT count —
-//     small pure helpers routinely inline away, and a guard next to a
-//     call that then disappears would leave the loop bare again.
+//     helper chain) all count as calls. A read-modify-write helper that
+//     stays a call in a function too large to inline into counts as
+//     none: the guard it then gets is redundant, not missing.
+//     OpHelperCall does NOT count — small pure helpers routinely inline
+//     away, and a guard next to a call that then disappears would leave
+//     the loop bare again.
 //
 // Over-approximation is deliberately cheap: a guarded loop that never
 // spins long pays one counter increment and a predictable branch per
@@ -113,12 +117,14 @@ func spinGuardHeaders(f *ssa.Func) map[ssa.BlockID]int {
 				case ssa.OpAtomicCall:
 					name, _ := v.Aux.(string)
 					if spec, ok := atomicInlineSpecs[name]; ok {
+						// A load, or a read-modify-write, whose
+						// helper inlines (and reads the location).
 						if !spec.isStore {
 							sawAtomicLoad = true
 						}
 					} else {
-						// Helper-form atomic (RMW, wait/notify,
-						// sub-word): a real //go:noinline call.
+						// Helper-form atomic (wait/notify, sub-word
+						// load/store, fence): a real //go:noinline call.
 						sawCall = true
 						break scan
 					}

@@ -101,6 +101,7 @@ var allFixtures = []string{
 	"cg_specialfp.wasm",
 	"cg_negzero.wasm",
 	"cg_atomics.wasm",
+	"cg_atomics_rmw.wasm",
 	"cg_globals.wasm",
 	"cg_globals_nan.wasm",
 	"cg_misc.wasm",

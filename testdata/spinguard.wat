@@ -7,7 +7,9 @@
 ;; cross-thread wait — no guard). `big_spin` is a bare spin whose body
 ;; carries dozens of data-dependent values: it must still be guarded,
 ;; at a shorter derived interval (the guard budget is time, not
-;; iterations).
+;; iterations). `rmw_spin` is a spinlock's acquire: a compare-exchange
+;; retried with no call in the body. The read-modify-write is emitted
+;; inline too, so it needs the guard as the bare loads do.
 (module
   (memory 1 1 shared)
   ;; $tick recurses on its own (compile-time-unknown) argument, so no
@@ -41,6 +43,10 @@
       (br_if $w (i32.eq (i32.atomic.load (i32.const 16))
                         (i32.add (local.get 0) (local.get 1)))))
     (local.get 1))
+  (func (export "rmw_spin") (param i32) (result i32)
+    (loop $w
+      (br_if $w (i32.atomic.rmw.cmpxchg (i32.const 32) (i32.const 0) (local.get 0))))
+    (i32.atomic.load (i32.const 32)))
   (func (export "plain_loop") (param i32) (result i32)
     (loop $w
       (br_if $w (i32.eq (i32.load (i32.const 16)) (local.get 0))))
