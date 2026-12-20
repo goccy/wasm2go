@@ -8,6 +8,38 @@ import (
 	"github.com/goccy/wasm2go/transpile"
 )
 
+// pageAboveSrc is Go source for the programs that put a readable page
+// right where a reservation ends. A host places a new mapping above the
+// last ones (darwin) or below them (Linux): below them, the address past
+// a new reservation is that of a mapping made before. makeRoom frees size
+// bytes of address space under a page of the program's own, the plug, so
+// that a reservation of size bytes made next ends at the plug on such a
+// host, and readablePageAt makes the page at end readable: the plug, or a
+// page mapped at end where nothing is.
+const pageAboveSrc = `
+func makeRoom(size uintptr) uintptr {
+	page := uintptr(syscall.Getpagesize())
+	hole, _, errno := syscall.Syscall6(syscall.SYS_MMAP, 0, size+2*page, syscall.PROT_NONE, syscall.MAP_PRIVATE|syscall.MAP_ANON, ^uintptr(0), 0)
+	if errno != 0 {
+		panic(errno)
+	}
+	if _, _, errno := syscall.Syscall(syscall.SYS_MUNMAP, hole, size+page, 0); errno != 0 {
+		panic(errno)
+	}
+	return hole + size + page
+}
+
+func readablePageAt(end, plug uintptr) bool {
+	page := uintptr(syscall.Getpagesize())
+	if end == plug {
+		_, _, errno := syscall.Syscall(syscall.SYS_MPROTECT, plug, page, syscall.PROT_READ|syscall.PROT_WRITE)
+		return errno == 0
+	}
+	at, _, errno := syscall.Syscall6(syscall.SYS_MMAP, end, page, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANON, ^uintptr(0), 0)
+	return errno == 0 && at == end
+}
+`
+
 // TestMem64InstanceLimit pins Options.Memory64InstanceLimit on a module
 // whose limit is 64 GiB: an instance on a memory of 1 MiB grows to 1 MiB
 // and no further, traps at its own limit, and an access that would land
@@ -44,6 +76,7 @@ const (
 )
 
 func main() {
+	plug := makeRoom(limit + guard)
 	mem, err := pkg.MapMemory(limit)
 	if err != nil {
 		panic(err)
@@ -63,13 +96,11 @@ func main() {
 	run("load8 limit", func() any { return m.Load8(limit) })
 	// A readable page right where the instance's reservation ends.
 	end := uintptr(unsafe.Pointer(unsafe.SliceData(mem))) + limit + guard
-	page := uintptr(syscall.Getpagesize())
-	at, _, errno := syscall.Syscall6(syscall.SYS_MMAP, end, page, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANON, ^uintptr(0), 0)
-	if errno != 0 || at != end {
+	if !readablePageAt(end, plug) {
 		fmt.Println("past the reservation: no page there")
 		return
 	}
-	*(*byte)(unsafe.Pointer(at)) = 0x5a
+	*(*byte)(unsafe.Pointer(end)) = 0x5a
 	run("load8 past the reservation", func() any { return m.Load8(limit + guard) })
 	run("load8 at a constant past the reservation", func() any { return m.Load8Const() })
 	run("load8 with an offset past the guard", func() any { return m.Load8Far(limit) })
@@ -78,7 +109,7 @@ func main() {
 	run("empty grow 1", func() any { return e.Grow(1) })
 	run("empty load8 0", func() any { return e.Load8(0) })
 }
-`, tc.opts))
+`+pageAboveSrc, tc.opts))
 			want := strings.Join([]string{
 				"grow 15: 1",
 				"grow 1: -1",
@@ -130,18 +161,18 @@ func main() {
 		}()
 		fmt.Printf("%s: %v\n", label, f())
 	}
-	m := pkg.NewWithWASIReserve(pkg.NewWASI(pkg.HostWASIConfig()), limit)
+	wasi := pkg.NewWASI(pkg.HostWASIConfig())
+	plug := makeRoom(limit + guard)
+	m := pkg.NewWithWASIReserve(wasi, limit)
 	run("grow 15", func() any { return m.Grow(15) })
 	run("grow 1", func() any { return m.Grow(1) })
 	run("load8 limit", func() any { return m.Load8(limit) })
 	end := uintptr(unsafe.Pointer(unsafe.SliceData(m.Memory()))) + limit + guard
-	page := uintptr(syscall.Getpagesize())
-	at, _, errno := syscall.Syscall6(syscall.SYS_MMAP, end, page, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANON, ^uintptr(0), 0)
-	fmt.Println("a page fits right past the reservation:", errno == 0 && at == end)
+	fmt.Println("a page fits right past the reservation:", readablePageAt(end, plug))
 	d := pkg.NewWithWASI(pkg.NewWASI(pkg.HostWASIConfig()))
 	run("default grow 32", func() any { return d.Grow(32) })
 }
-`, transpile.Options{Memory64Max: 64 << 30, Memory64InstanceLimit: true}))
+`+pageAboveSrc, transpile.Options{Memory64Max: 64 << 30, Memory64InstanceLimit: true}))
 	want := strings.Join([]string{
 		"grow 15: 1",
 		"grow 1: -1",
@@ -194,21 +225,21 @@ func main() {
 		}()
 		fmt.Printf("%s: %v\n", label, f())
 	}
-	m := pkg.NewWithMemory(make([]byte, 2*limit), pkg.InitialMemoryBytes)
+	longer := make([]byte, 2*limit)
+	plug := makeRoom(limit + guard)
+	m := pkg.NewWithMemory(longer, pkg.InitialMemoryBytes)
 	run("grow 15", func() any { return m.Grow(15) })
 	run("grow 1", func() any { return m.Grow(1) })
 	run("load8 limit", func() any { return m.Load8(limit) })
 	end := uintptr(unsafe.Pointer(unsafe.SliceData(m.Memory()))) + limit + guard
-	page := uintptr(syscall.Getpagesize())
-	at, _, errno := syscall.Syscall6(syscall.SYS_MMAP, end, page, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANON, ^uintptr(0), 0)
-	if errno != 0 || at != end {
+	if !readablePageAt(end, plug) {
 		fmt.Println("past the reservation: no page there")
 		return
 	}
-	*(*byte)(unsafe.Pointer(at)) = 0x5a
+	*(*byte)(unsafe.Pointer(end)) = 0x5a
 	run("load8 with an offset past the guard", func() any { return m.Load8Far(limit) })
 }
-`, tc.opts))
+`+pageAboveSrc, tc.opts))
 			want := strings.Join([]string{
 				"grow 15: 1",
 				"grow 1: -1",
