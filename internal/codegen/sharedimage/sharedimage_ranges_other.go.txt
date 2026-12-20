@@ -1,0 +1,15 @@
+//go:build !darwin && (!linux || 386 || arm || mips || mipsle || mips64 || mips64le || ppc64 || ppc64le || s390x)
+
+package {{.Pkg}}
+
+import (
+	"errors"
+	"os"
+)
+
+// imageRangesSupported reports that the platform maps a range of a file at
+// an address of a mapping (see sharedimage_ranges_mmap.go). Here it does
+// not: NewSharedMemoryImage reports errors.ErrUnsupported.
+const imageRangesSupported = false
+
+func mapImageRange(f *os.File, mem []byte, off uint64) error { return errors.ErrUnsupported }

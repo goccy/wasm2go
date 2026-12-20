@@ -10,7 +10,7 @@ const linearMemoryReserve = linearMemoryLimit + linearMemoryGuard
 
 const guardedLinearMemory = false
 
-func newLinearMemory(minBytes, capBytes uint64) (mem, reserve []byte, err error) {
+func newLinearMemory(minBytes, capBytes, limit uint64) (mem, reserve []byte, err error) {
 	return make([]byte, minBytes, capBytes), nil, nil
 }
 
@@ -25,3 +25,7 @@ func isLinearMapping([]byte) bool { return false }
 func linearMappingReservation([]byte) ([]byte, bool) { return nil, false }
 
 func decommitLinearMemory(reserve []byte, from, to uint64) error { return nil }
+
+// zeroLinearPages reports false: no memory here is a reservation, so every
+// zero fill is written.
+func zeroLinearPages([]byte) bool { return false }

@@ -90,7 +90,7 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 	// after base's helpers are fixed; register it here.
 	for _, imp := range t.mod.Imports {
 		if imp.Kind == wasm.ImportFunc && importHandledInternally(imp) {
-			t.useHelper(t.internalImportHelper())
+			t.useHelper(t.internalImportHelper(imp))
 		}
 	}
 
@@ -344,7 +344,7 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 		res.DirectAsmGlobals = t.moduleGlobalOffsets()
 		res.DirectAsmExc = t.moduleExcOffsets()
 	}
-	if err := t.checkStaleF16Table(); err != nil {
+	if err := t.warnUnverifiedF16Tables(); err != nil {
 		return Result{}, err
 	}
 	return res, nil

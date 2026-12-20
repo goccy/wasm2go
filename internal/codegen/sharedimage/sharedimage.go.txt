@@ -30,6 +30,10 @@ package {{.Pkg}}
 //     lets the snapshot keep the BSS and the heap that the first kind has to
 //     throw away. It shares much more; it also freezes whatever the build did.
 //
+//   - NewSharedMemoryImage keeps a memory the caller writes, such as one an
+//     instance saved earlier; the caller holds the globals that go with it.
+//     Instances (NewFromSnapshot) re-run nothing, as for a snapshot.
+//
 // Measured on one large embedding (instances live in a 4 GiB container, created
 // until the kernel kills the process): a hundred-odd without any image, several
 // times that with the data-segment image, and an order of magnitude more with
@@ -42,6 +46,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"runtime"
 	"slices"
@@ -133,6 +138,164 @@ func NewSharedImageInPlace(ceiling int, build InPlaceImageBuilder) *SharedImage 
 // snapshot contract (build it clean and take it at rest; not cached).
 func NewSharedSnapshotInPlace(ceiling int, build InPlaceImageBuilder) *SharedImage {
 	return buildSharedImageInPlace(ceiling, build, true)
+}
+
+// NewSharedMemoryImage makes an image of a memory size bytes long: write
+// writes its content to w, which reads as zeros where nothing is written, and
+// what write returns is the image's error. The content is written to the
+// image's file (pwrite), not through a mapping of it, so a file system
+// without room for it is an error of the image (Err), not a fault. Not
+// cached: each call makes an image of its own.
+//
+// Memory maps the image's file over the parts of the memory that were
+// written, and gives the rest anonymous memory: the holes of a file in memory
+// (tmpfs, the usual temporary directory of Linux) would take that file system's
+// room when an instance first touched them, and fault when it had none.
+// Where the platform cannot map a part of a file at an address (see
+// sharedimage_ranges_other.go), the image's error wraps errors.ErrUnsupported.
+//
+// Write no further than the memory of the instances on the image: what an
+// image holds past an instance's memory.size is not promised to an instance
+// that grows its memory over it (a fork may leave it out), where wasm gives
+// zeros.
+func NewSharedMemoryImage(size int, write func(w io.WriterAt) error) *SharedImage {
+	if !mmapSupported {
+		return &SharedImage{err: errNoMappings}
+	}
+	if !imageRangesSupported {
+		return &SharedImage{err: fmt.Errorf("wasm2go: mapping a part of a memory image: %w", errors.ErrUnsupported)}
+	}
+	if size <= 0 {
+		return &SharedImage{err: fmt.Errorf("wasm2go: a memory image of %d bytes", size)}
+	}
+	f, err := makeImageFile(func() (*os.File, error) { return os.CreateTemp("", "wasm2go-image-*") })
+	if err != nil {
+		return &SharedImage{err: fmt.Errorf("wasm2go: shared memory image: %w", err)}
+	}
+	// Unlink now: the image must never be reachable by name. The pages live
+	// as long as we hold the descriptor.
+	_ = os.Remove(f.Name())
+	if err := ensureImageFits(size); err != nil {
+		f.Close()
+		return &SharedImage{err: err}
+	}
+	if err := f.Truncate(int64(size)); err != nil {
+		f.Close()
+		return &SharedImage{err: fmt.Errorf("wasm2go: sizing the shared memory image: %w", err)}
+	}
+	w := &imageWriter{f: f, size: int64(size)}
+	if err := write(w); err != nil {
+		f.Close()
+		return &SharedImage{err: fmt.Errorf("wasm2go: writing the shared memory image: %w", err)}
+	}
+	ranges, err := fillImageGaps(f, imageRanges(w.written, uint64(os.Getpagesize()), uint64(size)))
+	if err != nil {
+		f.Close()
+		return &SharedImage{err: fmt.Errorf("wasm2go: writing the shared memory image: %w", err)}
+	}
+	if len(ranges) > maxImageRanges {
+		f.Close()
+		return &SharedImage{err: fmt.Errorf("wasm2go: a memory image written in %d places apart, more than %d: %w", len(ranges), maxImageRanges, errors.ErrUnsupported)}
+	}
+	return &SharedImage{img: &memImage{f: f, refs: 1, ranges: ranges}, size: uint64(size)}
+}
+
+// maxImageRanges is the most ranges a memory image may hold: each is a
+// mapping of its own in every instance's memory, with one of anonymous memory
+// between two (see fillImageGaps), and an image of more would spend the
+// process's mappings, which the Go runtime too needs, on few instances: 16
+// ranges are 33 mappings an instance, about 2000 instances in Linux's default
+// 65530. A memory written in more places apart, even with the gaps
+// fillImageGaps joins, gets no image.
+const maxImageRanges = 16
+
+// imageWriter writes the file of a memory image size bytes long, refuses to
+// write past the memory's end, and records the parts it wrote.
+type imageWriter struct {
+	f       *os.File
+	size    int64
+	written []pageRun
+}
+
+func (w *imageWriter) WriteAt(p []byte, off int64) (int, error) {
+	if off < 0 || off > w.size || int64(len(p)) > w.size-off {
+		return 0, fmt.Errorf("wasm2go: %d bytes at %d are outside the memory image (%d bytes)", len(p), off, w.size)
+	}
+	n, err := w.f.WriteAt(p, off)
+	if n > 0 {
+		w.written = append(w.written, pageRun{from: uint64(off), to: uint64(off) + uint64(n)})
+	}
+	return n, err
+}
+
+// imageRanges turns the parts of an image written into the whole pages that
+// hold them, page bytes each, within the first size bytes rounded up to a
+// page, merged where they meet, in ascending order; non-nil.
+func imageRanges(written []pageRun, page, size uint64) []pageRun {
+	written = slices.Clone(written)
+	slices.SortFunc(written, func(a, b pageRun) int { return cmp.Compare(a.from, b.from) })
+	end := (size + page - 1) / page * page
+	ranges := []pageRun{}
+	for _, r := range written {
+		if r.from == r.to {
+			continue
+		}
+		from, to := r.from/page*page, min((r.to+page-1)/page*page, end)
+		if n := len(ranges); n > 0 && from <= ranges[n-1].to {
+			ranges[n-1].to = max(ranges[n-1].to, to)
+			continue
+		}
+		ranges = append(ranges, pageRun{from: from, to: to})
+	}
+	return ranges
+}
+
+// fillImageGaps writes zeros into the smallest gaps between ranges, the
+// parts of an image's file that hold it, until the zeros come to a quarter
+// of what the ranges hold, and returns the ranges with those gaps joined.
+//
+// Each range is a mapping of its own in every instance's memory, and the
+// mappings of a process are limited (Linux's vm.max_map_count, 65530 by
+// default): a memory written in many places would let few instances live.
+// The zeros take room in the file once, shared by every instance, and at most
+// a quarter more than the image holds.
+func fillImageGaps(f *os.File, ranges []pageRun) ([]pageRun, error) {
+	if len(ranges) < 2 {
+		return ranges, nil
+	}
+	budget := pageRunsLength(ranges) / 4
+	gaps := make([]int, len(ranges)-1) // gap i lies between ranges i and i+1
+	for i := range gaps {
+		gaps[i] = i
+	}
+	gapLength := func(i int) uint64 { return ranges[i+1].from - ranges[i].to }
+	slices.SortStableFunc(gaps, func(a, b int) int { return cmp.Compare(gapLength(a), gapLength(b)) })
+	join := make([]bool, len(gaps))
+	var zeros [64 << 10]byte
+	for _, i := range gaps {
+		n := gapLength(i)
+		if n > budget {
+			break
+		}
+		budget -= n
+		for off := ranges[i].to; off < ranges[i+1].from; {
+			chunk := min(uint64(len(zeros)), ranges[i+1].from-off)
+			if _, err := f.WriteAt(zeros[:chunk], int64(off)); err != nil {
+				return nil, err
+			}
+			off += chunk
+		}
+		join[i] = true
+	}
+	joined := []pageRun{ranges[0]}
+	for i, r := range ranges[1:] {
+		if join[i] {
+			joined[len(joined)-1].to = r.to
+		} else {
+			joined = append(joined, r)
+		}
+	}
+	return joined, nil
 }
 
 func buildSharedImageInPlace(ceiling int, build InPlaceImageBuilder, snapshot bool) *SharedImage {
@@ -287,12 +450,14 @@ func (s *SharedImage) Size() uint64 { return s.size }
 
 // DataEnd is where the image's data segments stop and its BSS begins. For an
 // image from NewSharedImage that is also where the image stops carrying data;
-// a snapshot carries everything.
+// a snapshot carries everything. Zero for a NewSharedMemoryImage image, which
+// is of no instance.
 func (s *SharedImage) DataEnd() uint32 { return s.dataEnd }
 
 // Globals are the snapshotted instance's wasm globals, to be handed to
 // NewFromSnapshot along with the memory. Nil for a NewSharedImage image, which
-// snapshots no instance and whose instances initialize their own globals.
+// snapshots no instance and whose instances initialize their own globals, and
+// for a NewSharedMemoryImage image, whose caller holds them.
 func (s *SharedImage) Globals() []uint64 { return s.globals }
 
 // Memory returns a private, copy-on-write mapping of the image, ceiling bytes
@@ -312,11 +477,45 @@ func (s *SharedImage) Memory(ceiling int) ([]byte, error) {
 	if uint64(ceiling) < s.size {
 		return nil, fmt.Errorf("wasm2go: memory ceiling %d is below the image (%d bytes)", ceiling, s.size)
 	}
-	mem, err := mmapImage(s.img.f, ceiling)
+	mem, err := mapImage(s.img, ceiling)
 	if err != nil {
 		return nil, err
 	}
+	if uint64(len(mem)) < s.size {
+		// The memory's limit cut the mapping short of the image.
+		return nil, errors.Join(fmt.Errorf("wasm2go: the memory image (%d bytes) is longer than the memory may be (%d bytes)", s.size, len(mem)), munmap(mem))
+	}
 	recordRuntimeMapping(mem, s.img)
+	return mem, nil
+}
+
+// mapImage maps img as one instance's memory, length bytes long or as long
+// as the memory's limit where that is less: a private mapping of the image's
+// file, or, for an image of NewSharedMemoryImage, anonymous memory with the
+// file mapped over the ranges that hold the image, as far as the mapping
+// reaches.
+func mapImage(img *memImage, length int) ([]byte, error) {
+	if img.ranges == nil {
+		return mmapImage(img.f, length)
+	}
+	mem, err := mmapAnonymous(length)
+	if err != nil {
+		return nil, err
+	}
+	// A range ends on a page, past the memory's length when that does not:
+	// the mapping runs on to the page's end, and no further.
+	page := uint64(os.Getpagesize())
+	end := (uint64(len(mem)) + page - 1) / page * page
+	start := unsafe.Pointer(unsafe.SliceData(mem))
+	for _, r := range img.ranges {
+		if r.from >= end {
+			break
+		}
+		part := unsafe.Slice((*byte)(unsafe.Add(start, r.from)), min(r.to, end)-r.from)
+		if err := mapImageRange(img.f, part, r.from); err != nil {
+			return nil, errors.Join(fmt.Errorf("wasm2go: mapping a part of the memory image: %w", err), munmap(mem))
+		}
+	}
 	return mem, nil
 }
 
@@ -448,8 +647,17 @@ func (r *runtimeMapping) fork(size uint64, threads bool) ([]byte, error) {
 	copying := written + pageRunsLength(overlays)
 	if ok && !threads && attached == 0 {
 		keep := whole // what a new image holds that is not zeros
-		if image == nil {
+		switch {
+		case image == nil:
 			keep = runs
+		case image.ranges != nil:
+			keep = runs
+			for _, r := range image.ranges {
+				if r.from >= size {
+					break // the ranges are in order; the rest lie past the memory
+				}
+				keep = addPageRun(keep, pageRun{from: r.from, to: min(r.to, size)})
+			}
 		}
 		if copied+copying >= pageRunsLength(keep) {
 			remap, err := remapUncharged()
@@ -480,7 +688,7 @@ func (r *runtimeMapping) fork(size uint64, threads bool) ([]byte, error) {
 	var child []byte
 	var err error
 	if ok && image != nil {
-		child, err = mmapImage(image.f, r.length)
+		child, err = mapImage(image, r.length)
 	} else {
 		image = nil
 		child, err = mmapAnonymous(r.length)
@@ -579,6 +787,10 @@ func unmapMemory(mem []byte) error {
 type memImage struct {
 	f    *os.File
 	refs int
+	// ranges, non-nil for an image of NewSharedMemoryImage, are the parts
+	// of the memory its file holds, whole pages in ascending order; the rest
+	// is zeros, holes of the file, which mapImage maps no file over.
+	ranges []pageRun
 }
 
 // release counts one holder of i out, closing the file when it was the

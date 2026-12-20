@@ -170,7 +170,7 @@ func a64FusedProlog(b *strings.Builder, tree *simdfuse.Tree, offs *ModuleOffsets
 // outside its loop).
 func a64SpliceFusedCore(b *strings.Builder, tree *simdfuse.Tree, pool *ConstPool, offs *ModuleOffsets,
 	carried map[int]int, reserve []int, extraIntArgs int, skipProlog bool, portable bool) ([]fusedLoc, bool, error) {
-	return a64SpliceFusedCoreLut(b, tree, pool, offs, carried, reserve, extraIntArgs, skipProlog, nil, -1, portable, nil)
+	return a64SpliceFusedCorePtr(b, tree, pool, offs, carried, reserve, extraIntArgs, skipProlog, -1, portable, nil, nil)
 }
 
 // a64DualAcc splits a fused loop's serial FMLA accumulator across two
@@ -194,18 +194,10 @@ func a64EmitSdotIdx(b *strings.Builder, reg int) {
 	fmt.Fprintf(b, "\tVMOV R22, V%d.D[1]\n", reg)
 }
 
-// a64SpliceFusedCoreLut additionally accepts hoisted table-base
-// registers for the scale-lookup peephole (fused loops hoist them
-// once, outside the loop).
-func a64SpliceFusedCoreLut(b *strings.Builder, tree *simdfuse.Tree, pool *ConstPool, offs *ModuleOffsets,
-	carried map[int]int, reserve []int, extraIntArgs int, skipProlog bool, lutBase map[int]string, sdotIdx int, portable bool, dual *a64DualAcc) ([]fusedLoc, bool, error) {
-	return a64SpliceFusedCoreLutPtr(b, tree, pool, offs, carried, reserve, extraIntArgs, skipProlog, lutBase, sdotIdx, portable, dual, nil)
-}
-
-// a64SpliceFusedCoreLutPtr additionally receives the loop splicer's
+// a64SpliceFusedCorePtr additionally receives the loop splicer's
 // carried host pointers (nil for straight-line windows).
-func a64SpliceFusedCoreLutPtr(b *strings.Builder, tree *simdfuse.Tree, pool *ConstPool, offs *ModuleOffsets,
-	carried map[int]int, reserve []int, extraIntArgs int, skipProlog bool, lutBase map[int]string, sdotIdx int, portable bool, dual *a64DualAcc, hostPtrs map[int]*a64HostPtr) ([]fusedLoc, bool, error) {
+func a64SpliceFusedCorePtr(b *strings.Builder, tree *simdfuse.Tree, pool *ConstPool, offs *ModuleOffsets,
+	carried map[int]int, reserve []int, extraIntArgs int, skipProlog bool, sdotIdx int, portable bool, dual *a64DualAcc, hostPtrs map[int]*a64HostPtr) ([]fusedLoc, bool, error) {
 	tree = a64Dot8Rewrite(tree, portable, offs.fastMath())
 	if !skipProlog {
 		if err := a64FusedProlog(b, tree, offs); err != nil {
@@ -284,7 +276,7 @@ func a64SpliceFusedCoreLutPtr(b *strings.Builder, tree *simdfuse.Tree, pool *Con
 		return sdotIdx, nil
 	}
 
-	chains := newA64ScalarChain(b, tree, scalarReg, uses, lutBase, hostPtrs)
+	chains := newA64ScalarChain(b, tree, scalarReg, uses)
 
 	// memAddrReg consumes a chain-computed ADDRESS operand (Args[0]
 	// as an ArgNode): the glued scalar chain just evaluated it into
@@ -1498,32 +1490,6 @@ func a64SpliceLoop(b *strings.Builder, loop *simdfuse.Loop, pool *ConstPool, off
 	}
 	freePtrRegs = append(freePtrRegs, "R16")
 	hostPtrs := a64LoopHostPtrs(loop, freePtrRegs)
-	// Hoist scale-table HOST bases (memory base + table offset) for
-	// the lookup peephole: loop-invariant, one register each. R17/R19
-	// are free inside the splice (every GPR is call-clobbered; R18 is
-	// the platform register and stays untouched).
-	lutHoist := map[int]string{}
-	hoistRegs := []string{"R19", "R17"}
-	for _, n := range tree.Nodes {
-		if n.Op != "scalar_i32_add" || n.Args[1].Kind != simdfuse.ArgScalar {
-			continue
-		}
-		si := n.Args[1].Index
-		if _, done := lutHoist[si]; done || len(hoistRegs) == 0 {
-			continue
-		}
-		r := hoistRegs[0]
-		hoistRegs = hoistRegs[1:]
-		// The table-base scalar is int64 on a memory64 tree; widen with
-		// MOVD instead of the u32 MOVWU.
-		if tree.Addr64 {
-			fmt.Fprintf(b, "\tMOVD %s, %s\n", a64FusedArgReg(1+si), r)
-		} else {
-			fmt.Fprintf(b, "\tMOVWU %s, %s\n", a64FusedArgReg(1+si), r)
-		}
-		fmt.Fprintf(b, "\tADD R20, %s, %s\n", r, r)
-		lutHoist[si] = r
-	}
 	// One iteration step: the region body, carried write-back, bumps
 	// and the counter decrement. Emitted once per unroll copy — the
 	// order of every memory operation is exactly the sequential
@@ -1546,7 +1512,7 @@ func a64SpliceLoop(b *strings.Builder, loop *simdfuse.Loop, pool *ConstPool, off
 		}
 		var err error
 		var trap bool
-		loc, trap, err = a64SpliceFusedCoreLutPtr(b, tree, pool, offs, carried, reserve, 1+loop.NumDeltas, true, lutHoist, sdotIdx, portable, dual, hostPtrs)
+		loc, trap, err = a64SpliceFusedCorePtr(b, tree, pool, offs, carried, reserve, 1+loop.NumDeltas, true, sdotIdx, portable, dual, hostPtrs)
 		if err != nil {
 			return err
 		}

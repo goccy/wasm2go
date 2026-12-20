@@ -9,11 +9,12 @@ import (
 
 // The f16 load-convert selection (see the scalarizer's gather rewrite)
 // replaces reads of a module-resident f16->f32 lookup table with the
-// FCVTL instruction. That is only sound when the table IS the IEEE
-// conversion: the transpiler verifies the module's initial memory
-// image byte-for-byte before enabling the rewrite. No pattern of
-// table CONTENT is assumed — a module with any other table keeps the
-// literal loads.
+// FCVTL instruction. That is only sound when the table holds the IEEE
+// conversion whenever it is read, which no translation-time look at the
+// module can prove (any store may rewrite the table), so it runs only
+// under Options.F16Table, the module's builder stating it. The
+// translator then finds the table: the initial image holding the IEEE
+// map byte-for-byte, or a range an init loop of the module writes whole.
 
 // f16BitsToF32Bits is the IEEE binary16 -> binary32 conversion,
 // bit-exact including subnormals, infinities and NaN payloads
@@ -92,20 +93,21 @@ func (t *translator) hasIEEEF16TableAt(base uint32) bool {
 	return true
 }
 
-// checkStaleF16Table warns, once translation is done, about f16
+// warnUnverifiedF16Tables warns, once translation is done, about f16
 // gather sites whose base verified NEITHER statically nor through
 // init-loop detection: the table-keyed rewrites stayed off there — a
-// pure performance loss that is otherwise invisible. The warning is
-// unconditional (no configuration gates it) so a detection miss
-// after a module change is loud in every pipeline log.
-func (t *translator) checkStaleF16Table() error {
-	if msg := unverifiedF16GatherMsg(t.opts.DisableF16Table, t.f16TablesOK); msg != "" {
+// pure performance loss that is otherwise invisible. With the F16Table
+// option set the warning has no switch of its own, so a detection miss
+// after a module change is loud in every pipeline log; without it no
+// table is looked for and nothing is said.
+func (t *translator) warnUnverifiedF16Tables() error {
+	if msg := unverifiedF16GatherMsg(!t.opts.F16Table, t.f16TablesOK); msg != "" {
 		fmt.Fprintln(os.Stderr, msg)
 	}
 	return nil
 }
 
-// unverifiedF16GatherMsg is checkStaleF16Table's decision: empty
+// unverifiedF16GatherMsg is warnUnverifiedF16Tables' decision: empty
 // means the rewrites are disabled, no gather sites exist, or every
 // queried base verified.
 func unverifiedF16GatherMsg(disabled bool, tables map[uint32]bool) string {
@@ -150,11 +152,12 @@ func min64(a, b int64) int64 {
 //     base (an init loop streaming constant-strided stores — the
 //     ggml_init shape; see detectRuntimeTables).
 //
-// There is no external address input: verification is derived from
-// the module alone, and Options.DisableF16Table turns the whole
-// mechanism off.
+// There is no external address input: the table is found from the
+// module alone. Neither way says what the table holds when the module
+// reads it, so the rewrites run only when Options.F16Table states that
+// the module keeps the IEEE map there.
 func (t *translator) f16TableOK(base uint32) bool {
-	if t.opts.DisableF16Table {
+	if !t.opts.F16Table {
 		return false
 	}
 	if t.f16TablesOK == nil {

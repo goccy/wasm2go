@@ -228,7 +228,7 @@ func TestMemoryGrowRelocatesIntoReservation(t *testing.T) {
 
 // A shared memory's ceiling past the memory's limit is cut to it.
 func TestNewLinearMemoryClampsToAddressSpace(t *testing.T) {
-	mem, reserve, err := newLinearMemory(16<<30, 16<<30)
+	mem, reserve, err := newLinearMemory(16<<30, 16<<30, linearMemoryLimit)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +239,7 @@ func TestNewLinearMemoryClampsToAddressSpace(t *testing.T) {
 }
 
 func TestReleaseLinearMemory(t *testing.T) {
-	_, reserve, err := newLinearMemory(page, page)
+	_, reserve, err := newLinearMemory(page, page, linearMemoryLimit)
 	if err != nil {
 		t.Fatal(err)
 	}

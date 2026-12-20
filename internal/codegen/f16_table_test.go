@@ -136,7 +136,7 @@ func TestHasIEEEF16TableAt(t *testing.T) {
 
 func TestF16TableOKCacheAndAssertion(t *testing.T) {
 	const base = 8192
-	tr := &translator{mod: &wasm.Module{Datas: []wasm.DataSegment{
+	tr := &translator{opts: Options{F16Table: true}, mod: &wasm.Module{Datas: []wasm.DataSegment{
 		{Offset: i32ConstExpr(base), Bytes: ieeeF16TableBytes()},
 	}}}
 	if !tr.f16TableOK(base) {
@@ -149,13 +149,14 @@ func TestF16TableOKCacheAndAssertion(t *testing.T) {
 		t.Fatal("unverified base accepted")
 	}
 
-	// The opt-out switch turns verification off wholesale, even for a
-	// statically present table.
-	tr = &translator{opts: Options{DisableF16Table: true}, mod: &wasm.Module{Datas: []wasm.DataSegment{
+	// Without the F16Table option no table is taken, not even one the
+	// data image holds: the image says nothing of what memory holds
+	// when the module reads it.
+	tr = &translator{mod: &wasm.Module{Datas: []wasm.DataSegment{
 		{Offset: i32ConstExpr(base), Bytes: ieeeF16TableBytes()},
 	}}}
 	if tr.f16TableOK(base) {
-		t.Fatal("disabled verification still accepted a table")
+		t.Fatal("a table was taken without the F16Table option")
 	}
 }
 

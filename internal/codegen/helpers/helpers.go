@@ -64,11 +64,11 @@ type Module struct {
 	// base cannot import the main package to call it directly. It takes the
 	// Module explicitly so threadSpawn can hand the AGENT'S clone to it.
 	threadStart func(m *Module, tid int32, arg int32)
-	// threadStart64 is threadStart for a memory64 module: the start_arg the
-	// guest hands wasi_thread_spawn is a linear-memory pointer, so it is an
-	// i64 there. Generated output declares exactly ONE of the two fields —
-	// whichever matches the module's memory width; this placeholder carries
-	// both so the helpers package compiles standalone.
+	// threadStart64 is threadStart for a module whose start_arg is an i64
+	// (a memory64 module's linear-memory pointer, unless the module keeps
+	// the wasm32 ABI). Generated output declares exactly ONE of the two
+	// fields — whichever matches the start_arg the module declares; this
+	// placeholder carries both so the helpers package compiles standalone.
 	threadStart64 func(m *Module, tid int32, arg int64)
 	// threads tracks agents spawned through wasi_thread_spawn.
 	threads *threadPool
@@ -857,6 +857,18 @@ func initLinearMemory(m *Module, minBytes, capBytes uint64) []byte {
 	return mem
 }
 
+// reservationLimit is how far m's memory may grow in the reservation the
+// runtime makes for it: linearMemoryLimit, or where each instance has a
+// limit of its own (linearMemoryInstanceLimit), m's limit, maxMem, which
+// the generated code compares m's memory64 accesses with. The constructor
+// sets maxMem before it allocates the memory.
+func reservationLimit(m *Module) uint64 {
+	if linearMemoryInstanceLimit {
+		return min(m.maxMem, linearMemoryLimit)
+	}
+	return linearMemoryLimit
+}
+
 // adoptLinearMemory allocates a linear memory for m: in a guarded reservation
 // where the host supports one (see newLinearMemory), recorded in m.memReserve,
 // and otherwise on the heap with capBytes capacity. The reservation is not Go
@@ -865,7 +877,7 @@ func initLinearMemory(m *Module, minBytes, capBytes uint64) []byte {
 // whose cleanup could be held back by its neighbours), so it is released once
 // none of them is reachable — and a slice of it is valid only while one is.
 func adoptLinearMemory(m *Module, minBytes, capBytes uint64) ([]byte, error) {
-	mem, reserve, err := newLinearMemory(minBytes, capBytes)
+	mem, reserve, err := newLinearMemory(minBytes, capBytes, reservationLimit(m))
 	if err != nil {
 		return nil, err
 	}
@@ -920,6 +932,11 @@ func adoptCallerMemory(m *Module, memory []byte, memSize uint64, shared bool) []
 		return memory
 	}
 	if reserve, ok := linearMappingReservation(memory); ok {
+		if linearMemoryInstanceLimit {
+			// m's accesses are compared with maxMem: it never passes
+			// what the mapping's reservation holds before its guard.
+			m.maxMem = min(m.maxMem, uint64(len(reserve))-linearMemoryGuard)
+		}
 		if shared {
 			return memory
 		}
@@ -953,7 +970,7 @@ func memoryAccessTrap(m *Module, r any) any {
 	if !ok {
 		return r
 	}
-	if guardedLinearMemory && uint64(f.Addr()-uintptr(m.M)) < linearMemoryReserve {
+	if guardedLinearMemory && uint64(f.Addr()-uintptr(m.M)) < reservationLimit(m)+linearMemoryGuard {
 		return memoryOutOfBounds{}
 	}
 	panic(r)
@@ -1358,6 +1375,27 @@ func dataDrop(m *Module, seg int) {
 	m.dataSegs[seg] = nil
 }
 
+// freshPagesMin is the least zero fill that fillZero hands back to the OS
+// instead of writing: below it, the system call and the page faults that
+// bring the pages back cost more than the writes they save. A function, as
+// the helpers a module uses are taken with the functions they call.
+func freshPagesMin() int { return 1 << 20 }
+
+// fillZero writes zeros over b, a part of m's memory. Writing a zero still
+// gives the page memory of its own, so a large fill over a reservation the
+// runtime made for m (private, anonymous memory) replaces its whole pages
+// with fresh ones instead (zeroLinearPages): they read as zero and hold no
+// memory until the guest touches them again. A start function that zeroes
+// a large bss, for instance, then costs nothing. A shared memory is always
+// written: the other agents use its pages while they would be replaced.
+func fillZero(m *Module, b []byte) {
+	if len(b) >= freshPagesMin() && !m.memShared && m.threads != nil &&
+		m.threads.memCleanup != (runtime.Cleanup{}) && zeroLinearPages(b) {
+		return
+	}
+	clear(b)
+}
+
 func memoryFill(m *Module, dst int32, val int32, n int32) {
 	if n == 0 {
 		return
@@ -1368,16 +1406,10 @@ func memoryFill(m *Module, dst int32, val int32, n int32) {
 	}
 	b := m.memory[uint32(dst):uint32(end)]
 	v := byte(val)
-	// The compiler's range-fill-to-memclr rewrite fires only for a
-	// CONSTANT zero — `b[k] = v` with a variable v stays a plain byte
-	// loop (~1 byte/cycle). Dispatch the overwhelmingly common zero
-	// fill (calloc paths) onto the constant form explicitly, and run
-	// the rare non-zero fill at memmove speed by seeding one byte and
+	// Run the rare non-zero fill at memmove speed by seeding one byte and
 	// doubling with copy() — O(log n) memmoves instead of n stores.
 	if v == 0 {
-		for k := range b {
-			b[k] = 0
-		}
+		fillZero(m, b)
 		return
 	}
 	b[0] = v
@@ -2783,9 +2815,10 @@ func threadSpawn(m *Module, arg int32) int32 {
 	return threadLaunch(m, func(child *Module, tid int32) { start(child, tid, arg) })
 }
 
-// threadSpawn_m64 is threadSpawn for a memory64 module: the guest's
-// start_arg is a linear-memory pointer and therefore an i64. The TID
-// stays an i32 — wasi_thread_spawn returns i32 in both widths.
+// threadSpawn_m64 is threadSpawn for a thread-spawn that takes its
+// start_arg as an i64 (a memory64 module's linear-memory pointer, unless
+// the module keeps the wasm32 ABI). The TID stays an i32 —
+// wasi_thread_spawn returns i32 in both widths.
 //
 //go:noinline
 func threadSpawn_m64(m *Module, arg int64) int32 {
@@ -3436,7 +3469,9 @@ func memoryGrow64(m *Module, n int64) int64 {
 		// build: past it, its accesses are no longer confined.
 		return -1
 	}
-	if m.maxMem != 0 && want > m.maxMem {
+	// maxMem 0 is no maximum, except where it is the instance's limit
+	// (linearMemoryInstanceLimit): its accesses are compared with it.
+	if (m.maxMem != 0 || linearMemoryInstanceLimit) && want > m.maxMem {
 		return -1
 	}
 	if m.memShared {
@@ -3503,9 +3538,7 @@ func memoryFill64(m *Module, dst int64, val int32, n int64) {
 	b := m.memory[uint64(dst):end]
 	v := byte(val)
 	if v == 0 {
-		for k := range b {
-			b[k] = 0
-		}
+		fillZero(m, b)
 		return
 	}
 	b[0] = v

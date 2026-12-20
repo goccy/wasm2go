@@ -17,7 +17,7 @@ func TestDetectRuntimeTables(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	tr := &translator{mod: mod}
+	tr := &translator{opts: Options{F16Table: true}, mod: mod}
 	tr.detectRuntimeTables()
 	if len(tr.runtimeTables) == 0 {
 		t.Fatal("no init-loop store regions detected")
@@ -31,7 +31,7 @@ func TestDetectRuntimeTables(t *testing.T) {
 	if tr.runtimeInitCovered(266240) {
 		t.Fatalf("half-range init loop must not verify: %+v", tr.runtimeTables)
 	}
-	// The detection feeds f16TableOK without any assertion.
+	// With the F16Table option, the detection feeds f16TableOK.
 	if !tr.f16TableOK(4096) {
 		t.Fatal("f16TableOK rejected an init-covered base")
 	}

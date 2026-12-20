@@ -29,19 +29,6 @@ type a64ScalarPre struct {
 	freeFpr   []int
 	gprOf     map[int]string // ClassI32 node -> GPR holding its value
 	fprOf     map[int]int    // ClassF32 node -> scratch V (value in lane 0)
-	// lutBase maps a table-base scalar index to a register holding the
-	// HOST address (memory base + table offset), hoisted by the loop
-	// splicer. When the classic lookup shape
-	// f32_load(add(shl(load16, 2), table)) hits a hoisted table, the
-	// shift and add elide into one scaled-register load.
-	lutBase map[int]string
-	// elided marks nodes swallowed by that peephole; lutOf lists the
-	// f32 loads the peephole rewrites.
-	elided map[int]bool
-	lutOf  []int
-	// hostPtrs are the loop splicer's carried host pointers: the f16
-	// scale-load peephole reads through them with immediate offsets.
-	hostPtrs map[int]*a64HostPtr
 }
 
 // newA64ScalarChain builds the inline scalar-chain evaluator. Chains
@@ -51,30 +38,13 @@ type a64ScalarPre struct {
 // bodies). Terminals stay in their scratch FPR; the consumer splat
 // broadcasts from lane 0 and releases it.
 func newA64ScalarChain(b *strings.Builder, tree *simdfuse.Tree,
-	scalarReg func(simdfuse.Arg) string, uses []int, lutBase map[int]string, hostPtrs map[int]*a64HostPtr) *a64ScalarPre {
+	scalarReg func(simdfuse.Arg) string, uses []int) *a64ScalarPre {
 	p := &a64ScalarPre{
 		b: b, tree: tree, scalarReg: scalarReg, uses: uses,
-		freeGpr:  []string{"R27", "R26", "R25", "R24"},
-		freeFpr:  []int{3, 2, 1},
-		gprOf:    map[int]string{},
-		fprOf:    map[int]int{},
-		lutBase:  lutBase,
-		hostPtrs: hostPtrs,
-	}
-	// Pre-mark the peephole's swallowed nodes: they precede their
-	// consuming load in node order, so the elision must be decided
-	// before the emission walk reaches them.
-	for i := range tree.Nodes {
-		n := &tree.Nodes[i]
-		if ldIdx, _, ok := p.lutPattern(n); ok {
-			if p.elided == nil {
-				p.elided = map[int]bool{}
-			}
-			p.elided[ldIdx] = true
-			p.elided[tree.Nodes[n.Args[0].Index].Args[0].Index] = true
-			p.elided[n.Args[0].Index] = true
-			p.lutOf = append(p.lutOf, i)
-		}
+		freeGpr: []string{"R27", "R26", "R25", "R24"},
+		freeFpr: []int{3, 2, 1},
+		gprOf:   map[int]string{},
+		fprOf:   map[int]int{},
 	}
 	return p
 }
@@ -238,84 +208,7 @@ func (p *a64ScalarPre) takeFpr(a simdfuse.Arg) (int, error) {
 	return f, nil
 }
 
-// lutPattern matches f32_load(add(shl(load16(...), 2), tableScalar))
-// against a hoisted table base, returning the load16 node and the
-// hoisted register.
-func (p *a64ScalarPre) lutPattern(n *simdfuse.Node) (int, string, bool) {
-	if p.lutBase == nil || n.Op != "scalar_f32_load" || n.Args[0].Kind != simdfuse.ArgNode {
-		return 0, "", false
-	}
-	add := &p.tree.Nodes[n.Args[0].Index]
-	if add.Op != "scalar_i32_add" || add.Args[0].Kind != simdfuse.ArgNode || add.Args[1].Kind != simdfuse.ArgScalar {
-		return 0, "", false
-	}
-	host, ok := p.lutBase[add.Args[1].Index]
-	if !ok {
-		return 0, "", false
-	}
-	shl := &p.tree.Nodes[add.Args[0].Index]
-	if shl.Op != "scalar_i32_shl" || shl.Args[0].Kind != simdfuse.ArgNode || shl.Args[1].Const != 2 {
-		return 0, "", false
-	}
-	ld := &p.tree.Nodes[shl.Args[0].Index]
-	if ld.Op != "scalar_i32_load16_u" {
-		return 0, "", false
-	}
-	// The intermediate nodes must have no other consumers.
-	if p.uses[n.Args[0].Index] != 1 || p.uses[add.Args[0].Index] != 1 || p.uses[shl.Args[0].Index] != 1 {
-		return 0, "", false
-	}
-	return shl.Args[0].Index, host, true
-}
-
 func (p *a64ScalarPre) emit(i int, n *simdfuse.Node) error {
-	if p.elided != nil && p.elided[i] {
-		return nil
-	}
-	if ldIdx, host, ok := p.lutPattern(n); ok {
-		// f16 -> f32 scale: the guest code is a table lookup
-		// (load16_u -> <<2 -> + F16 table base -> f32 load), but the
-		// host has hardware half-to-single conversion — one H load
-		// plus FCVT replaces the dependent double load, and the
-		// hoisted table base goes unread. Proven ~6% tg on the q8_0
-		// dot kernel by direct measurement before being wired here.
-		_ = host
-		ld := &p.tree.Nodes[ldIdx]
-		if hp, c, hok := a64HostPtrArg(p.hostPtrs, ld.Args[0]); hok {
-			if imm, sok := hp.imm(p.b, c, 2); sok {
-				f, err := p.allocFpr()
-				if err != nil {
-					return err
-				}
-				pn := a64RegNum(hp.reg)
-				ldr := 0x7C400000 | (uint32(imm)&0x1FF)<<12 | uint32(pn)<<5 | uint32(f)
-				fmt.Fprintf(p.b, "\tWORD $0x%08x // ldur h%d, [x%d, #%d] (f16 scale)\n", ldr, f, pn, imm)
-				fcvt := 0x1EE24000 | uint32(f)<<5 | uint32(f)
-				fmt.Fprintf(p.b, "\tWORD $0x%08x // fcvt s%d, h%d\n", fcvt, f, f)
-				p.fprOf[i] = f
-				return nil
-			}
-		}
-		g, err := p.takeGpr(ld.Args[0])
-		if err != nil {
-			return err
-		}
-		f, err := p.allocFpr()
-		if err != nil {
-			return err
-		}
-		gn := a64RegNum(g)
-		if gn > 30 {
-			return fmt.Errorf("fused splice %s: bad GPR %q for f16 scale", p.tree.Name, g)
-		}
-		ldr := 0x7C606800 | uint32(gn)<<16 | 20<<5 | uint32(f)
-		fcvt := 0x1EE24000 | uint32(f)<<5 | uint32(f)
-		fmt.Fprintf(p.b, "\tWORD $0x%08x // ldr h%d, [x20, x%d] (f16 scale)\n", ldr, f, gn)
-		fmt.Fprintf(p.b, "\tWORD $0x%08x // fcvt s%d, h%d\n", fcvt, f, f)
-		p.freeGpr = append(p.freeGpr, g)
-		p.fprOf[i] = f
-		return nil
-	}
 	switch n.Op {
 	case "scalar_i32_load16_u":
 		g, err := p.takeGpr(n.Args[0])
