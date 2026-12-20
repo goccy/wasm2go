@@ -61,8 +61,7 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 	if t.opts.OutputImportPath == "" {
 		return Result{}, fmt.Errorf("linkname-split mode requires Options.OutputImportPath")
 	}
-	chunkBytes := currentMultiPackageThreshold()
-	plan, err := planLinknamePackagesWith(t.mod, chunkBytes, t.reachable, t.callees)
+	plan, err := planLinknamePackagesWith(t.mod, packageBytes(), t.reachable, t.callees)
 	if err != nil {
 		return Result{}, fmt.Errorf("linkname-split plan: %w", err)
 	}

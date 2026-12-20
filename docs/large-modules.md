@@ -30,8 +30,12 @@ packages (pass `-out-dir`):
 └── ...
 ```
 
-- Mutually recursive functions stay in one chunk; the rest are packed
-  to balance chunk sizes.
+- A chunk holds at most 64 KiB of wasm function bodies (a single larger
+  function gets a chunk of its own): the chunk's size bounds the memory
+  its compilation takes, which a 32-bit host's pure-Go build feels most.
+- Mutually recursive functions stay in one chunk while they fit in it;
+  a larger group is packed function by function. The rest are packed to
+  balance chunk sizes.
 - Cross-chunk calls are `//go:linkname` declarations, so chunks do not
   need to form a call-graph DAG.
 - Each chunk blank-imports the previous one. The Go toolchain therefore

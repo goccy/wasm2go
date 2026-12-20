@@ -248,7 +248,7 @@ func (em *ssaEmitter) emitFuncBody(f *ssa.Func) (*ast.BlockStmt, error) {
 		em.packedPrologue = nil
 	}
 	em.scalarizeSimd(body, paramsV128)
-	return em.withMemTrapBlock(f, body), nil
+	return body, nil
 }
 
 // spinGuardLocal is the per-function iteration counter the spinRelax

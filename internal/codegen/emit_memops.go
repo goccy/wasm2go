@@ -45,8 +45,9 @@ import (
 // reservation, and the export entry points turn that fault into the
 // out-of-bounds trap. Access cost stays zero. Other hosts have no such
 // bound and are not covered. A memory64 address has no bound a
-// reservation could cover, so each memory64 access is preceded by an
-// explicit check (see memBoundsTrapStmt).
+// reservation could cover, so memory64 accesses are checked explicitly,
+// except where an earlier check implies it (see "Memory64 bounds checks"
+// in emit_memguard.go).
 //
 // Entry points
 //
@@ -588,16 +589,27 @@ func (em *ssaEmitter) atomicInlineAccess(v *ssa.Value) (atomicInlineSpec, uint64
 // memBoundsTrapStmt returns the statement a memory64 load, store or inline
 // atomic v is preceded by, and nil for any other value:
 //
-//	if memSize := m.memSize.Load(); memSize < end || uint64(base) > memSize-end {
-//		goto trapMem
+//	if uint64(base)>>48|(m.memSize.Load()-uint64(base)-end)>>63 != 0 {
+//		<trap> // trapStmt
 //	}
 //
-// end is the access's static offset plus its width, so no base however
-// close to 2^64 passes, and memory.size is the bound. A constant base
-// folds into end (`if m.memSize.Load() < end`), and an end past 2^64
-// traps unconditionally. An end of largeConstThreshold or more is read
-// from the _consts table, like memOffsetExpr's constants. trapMem is the
-// function's trap block (see withMemTrapBlock).
+// end is the access's static offset plus its width, and the access is in
+// bounds when base+end <= memory.size. memory.size is at most 2^48
+// (mem64HardCap, which memoryGrow64 and the constructors enforce), so a base
+// of 2^48 or more is out of bounds, which the first term tells. Any other
+// base, plus an end of at most 2^62, cannot wrap, and memory.size less
+// their sum then lies between -2^63 and memory.size: its sign bit is the
+// answer. One condition of plain arithmetic, rather than two comparisons
+// joined by ||, keeps each check a single branch: in a function with tens
+// of thousands of checks, gc's cost of placing phis grows with the number
+// of its blocks. An end past 2^62 compares
+//
+//	if memSize := m.memSize.Load(); memSize < end || uint64(base) > memSize-end {
+//
+// so no base however close to 2^64 passes. A constant base folds into end
+// (`if m.memSize.Load() < end`), and an end past 2^64 traps
+// unconditionally. An end of largeConstThreshold or more is read from the
+// _consts table, like memOffsetExpr's constants.
 func (em *ssaEmitter) memBoundsTrapStmt(v *ssa.Value, emit func(*ssa.Value) (ast.Expr, error)) (ast.Stmt, error) {
 	if !em.mem64 {
 		return nil, nil
@@ -617,39 +629,67 @@ func (em *ssaEmitter) memBoundsTrapStmt(v *ssa.Value, emit func(*ssa.Value) (ast
 	} else {
 		return nil, nil
 	}
-	trap := memTrapGoto()
 	end, carry := bits.Add64(offset, memElemSize(elemType), 0)
 	c := ssaConstBase64(v.Args[0])
 	if c != nil && carry == 0 {
 		end, carry = bits.Add64(end, uint64(c.AuxInt), 0)
 	}
 	if carry != 0 {
-		return trap, nil
+		return em.trapStmt(newID("true")), nil
 	}
 	endExpr := ast.Expr(uintLit(end))
 	if end >= largeConstThreshold && em.t != nil {
 		endExpr = &ast.CallExpr{Fun: newID("uint64"), Args: []ast.Expr{em.constsIndexExpr(end)}}
 	}
 	memSize := ast.Expr(&ast.CallExpr{Fun: &ast.SelectorExpr{X: em.fieldRef("memSize"), Sel: newID("Load")}})
-	guard := &ast.IfStmt{Body: &ast.BlockStmt{List: []ast.Stmt{trap}}}
 	if c != nil {
-		guard.Cond = &ast.BinaryExpr{X: memSize, Op: token.LSS, Y: endExpr}
-		return guard, nil
+		return em.trapStmt(&ast.BinaryExpr{X: memSize, Op: token.LSS, Y: endExpr}), nil
 	}
-	base, err := emit(v.Args[0])
+	// addr is uint64(base), a node of its own at each use.
+	addr := func() (ast.Expr, error) {
+		base, err := emit(v.Args[0])
+		if err != nil {
+			return nil, err
+		}
+		return &ast.CallExpr{Fun: newID("uint64"), Args: []ast.Expr{base}}, nil
+	}
+	a, err := addr()
 	if err != nil {
 		return nil, err
 	}
-	guard.Init = &ast.AssignStmt{Tok: token.DEFINE, Lhs: []ast.Expr{newID("memSize")}, Rhs: []ast.Expr{memSize}}
-	guard.Cond = &ast.BinaryExpr{
+	if end <= 1<<62 {
+		a2, err := addr()
+		if err != nil {
+			return nil, err
+		}
+		return em.trapStmt(&ast.BinaryExpr{
+			X: &ast.BinaryExpr{
+				X:  &ast.BinaryExpr{X: a, Op: token.SHR, Y: intLit(48)},
+				Op: token.OR,
+				Y: &ast.BinaryExpr{
+					X: &ast.ParenExpr{X: &ast.BinaryExpr{
+						X:  &ast.BinaryExpr{X: memSize, Op: token.SUB, Y: a2},
+						Op: token.SUB,
+						Y:  endExpr,
+					}},
+					Op: token.SHR,
+					Y:  intLit(63),
+				},
+			},
+			Op: token.NEQ,
+			Y:  intLit(0),
+		}), nil
+	}
+	guard := em.trapStmt(&ast.BinaryExpr{
 		X:  &ast.BinaryExpr{X: newID("memSize"), Op: token.LSS, Y: endExpr},
 		Op: token.LOR,
 		Y: &ast.BinaryExpr{
-			X:  &ast.CallExpr{Fun: newID("uint64"), Args: []ast.Expr{base}},
+			X:  a,
 			Op: token.GTR,
 			Y:  &ast.BinaryExpr{X: newID("memSize"), Op: token.SUB, Y: endExpr},
 		},
-	}
+	}).(*ast.IfStmt)
+	guard.Init = &ast.AssignStmt{Tok: token.DEFINE, Lhs: []ast.Expr{newID("memSize")}, Rhs: []ast.Expr{memSize}}
 	return guard, nil
 }
 

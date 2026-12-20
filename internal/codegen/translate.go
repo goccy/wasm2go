@@ -28,15 +28,33 @@ import (
 // defaultMultiPackageThreshold is the total wasm-function-body byte
 // budget above which Translate switches from single-file to multi-
 // package + linkname-split output. Modules below the threshold are
-// emitted as a single Go file; modules at or above the threshold
-// auto-derive the multi-package layout with chunks of the same size.
+// emitted as a single Go file; modules above the threshold take the
+// multi-package layout, in packages of defaultPackageBytes.
 const defaultMultiPackageThreshold = 1 << 20 // 1 MiB
+
+// defaultPackageBytes is the wasm-function-body byte budget of one package
+// of the multi-package layout. A package's size is what bounds the memory
+// gc takes to compile it, and every package must build on a machine of
+// modest memory, 32-bit hosts included, whose pure-Go build costs the
+// most: at 64 KiB a package compiled for 386 in at most about 0.75 GB in
+// measurements, where a single 200 KiB function took about 0.9 GB.
+const defaultPackageBytes = 64 << 10 // 64 KiB
+
+// packageBytes is the byte budget of one package: the in-process override
+// when it is positive (SetMultiPackageThreshold), defaultPackageBytes
+// otherwise.
+func packageBytes() int {
+	if multiPackageThresholdOverride > 0 {
+		return multiPackageThresholdOverride
+	}
+	return defaultPackageBytes
+}
 
 // multiPackageThresholdOverride lets callers override the auto-derived
 // threshold above which Translate switches to the multi-package +
-// linkname-split layout. -1 means "unset; fall back to the env var or
-// the default". The defaults are auto-derived from wasm size and most
-// callers should not touch this — but for diagnostics, build-time
+// linkname-split layout, and when positive, the byte budget of each
+// package too. -1 means "unset; use the defaults". Most callers should
+// not touch this — but for diagnostics, build-time
 // memory tuning, and exercising the multi-package path on small
 // fixtures in tests, the override is a supported escape hatch.
 //
@@ -53,16 +71,16 @@ func currentMultiPackageThreshold() int {
 }
 
 // SetMultiPackageThreshold overrides the auto-multi-package decision
-// threshold to b bytes for the rest of the current process. Pass 0 to
-// always select the multi-package + linkname-split layout regardless
-// of wasm size; pass -1 to restore the default (auto-derived from
-// wasm size). The returned closure restores the previous value and
-// should be invoked via defer:
+// threshold to b bytes for the rest of the current process; a positive b
+// is also the byte budget of each package, which defaultPackageBytes is
+// otherwise. Pass 0 to always select the multi-package + linkname-split
+// layout regardless of wasm size; pass -1 to restore the defaults. The
+// returned closure restores the previous value and should be invoked via
+// defer:
 //
 //	defer codegen.SetMultiPackageThreshold(0)()
 //
-// The defaults are auto-derived and most callers should not touch
-// this. The override is supported for diagnostics, build-time memory
+// Most callers should not touch this. The override is supported for diagnostics, build-time memory
 // tuning, and exercising the multi-package path on small fixtures in
 // tests.
 func SetMultiPackageThreshold(b int) func() {
