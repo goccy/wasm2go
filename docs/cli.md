@@ -34,6 +34,7 @@ runtime) is derived from the input.
 |---|---|
 | `-step-budget` | Count steps, for `SetStepLimit`, `Steps` and `Interrupt`. See [Security model](security.md#cpu-limits). |
 | `-memory64-max` | The most bytes a memory64 memory without a declared maximum may grow to (default 4 GiB). |
+| `-memory64-instance-limit` | Give each instance of a memory64 module a limit of its own (`NewWithWASIReserve`'s `reserveBytes`, or the length of the memory handed in): its accesses are compared with that limit, loaded from the instance, and it reserves only that much address space plus the guard. Off by default: every instance then reserves the module's limit plus the guard, and accesses are compared with a constant. |
 
 ## Code generation
 
@@ -44,7 +45,7 @@ runtime) is derived from the input.
 | `-simd-unroll` | Unroll eligible SIMD loops by this factor (2..8; 0 disables). |
 | `-fuse-loops` | Fuse countdown loops around fused SIMD regions into single assembly splices. |
 | `-fuse-loop-unroll` | In-splice unroll factor for fused loops (2..8; 0 disables). |
-| `-no-f16-table` | Disable the rewrites keyed on a detected f16 conversion table. |
+| `-f16-table` | Replace the reads of the module's f16->f32 lookup table (found from the module) with the conversion instruction. Only for a module whose table holds the IEEE conversion whenever it is read: the translator cannot know what memory holds at run time. |
 | `-fast-math` | Allow assembly splices that trade wasm bit-exactness for native-style rounding. |
 | `-asm-overrides` | Path of an [assembly-override](asm-overrides.md) manifest. |
 | `-direct-asm` | Comma-separated functions to emit through the direct assembly backend. |

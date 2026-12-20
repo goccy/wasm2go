@@ -18,7 +18,7 @@ func TestReservationsAvoidTheRaceHeap(t *testing.T) {
 		}
 	}()
 	for range 64 {
-		_, reserve, err := newLinearMemory(page, page)
+		_, reserve, err := newLinearMemory(page, page, linearMemoryLimit)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -7366,19 +7366,20 @@ func (w *WasiStubs) memBytes(m *Module, off, n uint64) []byte {
 	return mem[off : off+n]
 }
 
-// memSlice is memBytes for the i32 address and size of a binding that
-// only a wasm32 guest has.
+// memSlice is memBytes for the i32 address and size of a binding of the
+// wasm32 ABI only.
 func (w *WasiStubs) memSlice(m *Module, off, n int32) []byte {
 	return w.memBytes(m, zext(off), zext(n))
 }
 
-// zext widens a wasm32 guest's i32 that stands for an address or a size,
-// both unsigned there, to the full width the bindings shared with a
-// memory64 guest take.
+// zext widens an i32 of the wasm32 ABI that stands for an address or a
+// size, both unsigned there, to the full width the bindings shared with
+// the widened ABI take.
 func zext(v int32) uint64 { return uint64(uint32(v)) }
 
 // wasiABI is the width in bytes of a pointer and of __wasi_size_t in the
-// guest's C library: 4 for a wasm32 module, 8 for a memory64 one (LP64).
+// guest's C library: 4 for a wasm32 module, 8 for a memory64 one (LP64),
+// 4 again for a memory64 module whose imports keep the wasm32 ABI.
 // The records whose layout depends on it — iovecs, the argv and environ
 // tables, prestat, the size a call writes back — are read and written
 // through it. A binding knows it by which of its two methods was called:
@@ -7387,9 +7388,11 @@ func zext(v int32) uint64 { return uint64(uint32(v)) }
 // A memory64 guest passes every argument of the standard imports as a
 // pointer-width i64. Codegen binds such a module's imports to the methods
 // named <Name>64 (importMethodName); a wasm32 module binds the ones without
-// the suffix. The two methods of an import are thin wrappers over one body,
-// which takes the guest's addresses as uint64 — a wasm32 guest's
-// zero-extended (zext), a memory64 guest's as they are, never truncated.
+// the suffix, and so does a memory64 module whose imports keep the wasm32
+// signatures (wasiWideABI). The two methods of an import are
+// thin wrappers over one body, which takes the guest's addresses as
+// uint64 — zero-extended (zext) from the wasm32 ABI's i32, as they are
+// from the widened ABI's i64, never truncated.
 type wasiABI uint64
 
 const (

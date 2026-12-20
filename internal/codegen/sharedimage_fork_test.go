@@ -27,6 +27,7 @@ const forkMemoryPrelude = `package main
 import (
 	"encoding/binary"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -112,6 +113,7 @@ func (segmentIPC) ShmDetach(at []byte) error { return nil }
 
 var (
 	_ = signal.Notify
+	_ = io.Discard
 	_ = syscall.Kill
 	_ = strings.HasPrefix
 )
@@ -263,6 +265,38 @@ func main() {
 				t.Errorf("output:\n%s\nwant:\n%s", out, want)
 			}
 		})
+	}
+}
+
+// A fork of an instance on a NewSharedMemoryImage image whose memory is
+// shorter than the image, which has a range half a memory past the memory's
+// end (too far for the image to join to the rest): that range is no part of
+// what the fork keeps. The instance fills its whole memory, so that a fork
+// where the host tells which pages it wrote makes a new image of it.
+func TestForkMemoryOfAnInstanceShorterThanItsImage(t *testing.T) {
+	const body = `
+func main() {
+	size := int64(gen.InitialMemoryBytes)
+	saved := make([]byte, size)
+	gen.InstallDataSegments(saved)
+	img := rt.NewSharedMemoryImage(64*page, func(w io.WriterAt) error {
+		if _, err := w.WriteAt(saved, 0); err != nil {
+			return err
+		}
+		_, err := w.WriteAt([]byte{7}, size+size/2)
+		return err
+	})
+	must(img.Err())
+	mem, err := img.Memory(64 * page)
+	must(err)
+	p := gen.NewFromSnapshot(rt.NewWASI(rt.WASIConfig{}), mem, uint64(size), nil)
+	fill(p, 0, 11, size)
+	c, _ := fork(p, rt.WASIConfig{})
+	fmt.Println("child", peek(c, 0), peek(c, size-1))
+}
+`
+	if out := runForkMemory(t, false, body); out != "child 11 11\n" {
+		t.Errorf("output:\n%s\nwant:\nchild 11 11", out)
 	}
 }
 

@@ -1,0 +1,306 @@
+package transpile_test
+
+import (
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/goccy/wasm2go/transpile"
+)
+
+// TestMem64InstanceLimit pins Options.Memory64InstanceLimit on a module
+// whose limit is 64 GiB: an instance on a memory of 1 MiB grows to 1 MiB
+// and no further, traps at its own limit, and an access that would land
+// past its reservation, which ends 1 MiB plus the guard into the address
+// space, traps instead of reaching a page mapped there: at a run-time
+// address, at a constant one, and with a static offset past the guard. The
+// module's limit alone would let those accesses through. An empty memory
+// handed in cannot grow. Both backends.
+func TestMem64InstanceLimit(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" || !strings.HasSuffix(runtime.GOARCH, "64") {
+		t.Skip("guarded reservations need a 64-bit linux or darwin host")
+	}
+	for _, tc := range []struct {
+		name string
+		opts transpile.Options
+	}{
+		{name: "asm", opts: transpile.Options{Memory64Max: 64 << 30, Memory64InstanceLimit: true}},
+		{name: "pure", opts: transpile.Options{Memory64Max: 64 << 30, Memory64InstanceLimit: true, PureOnly: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := runMem64(t, buildMem64Main(t, "cg_mem64_instance_limit.wat", `package main
+
+import (
+	"fmt"
+	"syscall"
+	"unsafe"
+
+	"m64test/pkg"
+)
+
+const (
+	limit = 1 << 20
+	guard = 1<<32 + 1<<16
+)
+
+func main() {
+	mem, err := pkg.MapMemory(limit)
+	if err != nil {
+		panic(err)
+	}
+	m := pkg.NewWithMemory(mem, pkg.InitialMemoryBytes)
+	run := func(label string, f func() any) {
+		defer func() {
+			if r := recover(); r != nil {
+				fmt.Printf("%s: trap %v\n", label, r)
+			}
+		}()
+		fmt.Printf("%s: %v\n", label, f())
+	}
+	run("grow 15", func() any { return m.Grow(15) })
+	run("grow 1", func() any { return m.Grow(1) })
+	run("load8 limit-1", func() any { return m.Load8(limit - 1) })
+	run("load8 limit", func() any { return m.Load8(limit) })
+	// A readable page right where the instance's reservation ends.
+	end := uintptr(unsafe.Pointer(unsafe.SliceData(mem))) + limit + guard
+	page := uintptr(syscall.Getpagesize())
+	at, _, errno := syscall.Syscall6(syscall.SYS_MMAP, end, page, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANON, ^uintptr(0), 0)
+	if errno != 0 || at != end {
+		fmt.Println("past the reservation: no page there")
+		return
+	}
+	*(*byte)(unsafe.Pointer(at)) = 0x5a
+	run("load8 past the reservation", func() any { return m.Load8(limit + guard) })
+	run("load8 at a constant past the reservation", func() any { return m.Load8Const() })
+	run("load8 with an offset past the guard", func() any { return m.Load8Far(limit) })
+	// An empty memory handed in is a limit of 0: it cannot grow.
+	e := pkg.NewWithMemory(nil, 0)
+	run("empty grow 1", func() any { return e.Grow(1) })
+	run("empty load8 0", func() any { return e.Load8(0) })
+}
+`, tc.opts))
+			want := strings.Join([]string{
+				"grow 15: 1",
+				"grow 1: -1",
+				"load8 limit-1: 0",
+				"load8 limit: trap wasm: memory access out of bounds",
+				"load8 past the reservation: trap wasm: memory access out of bounds",
+				"load8 at a constant past the reservation: trap wasm: memory access out of bounds",
+				"load8 with an offset past the guard: trap wasm: memory access out of bounds",
+				"empty grow 1: -1",
+				"empty load8 0: trap wasm: memory access out of bounds",
+			}, "\n")
+			if got != want {
+				t.Errorf("got:\n%s\nwant:\n%s", got, want)
+			}
+		})
+	}
+}
+
+// TestMem64InstanceLimitFromReserve pins where NewWithWASIReserve takes an
+// instance's limit from under Options.Memory64InstanceLimit: reserveBytes,
+// whose instance grows that far and no further and reserves only that
+// much plus the guard; and 0, NewWithWASI's, whose instance has the
+// module's limit.
+func TestMem64InstanceLimitFromReserve(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" || !strings.HasSuffix(runtime.GOARCH, "64") {
+		t.Skip("guarded reservations need a 64-bit linux or darwin host")
+	}
+	got := runMem64(t, buildMem64Main(t, "cg_mem64_instance_limit_wasi.wat", `package main
+
+import (
+	"fmt"
+	"syscall"
+	"unsafe"
+
+	"m64test/pkg"
+)
+
+const (
+	limit = 1 << 20
+	guard = 1<<32 + 1<<16
+)
+
+func main() {
+	run := func(label string, f func() any) {
+		defer func() {
+			if r := recover(); r != nil {
+				fmt.Printf("%s: trap %v\n", label, r)
+			}
+		}()
+		fmt.Printf("%s: %v\n", label, f())
+	}
+	m := pkg.NewWithWASIReserve(pkg.NewWASI(pkg.HostWASIConfig()), limit)
+	run("grow 15", func() any { return m.Grow(15) })
+	run("grow 1", func() any { return m.Grow(1) })
+	run("load8 limit", func() any { return m.Load8(limit) })
+	end := uintptr(unsafe.Pointer(unsafe.SliceData(m.Memory()))) + limit + guard
+	page := uintptr(syscall.Getpagesize())
+	at, _, errno := syscall.Syscall6(syscall.SYS_MMAP, end, page, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANON, ^uintptr(0), 0)
+	fmt.Println("a page fits right past the reservation:", errno == 0 && at == end)
+	d := pkg.NewWithWASI(pkg.NewWASI(pkg.HostWASIConfig()))
+	run("default grow 32", func() any { return d.Grow(32) })
+}
+`, transpile.Options{Memory64Max: 64 << 30, Memory64InstanceLimit: true}))
+	want := strings.Join([]string{
+		"grow 15: 1",
+		"grow 1: -1",
+		"load8 limit: trap wasm: memory access out of bounds",
+		"a page fits right past the reservation: true",
+		"default grow 32: 1",
+	}, "\n")
+	if got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// TestMem64InstanceLimitOfALongerMemory pins that a memory handed in that
+// is longer than the module's limit is a limit of the module's under
+// Options.Memory64InstanceLimit: the runtime copies it into a reservation
+// of that limit plus the guard, and no access gets past that reservation.
+func TestMem64InstanceLimitOfALongerMemory(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" || !strings.HasSuffix(runtime.GOARCH, "64") {
+		t.Skip("guarded reservations need a 64-bit linux or darwin host")
+	}
+	for _, tc := range []struct {
+		name string
+		opts transpile.Options
+	}{
+		{name: "asm", opts: transpile.Options{Memory64Max: 1 << 20, Memory64InstanceLimit: true}},
+		{name: "pure", opts: transpile.Options{Memory64Max: 1 << 20, Memory64InstanceLimit: true, PureOnly: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := runMem64(t, buildMem64Main(t, "cg_mem64_instance_limit.wat", `package main
+
+import (
+	"fmt"
+	"syscall"
+	"unsafe"
+
+	"m64test/pkg"
+)
+
+const (
+	limit = 1 << 20
+	guard = 1<<32 + 1<<16
+)
+
+func main() {
+	run := func(label string, f func() any) {
+		defer func() {
+			if r := recover(); r != nil {
+				fmt.Printf("%s: trap %v\n", label, r)
+			}
+		}()
+		fmt.Printf("%s: %v\n", label, f())
+	}
+	m := pkg.NewWithMemory(make([]byte, 2*limit), pkg.InitialMemoryBytes)
+	run("grow 15", func() any { return m.Grow(15) })
+	run("grow 1", func() any { return m.Grow(1) })
+	run("load8 limit", func() any { return m.Load8(limit) })
+	end := uintptr(unsafe.Pointer(unsafe.SliceData(m.Memory()))) + limit + guard
+	page := uintptr(syscall.Getpagesize())
+	at, _, errno := syscall.Syscall6(syscall.SYS_MMAP, end, page, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANON, ^uintptr(0), 0)
+	if errno != 0 || at != end {
+		fmt.Println("past the reservation: no page there")
+		return
+	}
+	*(*byte)(unsafe.Pointer(at)) = 0x5a
+	run("load8 with an offset past the guard", func() any { return m.Load8Far(limit) })
+}
+`, tc.opts))
+			want := strings.Join([]string{
+				"grow 15: 1",
+				"grow 1: -1",
+				"load8 limit: trap wasm: memory access out of bounds",
+				"load8 with an offset past the guard: trap wasm: memory access out of bounds",
+			}, "\n")
+			if got != want {
+				t.Errorf("got:\n%s\nwant:\n%s", got, want)
+			}
+		})
+	}
+}
+
+// TestMem64InstanceLimitOfAForkChild pins that a fork child has its
+// parent's limit from the start under Options.Memory64InstanceLimit, for a
+// parent of its own memory, which CopyForker copies into one only as long
+// as the guest's memory, and for a parent on MapMemory, which it duplicates
+// with ForkMemory: the child grows to the parent's limit, in a reservation
+// of that limit plus the guard, so no access reaches past what it
+// reserved.
+func TestMem64InstanceLimitOfAForkChild(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" || !strings.HasSuffix(runtime.GOARCH, "64") {
+		t.Skip("guarded reservations need a 64-bit linux or darwin host")
+	}
+	got := runMem64(t, buildMem64Main(t, "cg_mem64_instance_limit_fork.wat", `package main
+
+import (
+	"fmt"
+	"syscall"
+	"unsafe"
+
+	"m64test/pkg"
+)
+
+const (
+	limit = 1 << 20
+	guard = 1<<32 + 1<<16
+)
+
+type forker struct{}
+
+func (forker) Fork(parent *pkg.Module, child *pkg.WasiStubs, pid int32) (*pkg.Module, func(int32), error) {
+	c, done, err := pkg.CopyForker.Fork(parent, child, pid)
+	if err != nil {
+		return c, done, err
+	}
+	run := func(label string, f func() any) {
+		defer func() {
+			if r := recover(); r != nil {
+				fmt.Printf("%s: trap %v\n", label, r)
+			}
+		}()
+		fmt.Printf("%s: %v\n", label, f())
+	}
+	// Past the copy and a guard, still inside the child's reservation.
+	base := uintptr(unsafe.Pointer(unsafe.SliceData(c.Memory())))
+	end := base + uintptr(len(c.Memory())) + guard
+	page := uintptr(syscall.Getpagesize())
+	at, _, errno := syscall.Syscall6(syscall.SYS_MMAP, end, page, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANON, ^uintptr(0), 0)
+	fmt.Println("a page fits past the copy and a guard:", errno == 0 && at == end)
+	run("child load8 past the copy and a guard", func() any { return c.Load8Far(int64(len(c.Memory())) + guard - 1<<32) })
+	run("child grow 15", func() any { return c.Grow(15) })
+	run("child grow 1", func() any { return c.Grow(1) })
+	return c, done, err
+}
+
+func main() {
+	cfg := pkg.HostWASIConfig()
+	cfg.Fork = forker{}
+	fmt.Println("parent of its own memory")
+	m := pkg.NewWithWASI(pkg.NewWASI(cfg))
+	fmt.Println("parent run:", m.Run())
+	// A parent on a mapping of the runtime's forks through ForkMemory.
+	fmt.Println("parent on MapMemory")
+	mem, err := pkg.MapMemory(limit)
+	if err != nil {
+		panic(err)
+	}
+	pkg.InstallDataSegments(mem)
+	mm := pkg.NewWithMemory(pkg.NewWASI(cfg), mem, pkg.InitialMemoryBytes)
+	fmt.Println("parent run:", mm.Run())
+}
+`, transpile.Options{Memory64Max: 1 << 20, Memory64InstanceLimit: true}))
+	child := []string{
+		"a page fits past the copy and a guard: false",
+		"child load8 past the copy and a guard: trap wasm: memory access out of bounds",
+		"child grow 15: 1",
+		"child grow 1: -1",
+		"parent run: 0",
+	}
+	want := strings.Join(append(append([]string{"parent of its own memory"}, child...), append([]string{"parent on MapMemory"}, child...)...), "\n")
+	if got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+}

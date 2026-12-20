@@ -137,3 +137,36 @@ func TestIdentWritesSeesNestedAssignments(t *testing.T) {
 		t.Fatalf("reads misclassified as writes: %v", w)
 	}
 }
+
+// A chased read of the table of large constants passes whole: as an int64
+// in a memory64 module, whose table holds u64 addresses and offsets (an
+// offset of 2 GiB or more does not fit an int32), and as an int32 in a
+// wasm32 module.
+func TestChaseConstTableRead(t *testing.T) {
+	for _, c := range []struct {
+		mem64 bool
+		addr  string
+		conv  string
+	}{
+		{true, "uint64(v)+uint64(_consts[3])", "int64"},
+		{false, "uint32(v)+uint32(_consts[3])", "int32"},
+	} {
+		fb := &fusedTreeBuilder{sc: &simdScalarizer{em: &ssaEmitter{mem64: c.mem64}}, addr64: c.mem64}
+		if _, ok := fb.chaseAddr(parseExprT(t, c.addr)); !ok {
+			t.Fatalf("%s: not chased", c.addr)
+		}
+		var conv string
+		for _, s := range fb.scalars {
+			call, ok := s.(*ast.CallExpr)
+			if !ok {
+				continue
+			}
+			if idx, ok := call.Args[0].(*ast.IndexExpr); ok && idx.X.(*ast.Ident).Name == "_consts" {
+				conv = call.Fun.(*ast.Ident).Name
+			}
+		}
+		if conv != c.conv {
+			t.Errorf("%s: the table read passes as %q, want %q", c.addr, conv, c.conv)
+		}
+	}
+}

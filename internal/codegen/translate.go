@@ -130,6 +130,19 @@ type Options struct {
 	// the limit as a constant; memory.grow past it fails. A memory whose
 	// declared minimum exceeds its limit is not translated.
 	Memory64Max uint64
+	// Memory64InstanceLimit gives every instance of a memory64 module a
+	// limit of its own, its maxMem: the generated code compares memory64
+	// addresses with it (a load per check) instead of with the module's
+	// limit as a constant, and each instance's reservation is only as long
+	// as its own limit plus the guard. The limit is the reserveBytes of
+	// NewWithWASIReserve (0, or more than the module's limit, gives the
+	// module's limit; less than the memory's minimum gives the minimum),
+	// the length of the memory handed to NewWithMemory or
+	// NewFromSnapshot, and the module's limit otherwise. memory.grow past
+	// it fails. Without it, every instance reserves the module's limit
+	// plus the guard, whatever it grows to. No effect on a wasm32 memory,
+	// whose accesses are not compared.
+	Memory64InstanceLimit bool
 	// StepBudget has the generated code count its steps, so that the
 	// host can limit them (SetStepLimit), read them (Steps) and stop the
 	// code from any goroutine (Interrupt): a deterministic measure of the
@@ -171,13 +184,17 @@ type Options struct {
 	// lane by that factor (0 = no in-splice unroll).
 	FuseLoops      bool
 	FuseLoopUnroll int
-	// DisableF16Table opts out of the f16-table-keyed rewrites.
-	// Tables are verified automatically — statically when the data
-	// image holds the IEEE map, otherwise by detecting the module's
-	// own initialization loop (full-range constant-strided store
-	// coverage) — so there is no address to configure; this switch
-	// exists only to disable the rewrites outright.
-	DisableF16Table bool
+	// F16Table opts in to the f16-table-keyed rewrites, which replace
+	// the reads of a module's f16->f32 lookup table with the conversion
+	// instruction. They give the conversion, not what the table holds
+	// when it is read, so they are right only if the table holds the
+	// IEEE conversion whenever it is read: setting F16Table states that
+	// the module keeps it so (ggml's table, which its init fills once,
+	// for instance). The translator finds the table (the data image
+	// holding the IEEE map, or the range an init loop of the module
+	// writes whole), but it cannot know what the memory holds when the
+	// module runs, so it never assumes it.
+	F16Table bool
 	// FastMath opts asm splice synthesis out of wasm bit-exactness:
 	// SDOT lane grouping without the TBL permutation, fused
 	// multiply-adds, dual accumulators, and the SMMLA tile kernel for
@@ -657,7 +674,7 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 		res.DirectAsmGlobals = t.moduleGlobalOffsets()
 		res.DirectAsmExc = t.moduleExcOffsets()
 	}
-	if err := t.checkStaleF16Table(); err != nil {
+	if err := t.warnUnverifiedF16Tables(); err != nil {
 		return Result{}, err
 	}
 	return res, nil
@@ -1063,7 +1080,8 @@ type translator struct {
 
 	// largeConsts records, per emitted file, the unique large memory-
 	// offset constants used in load/store instructions. Storing them in
-	// a package-level `var _consts = [...]uintptr{...}` table moves the
+	// a package-level `var _consts = [...]uintptr{...}` table ([...]uint64
+	// for a memory64 module, see emitLargeConstsDecl) moves the
 	// values out of the per-function literal pool (which the ARM64
 	// assembler can fail to reach inside very large transpiled
 	// functions). Each access then becomes
@@ -1172,12 +1190,14 @@ func (t *translator) funcName(funcIdx uint32) string {
 // an `X` prefix added by capitalize().
 func (t *translator) importMethodName(imp wasm.Import) string {
 	name := capitalize(MangleID(imp.Name))
-	// A memory64 module speaks the widened wasip1 ABI (every import
-	// argument is pointer-width i64), so its imports bind to the *64
-	// variants in the wasip1 shim — the 32-bit methods keep their
-	// signatures for every existing wasm32 module. wasip1_posix_extension's
-	// imports are the same shim's (see servingModule).
-	if servedByWASI(imp.Module) && t.mod.Memory64() {
+	// A memory64 module's imports normally take the widened wasip1 ABI
+	// (an address or a size is an i64), so they bind to the *64 variants
+	// in the wasip1 shim, whose methods without the suffix keep their
+	// signatures for wasm32 modules. A memory64 module whose imports keep
+	// the wasm32 signatures binds to the latter (wasiWideABI).
+	// wasip1_posix_extension's imports are the same shim's (see
+	// servingModule).
+	if servedByWASI(imp.Module) && t.mod.Memory64() && t.wasiWideABI() {
 		name += "64"
 	}
 	return name
@@ -1261,7 +1281,7 @@ func (t *translator) importCall(imp wasm.Import, args []ast.Expr) ast.Expr {
 	// guest's own wasi_thread_start on one. Keeping it out of the host
 	// interface means an embedder gets threads without implementing anything.
 	if importHandledInternally(imp) {
-		helper := t.internalImportHelper()
+		helper := t.internalImportHelper(imp)
 		t.useHelper(helper)
 		return &ast.CallExpr{Fun: t.helperRef(helper), Args: args}
 	}
@@ -1274,13 +1294,13 @@ func (t *translator) importCall(imp wasm.Import, args []ast.Expr) ast.Expr {
 	}
 }
 
-// internalImportHelper returns the runtime helper that serves an import
-// handled internally (see importHandledInternally). On a memory64 module the
-// start_arg is an i64 linear-memory pointer, so the spawn routes to the
-// i64-arg helper twin (which reads the threadStart64 field the mem64 Module
-// struct declares).
-func (t *translator) internalImportHelper() string {
-	if t.mod.Memory64() {
+// internalImportHelper returns the runtime helper that serves imp, an
+// import handled internally (see importHandledInternally). A thread-spawn
+// whose start_arg is an i64 (a memory64 module's linear-memory pointer)
+// routes to the i64-arg helper twin, which reads the threadStart64 field
+// the Module struct then declares (threadStartArg64).
+func (t *translator) internalImportHelper(imp wasm.Import) string {
+	if threadSpawnArg64(t.mod.Types[imp.TypeIdx]) {
 		return "threadSpawn_m64"
 	}
 	return "threadSpawn"
@@ -1394,9 +1414,12 @@ func (t *translator) useLargeConst(value uint64) int {
 }
 
 // emitLargeConstsDecl returns the `var _consts = [N]uintptr{...}`
-// declaration for the given file, or nil when the file has no
+// (or [N]uint64) declaration for the given file, or nil when the file has no
 // large constants. Values are emitted in ascending slot order so
-// the generated file is diff-stable.
+// the generated file is diff-stable. A memory64 module's table is
+// [N]uint64: its values are u64 addresses and offsets (a bounds check
+// compares them whole), which a 32-bit host's uintptr cannot hold; on a
+// 64-bit host the two have the same layout.
 func (t *translator) emitLargeConstsDecl(file int) ast.Decl {
 	tbl := t.largeConsts[file]
 	if len(tbl) == 0 {
@@ -1410,9 +1433,13 @@ func (t *translator) emitLargeConstsDecl(file int) ast.Decl {
 	for i, v := range sorted {
 		values[i] = uintLit(v)
 	}
+	elt := "uintptr"
+	if t.mod.Memory64() {
+		elt = "uint64"
+	}
 	arrType := &ast.ArrayType{
 		Len: &ast.BasicLit{Kind: token.INT, Value: strconv.Itoa(len(sorted))},
-		Elt: newID("uintptr"),
+		Elt: newID(elt),
 	}
 	return &ast.GenDecl{
 		Tok: token.VAR,
@@ -1985,11 +2012,11 @@ func (t *translator) emitModuleStruct() ast.Decl {
 		// value: multi-package output emits exports as free functions in the
 		// main package, so base's threadSpawn helper cannot reach them any
 		// other way (no method to assert, no upward import). The field name
-		// and the start_arg width follow the memory width: a memory64
-		// module's start_arg is an i64 linear-memory pointer, read by the
+		// and the start_arg width follow the module's start_arg
+		// (threadStartArg64): an i64 linear-memory pointer is read by the
 		// threadSpawn_m64 helper through the threadStart64 field.
 		threadStartField, argType := "threadStart", "int32"
-		if t.mod.Memory64() {
+		if t.threadStartArg64() {
 			threadStartField, argType = "threadStart64", "int64"
 		}
 		fields = append(fields, &ast.Field{
@@ -2152,13 +2179,24 @@ func (t *translator) emitForkModule() ast.Decl {
 	carry := func(name string) ast.Stmt {
 		return &ast.AssignStmt{Tok: token.ASSIGN, Lhs: []ast.Expr{field("c", name)}, Rhs: []ast.Expr{field("m", name)}}
 	}
+	ctor, keep := "NewFromSnapshot", carry("maxMem")
+	if t.memInstanceLimit() {
+		// The child's limit is its parent's from the start: the runtime
+		// sizes its reservation by it (reservationLimit), and its
+		// accesses are compared with it.
+		ctor = "newFromSnapshotLimit"
+		args = append(args, field("m", "maxMem"))
+		keep = nil
+	}
 	body := []ast.Stmt{
 		&ast.AssignStmt{Tok: token.DEFINE, Lhs: []ast.Expr{newID("c")}, Rhs: []ast.Expr{
-			&ast.CallExpr{Fun: newID("NewFromSnapshot"), Args: args},
+			&ast.CallExpr{Fun: newID(ctor), Args: args},
 		}},
-		carry("maxMem"),
-		carry("dataEnd"),
 	}
+	if keep != nil {
+		body = append(body, keep)
+	}
+	body = append(body, carry("dataEnd"))
 	if t.hasPassiveData() {
 		t.use("slices")
 		body = append(body, &ast.AssignStmt{Tok: token.ASSIGN, Lhs: []ast.Expr{field("c", "dataSegs")}, Rhs: []ast.Expr{
@@ -2346,6 +2384,15 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 				Names: []*ast.Ident{newID("globals")},
 				Type:  &ast.ArrayType{Elt: newID("uint64")},
 			})
+			if t.memInstanceLimit() {
+				// The body takes the instance's limit as a parameter
+				// (newFromSnapshotLimit): forkModule gives a child its
+				// parent's, which the memory handed in may be shorter
+				// than. NewFromSnapshot delegates with the memory's
+				// length.
+				primaryName = "newFromSnapshotLimit"
+				params = append(params, &ast.Field{Names: []*ast.Ident{newID("limit")}, Type: newID("uint64")})
+			}
 		}
 	} else if emitReserve {
 		params = append(append([]*ast.Field{}, params...), &ast.Field{
@@ -2525,6 +2572,114 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 				Type: t.threadPoolTypeExpr(),
 			}}},
 		})
+		// maxMem first: where each instance has a limit of its own, the
+		// runtime sizes the memory's reservation by it (reservationLimit).
+		// That limit is reserveBytes, as a non-shared memory64's own
+		// (Options.Memory64InstanceLimit): 0, or more than the module's
+		// limit, gives the module's limit, and less than the minimum gives
+		// the minimum.
+		var instanceLimit ast.Expr
+		// A memory handed in may grow as far as it is long, and where
+		// that is the instance's limit, no further than the module's:
+		// the runtime reserves no more than the module's limit plus the
+		// guard for it.
+		handedMaxExpr := memLenExpr()
+		if t.memInstanceLimit() {
+			given := memLenExpr()
+			if mode == newFromSnapshot {
+				given = newID("limit")
+			}
+			handedMaxExpr = &ast.CallExpr{Fun: newID("min"), Args: []ast.Expr{given, uintLit(t.linearMemoryLimit())}}
+		}
+		if t.memInstanceLimit() && emitReserve && !memFromArg && !mem.Limits.Shared {
+			limit := t.linearMemoryLimit()
+			body.List = append(body.List,
+				&ast.AssignStmt{
+					Tok: token.DEFINE,
+					Lhs: []ast.Expr{newID("__memlimit")},
+					Rhs: []ast.Expr{&ast.CallExpr{Fun: newID("uint64"), Args: []ast.Expr{newID("reserveBytes")}}},
+				},
+				&ast.IfStmt{
+					Cond: &ast.BinaryExpr{
+						X:  &ast.BinaryExpr{X: newID("reserveBytes"), Op: token.LEQ, Y: uintLit(0)},
+						Op: token.LOR,
+						Y:  &ast.BinaryExpr{X: newID("__memlimit"), Op: token.GTR, Y: uintLit(limit)},
+					},
+					Body: &ast.BlockStmt{List: []ast.Stmt{&ast.AssignStmt{
+						Tok: token.ASSIGN, Lhs: []ast.Expr{newID("__memlimit")}, Rhs: []ast.Expr{uintLit(limit)},
+					}}},
+				},
+				&ast.IfStmt{
+					Cond: &ast.BinaryExpr{X: newID("__memlimit"), Op: token.LSS, Y: uintLit(minBytesU)},
+					Body: &ast.BlockStmt{List: []ast.Stmt{&ast.AssignStmt{
+						Tok: token.ASSIGN, Lhs: []ast.Expr{newID("__memlimit")}, Rhs: []ast.Expr{uintLit(minBytesU)},
+					}}},
+				},
+				// The capacity a host without a reservation allocates
+				// (__memcap, reserveBytes raised to the minimum) is no
+				// more than the limit.
+				&ast.IfStmt{
+					Cond: &ast.BinaryExpr{X: &ast.CallExpr{Fun: newID("uint64"), Args: []ast.Expr{newID("__memcap")}}, Op: token.GTR, Y: newID("__memlimit")},
+					Body: &ast.BlockStmt{List: []ast.Stmt{&ast.AssignStmt{
+						Tok: token.ASSIGN, Lhs: []ast.Expr{newID("__memcap")}, Rhs: []ast.Expr{&ast.CallExpr{Fun: newID("int"), Args: []ast.Expr{newID("__memlimit")}}},
+					}}},
+				},
+			)
+			instanceLimit = newID("__memlimit")
+		}
+		if mem.Limits.HasMax {
+			// Cap Max at the wasm32 maximum too; values > 65536
+			// don't make sense and the uint64 multiplication
+			// (Max*65536) could overflow at uint64 itself for
+			// extreme attacker-supplied values.
+			if mem.Limits.Max > maxPages {
+				return []ast.Decl{&ast.FuncDecl{
+					Name: newID("New"),
+					Type: &ast.FuncType{Params: &ast.FieldList{List: params},
+						Results: &ast.FieldList{List: []*ast.Field{{Type: t.moduleType()}}}},
+					Body: &ast.BlockStmt{List: []ast.Stmt{
+						&ast.ExprStmt{X: &ast.CallExpr{Fun: newID("panic"), Args: []ast.Expr{
+							stringLit(fmt.Sprintf("wasm2go: memory max %d exceeds the %d-page maximum", mem.Limits.Max, maxPages)),
+						}}},
+					}},
+				}}
+			}
+			maxRhs := ast.Expr(uintLit(mem.Limits.Max * 65536))
+			if memFromArg {
+				maxRhs = handedMaxExpr
+			}
+			if instanceLimit != nil {
+				maxRhs = instanceLimit
+			}
+			body.List = append(body.List, &ast.AssignStmt{
+				Tok: token.ASSIGN,
+				Lhs: []ast.Expr{t.fieldRef("maxMem")},
+				Rhs: []ast.Expr{maxRhs},
+			})
+		} else {
+			// No declared maximum: cap at the wasm32 4 GiB limit; a
+			// memory64 is unlimited here (memoryGrow64 applies the
+			// mem64 hard cap), which is the entire point of memory64.
+			maxRhs := ast.Expr(uintLit(1 << 32))
+			if mem.Is64 {
+				maxRhs = uintLit(0)
+				if t.memInstanceLimit() {
+					// The limit the instance's accesses are compared with.
+					maxRhs = uintLit(t.linearMemoryLimit())
+				}
+			}
+			if memFromArg {
+				maxRhs = handedMaxExpr
+			}
+			if instanceLimit != nil {
+				maxRhs = instanceLimit
+			}
+			body.List = append(body.List, &ast.AssignStmt{
+				Tok: token.ASSIGN,
+				Lhs: []ast.Expr{t.fieldRef("maxMem")},
+				Rhs: []ast.Expr{maxRhs},
+			})
+		}
 		// After the shared state: initLinearMemory ties the reservation's
 		// release to memSize, which every agent copy shares.
 		body.List = append(body.List, &ast.AssignStmt{
@@ -2611,49 +2766,6 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 			}},
 		})
 		t.use("unsafe")
-		if mem.Limits.HasMax {
-			// Cap Max at the wasm32 maximum too; values > 65536
-			// don't make sense and the uint64 multiplication
-			// (Max*65536) could overflow at uint64 itself for
-			// extreme attacker-supplied values.
-			if mem.Limits.Max > maxPages {
-				return []ast.Decl{&ast.FuncDecl{
-					Name: newID("New"),
-					Type: &ast.FuncType{Params: &ast.FieldList{List: params},
-						Results: &ast.FieldList{List: []*ast.Field{{Type: t.moduleType()}}}},
-					Body: &ast.BlockStmt{List: []ast.Stmt{
-						&ast.ExprStmt{X: &ast.CallExpr{Fun: newID("panic"), Args: []ast.Expr{
-							stringLit(fmt.Sprintf("wasm2go: memory max %d exceeds the %d-page maximum", mem.Limits.Max, maxPages)),
-						}}},
-					}},
-				}}
-			}
-			maxRhs := ast.Expr(uintLit(mem.Limits.Max * 65536))
-			if memFromArg {
-				maxRhs = memLenExpr()
-			}
-			body.List = append(body.List, &ast.AssignStmt{
-				Tok: token.ASSIGN,
-				Lhs: []ast.Expr{t.fieldRef("maxMem")},
-				Rhs: []ast.Expr{maxRhs},
-			})
-		} else {
-			// No declared maximum: cap at the wasm32 4 GiB limit; a
-			// memory64 is unlimited here (memoryGrow64 applies the
-			// mem64 hard cap), which is the entire point of memory64.
-			maxRhs := ast.Expr(uintLit(1 << 32))
-			if mem.Is64 {
-				maxRhs = uintLit(0)
-			}
-			if memFromArg {
-				maxRhs = memLenExpr()
-			}
-			body.List = append(body.List, &ast.AssignStmt{
-				Tok: token.ASSIGN,
-				Lhs: []ast.Expr{t.fieldRef("maxMem")},
-				Rhs: []ast.Expr{maxRhs},
-			})
-		}
 	}
 
 	for i, tab := range t.mod.Tables {
@@ -3011,11 +3123,12 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 
 	// Wire the wasi_thread_start export into the Module so threadSpawn (in
 	// base) can launch agents without reaching into this package. The field
-	// follows the memory width (threadStart64 with an i64 start_arg on a
-	// memory64 module), matching the struct declaration.
+	// follows the module's start_arg (threadStart64 for an i64 one, see
+	// threadStartArg64), matching the struct declaration.
 	if start, ok := t.funcExport("wasi_thread_start"); ok {
+		arg64 := t.threadStartArg64()
 		threadStartField := "threadStart"
-		if t.mod.Memory64() {
+		if arg64 {
 			threadStartField = "threadStart64"
 		}
 		// The export already takes the module as its first parameter, so the
@@ -3028,7 +3141,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 			// steps the spawning code held: it takes its own (see
 			// steps.go.txt), so no step is counted twice.
 			argType := "int32"
-			if t.mod.Memory64() {
+			if arg64 {
 				argType = "int64"
 			}
 			startFn = &ast.FuncLit{
@@ -3100,6 +3213,24 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 		// NewWithMemory only: the delegators (New / NewWithWASI) exist to
 		// pick an allocation for the caller, and this variant's caller has
 		// already made that choice.
+		if primaryName == "newFromSnapshotLimit" {
+			var fwd []ast.Expr
+			for _, f := range params[:len(params)-1] {
+				fwd = append(fwd, newID(f.Names[0].Name))
+			}
+			fwd = append(fwd, memLenExpr())
+			exported := &ast.FuncDecl{
+				Name: newID("NewFromSnapshot"),
+				Type: &ast.FuncType{
+					Params:  &ast.FieldList{List: params[:len(params)-1]},
+					Results: &ast.FieldList{List: []*ast.Field{{Type: t.moduleType()}}},
+				},
+				Body: &ast.BlockStmt{List: []ast.Stmt{&ast.ReturnStmt{Results: []ast.Expr{
+					&ast.CallExpr{Fun: newID("newFromSnapshotLimit"), Args: fwd},
+				}}}},
+			}
+			return []ast.Decl{primary, exported}
+		}
 		return []ast.Decl{primary}
 	}
 	if !emitNativeWASIWrapper {
@@ -3154,7 +3285,12 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 	for _, mod := range t.importedModules {
 		reserveFwdArgs = append(reserveFwdArgs, newID(MangleModuleField(mod)))
 	}
-	reserveFwdArgs = append(reserveFwdArgs, uintLit(defaultReserveCap))
+	reserveArg := uintLit(defaultReserveCap)
+	if t.memInstanceLimit() && !t.mod.MemorySpace()[0].Limits.Shared {
+		// reserveBytes is the instance's limit too: 0 gives the module's.
+		reserveArg = uintLit(0)
+	}
+	reserveFwdArgs = append(reserveFwdArgs, reserveArg)
 	newWithWASI := &ast.FuncDecl{
 		Doc: &ast.CommentGroup{List: []*ast.Comment{{
 			Text: "// NewWithWASI constructs a *Module with a custom\n" +

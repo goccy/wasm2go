@@ -65,9 +65,6 @@ func a64LoopHostPtrs(loop *simdfuse.Loop, freeRegs []string) map[int]*a64HostPtr
 		if _, isMem := fusedMemOpsA64[n.Op]; isMem && len(n.Args) > 0 {
 			count(n.Args[0])
 		}
-		if n.Op == "scalar_i32_load16_u" && len(n.Args) == 1 {
-			count(n.Args[0])
-		}
 	}
 	// Assign registers in scalar order: map iteration order would
 	// make the register choice (and thus the emitted bytes) differ

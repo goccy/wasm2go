@@ -69,6 +69,9 @@ func (t *translator) linearMemoryLimitFile(pkg string) string {
 	fmt.Fprintf(&b, "\tlinearMemoryLimit uint64 = %d\n", t.linearMemoryLimit())
 	b.WriteString("\t// linearMemoryGuard is how far the reservation runs past the limit.\n")
 	fmt.Fprintf(&b, "\tlinearMemoryGuard uint64 = %d\n", uint64(linearMemoryGuardBytes))
+	b.WriteString("\t// linearMemoryInstanceLimit reports whether each instance's memory has a\n")
+	b.WriteString("\t// limit of its own, its maxMem, and a reservation only that long plus the guard.\n")
+	fmt.Fprintf(&b, "\tlinearMemoryInstanceLimit = %t\n", t.memInstanceLimit())
 	b.WriteString(")\n")
 	if t.multiPackage {
 		b.WriteString("\n// GuardedLinearMemory is guardedLinearMemory for the module's other packages.\n")
@@ -103,6 +106,13 @@ const memory64DefaultMax = 1 << 32
 // memory64 addresses with it as a constant. Translate has refused the
 // modules whose limit is not usable (validateMemory64Limit).
 func (t *translator) linearMemoryLimit() uint64 { return memory64Limit(t.mod, t.opts) }
+
+// memInstanceLimit reports whether the module's memory64 accesses are
+// compared with each instance's own limit, its maxMem, rather than with
+// linearMemoryLimit (Options.Memory64InstanceLimit).
+func (t *translator) memInstanceLimit() bool {
+	return t.opts.Memory64InstanceLimit && t.mod.Memory64() && len(t.mod.MemorySpace()) > 0
+}
 
 // memory64Limit is linearMemoryLimit for mod translated with opts.
 func memory64Limit(mod *wasm.Module, opts Options) uint64 {

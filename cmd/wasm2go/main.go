@@ -37,13 +37,14 @@ func main() {
 	keepDeadFuncs := flag.Bool("keep-dead-funcs", false, "disable whole-function dead-code elimination (useful for diffing)")
 	entryExports := flag.String("entry-exports", "", "comma-separated list of export names that are DCE roots; the literal value \"NONE\" means no export is a root; the fork child export __wasip1_posix_extension_fork_child is always a root")
 	promotionReport := flag.String("promotion-report", "", "write the SSA memory-promotion report (JSON: per-function frame/rodata/slab classification) to this path")
+	memory64InstanceLimit := flag.Bool("memory64-instance-limit", false, "give each instance of a memory64 module a limit of its own (NewWithWASIReserve's reserveBytes, or the length of the memory handed in), with which its accesses are compared, and reserve only that much address space plus the guard")
 	memory64Max := flag.Uint64("memory64-max", 0, "the most bytes a memory64 linear memory that declares no maximum may grow to (0: 4 GiB); its accesses are compared with this limit")
 	pureOnly := flag.Bool("pure", false, "emit the pure-Go backend only (no asm bundle, no arch build tags); the ABIInternal reference for benchmarking")
 	outlineMin := flag.Int("outline", 0, "outline large loops into their own functions; the value is the minimum loop body size in SSA values (0 disables)")
 	simdUnroll := flag.Int("simd-unroll", 0, "unroll eligible SIMD loops by this factor (2..8; 0 disables)")
 	fuseLoops := flag.Bool("fuse-loops", false, "fuse whole countdown loops around fused SIMD regions into single asm splices")
 	fuseLoopUnroll := flag.Int("fuse-loop-unroll", 0, "in-splice unroll factor for fused loops (2..8; 0 disables)")
-	noF16Table := flag.Bool("no-f16-table", false, "disable the f16-table-keyed rewrites (the table address is auto-detected from the module; this switch turns the rewrites off entirely)")
+	f16Table := flag.Bool("f16-table", false, "replace the reads of the module's f16->f32 lookup table (found from the module) with the conversion instruction; set it only for a module whose table holds the IEEE conversion whenever it is read")
 	fastMath := flag.Bool("fast-math", false, "allow asm splices that trade wasm bit-exactness for native-style rounding (SDOT raw grouping, FMA, SMMLA pairing)")
 	asmOverrides := flag.String("asm-overrides", "", "path of an assembly-override manifest: asm bodies the wasm's own project supplies for exported leaf functions (see docs/asm-overrides.md)")
 	fuseDebug := flag.Bool("fuse-debug", false, "print SIMD fusion diagnostics (failed window trials and loop-upgrade rejections) to stderr")
@@ -93,24 +94,25 @@ func main() {
 	wantsMulti := total > multiFileThreshold
 
 	opts := transpile.Options{
-		Package:             *pkg,
-		OutputImportPath:    *importPath,
-		BulkExportPrefix:    *bulkExportPrefix,
-		KeepDeadFuncs:       *keepDeadFuncs,
-		EntryExports:        parseEntryExports(*entryExports),
-		Memory64Max:         *memory64Max,
-		PromotionReportPath: *promotionReport,
-		PureOnly:            *pureOnly,
-		OutlineMinValues:    *outlineMin,
-		SIMDUnroll:          *simdUnroll,
-		FuseLoops:           *fuseLoops,
-		FuseLoopUnroll:      *fuseLoopUnroll,
-		DisableF16Table:     *noF16Table,
-		FastMath:            *fastMath,
-		AsmOverrides:        *asmOverrides,
-		FuseDebug:           *fuseDebug,
-		DirectAsmFuncs:      splitCommaList(*directAsm),
-		StepBudget:          *stepBudget,
+		Package:               *pkg,
+		OutputImportPath:      *importPath,
+		BulkExportPrefix:      *bulkExportPrefix,
+		KeepDeadFuncs:         *keepDeadFuncs,
+		EntryExports:          parseEntryExports(*entryExports),
+		Memory64Max:           *memory64Max,
+		Memory64InstanceLimit: *memory64InstanceLimit,
+		PromotionReportPath:   *promotionReport,
+		PureOnly:              *pureOnly,
+		OutlineMinValues:      *outlineMin,
+		SIMDUnroll:            *simdUnroll,
+		FuseLoops:             *fuseLoops,
+		FuseLoopUnroll:        *fuseLoopUnroll,
+		F16Table:              *f16Table,
+		FastMath:              *fastMath,
+		AsmOverrides:          *asmOverrides,
+		FuseDebug:             *fuseDebug,
+		DirectAsmFuncs:        splitCommaList(*directAsm),
+		StepBudget:            *stepBudget,
 	}
 
 	if wantsMulti {

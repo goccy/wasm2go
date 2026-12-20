@@ -30,6 +30,13 @@ import (
 //     offset and width instead. A constant address needs no comparison
 //     unless its access ends past the reservation, and then always traps.
 //
+// With Options.Memory64InstanceLimit each instance has a limit of its own,
+// its maxMem, and a reservation only that long plus the guard: the checks
+// compare with m.maxMem, loaded from the instance, instead of the constant,
+// and a constant address whose access ends past the guard is compared with
+// it too. Every argument below holds for that limit as for the constant: it
+// is fixed for the instance's life and no memory outgrows it.
+//
 // A comparison is left out where one that always runs before it implies it
 // (memGuardCoverage): an earlier check of the same root address proved
 // root+lo below the limit, and an access at root+lo' with lo' >= lo whose
@@ -104,8 +111,14 @@ func memConstAddr(v *ssa.Value) (uint64, bool) {
 }
 
 // memResExpr is the reservation's limit at a check: the constant every
-// reservation of the module has, as a literal.
-func (em *ssaEmitter) memResExpr() ast.Expr { return uintLit(em.t.linearMemoryLimit()) }
+// reservation of the module has, as a literal, or the instance's own limit,
+// m.maxMem (Options.Memory64InstanceLimit).
+func (em *ssaEmitter) memResExpr() ast.Expr {
+	if em.t.memInstanceLimit() {
+		return em.fieldRef("maxMem")
+	}
+	return uintLit(em.t.linearMemoryLimit())
+}
 
 // memConstExpr is a u64 constant operand of a check: small ones inline,
 // large ones through the _consts table for the addressing-immediate
@@ -217,6 +230,11 @@ func (em *ssaEmitter) memReservedGuard(v *ssa.Value, size, off uint64, plan memP
 			// Past the reservation's end: no memory gets there.
 			return em.trapStmt(newID("true")), nil
 		}
+		if em.t.memInstanceLimit() && end > linearMemoryGuardBytes {
+			// Past the guard, the instance's reservation may end first:
+			// end <= maxMem + guard.
+			return em.trapStmt(&ast.BinaryExpr{X: em.memResExpr(), Op: token.LSS, Y: em.memConstExpr(end - linearMemoryGuardBytes)}), nil
+		}
 		// Inside the reservation: the memory, or a page that faults.
 		return nil, nil
 	}
@@ -237,6 +255,19 @@ func (em *ssaEmitter) memReservedGuard(v *ssa.Value, size, off uint64, plan memP
 		return em.trapStmt(&ast.BinaryExpr{X: a, Op: token.GEQ, Y: em.memResExpr()}), nil
 	}
 	// The access must end within the reservation: a+k <= limit+guard.
+	if em.t.memInstanceLimit() {
+		// maxMem < k-guard || a > maxMem-(k-guard), which cannot wrap.
+		over := k - linearMemoryGuardBytes
+		return em.trapStmt(&ast.BinaryExpr{
+			X:  &ast.BinaryExpr{X: em.memResExpr(), Op: token.LSS, Y: em.memConstExpr(over)},
+			Op: token.LOR,
+			Y: &ast.BinaryExpr{
+				X:  a,
+				Op: token.GTR,
+				Y:  &ast.BinaryExpr{X: em.memResExpr(), Op: token.SUB, Y: em.memConstExpr(over)},
+			},
+		}), nil
+	}
 	return em.trapStmt(&ast.BinaryExpr{X: a, Op: token.GTR, Y: uintLit(limit - (k - linearMemoryGuardBytes))}), nil
 }
 

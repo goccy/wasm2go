@@ -182,6 +182,26 @@ func filesWithAux(res codegen.Result) map[string][]byte {
 
 func runGoSnippetThreads(t *testing.T, generated, mainSrc string, sidecars map[string][]byte, auxFiles map[string][]byte, race bool) string {
 	t.Helper()
+	dir := writeGoSnippet(t, generated, mainSrc, sidecars, auxFiles)
+	runArgs := []string{"run"}
+	if race {
+		runArgs = append(runArgs, "-race")
+	}
+	runArgs = append(runArgs, ".")
+	cmd := exec.Command("go", runArgs...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go run failed: %v\noutput:\n%s\ngenerated:\n%s", err, out, generated)
+	}
+	return string(out)
+}
+
+// writeGoSnippet writes a module gentest into a new temporary directory,
+// with the generated package in pkg/ and mainSrc as its main package, and
+// returns the directory.
+func writeGoSnippet(t *testing.T, generated, mainSrc string, sidecars map[string][]byte, auxFiles map[string][]byte) string {
+	t.Helper()
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module gentest\n\ngo 1.25.0\n"), 0644); err != nil {
 		t.Fatal(err)
@@ -206,16 +226,5 @@ func runGoSnippetThreads(t *testing.T, generated, mainSrc string, sidecars map[s
 	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(mainSrc), 0644); err != nil {
 		t.Fatal(err)
 	}
-	runArgs := []string{"run"}
-	if race {
-		runArgs = append(runArgs, "-race")
-	}
-	runArgs = append(runArgs, ".")
-	cmd := exec.Command("go", runArgs...)
-	cmd.Dir = dir
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("go run failed: %v\noutput:\n%s\ngenerated:\n%s", err, out, generated)
-	}
-	return string(out)
+	return dir
 }

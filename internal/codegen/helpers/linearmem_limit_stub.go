@@ -11,4 +11,7 @@ const (
 	// linearMemoryGuard is how far a reservation runs past the limit: as
 	// far as a u32 static offset plus the widest access reaches.
 	linearMemoryGuard uint64 = 1<<32 + 1<<16
+	// linearMemoryInstanceLimit reports whether each instance's memory has
+	// a limit of its own, its maxMem (Options.Memory64InstanceLimit).
+	linearMemoryInstanceLimit = false
 )

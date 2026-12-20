@@ -5,6 +5,7 @@ package helpers
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -13,7 +14,10 @@ import (
 // linearMemoryReserve is the address space a linear memory occupies on a
 // 64-bit host: the most the memory may grow to (linearMemoryLimit, a
 // constant of the generated package: 4 GiB for wasm32, the translator's
-// limit for memory64), plus a guard of linearMemoryGuard bytes.
+// limit for memory64), plus a guard of linearMemoryGuard bytes. Where each
+// instance has a limit of its own (linearMemoryInstanceLimit), a memory64
+// access is compared with that limit, the instance's maxMem, and the
+// reservation is only as long as it plus the guard (reservationLimit).
 //
 // A wasm32 load or store computes the linear-memory base plus a u32
 // address plus a u32 static offset (< 8 GiB in all) and touches at most 16
@@ -38,18 +42,18 @@ const linearMemoryReserve = linearMemoryLimit + linearMemoryGuard
 const guardedLinearMemory = unsafe.Sizeof(uintptr(0)) == 8
 
 // newLinearMemory returns a linear memory of minBytes and the reservation
-// that backs it, or — on a host without one — a heap allocation with
-// capBytes capacity and a nil reservation. A reserved memory never moves and
-// is readable and writable exactly up to its length: commitLinearMemory
-// extends that in place as it grows.
-func newLinearMemory(minBytes, capBytes uint64) (mem, reserve []byte, err error) {
+// that backs it, limit plus the guard long, or — on a host without one — a
+// heap allocation with capBytes capacity and a nil reservation. A reserved
+// memory never moves and is readable and writable exactly up to its length:
+// commitLinearMemory extends that in place as it grows, as far as limit.
+func newLinearMemory(minBytes, capBytes, limit uint64) (mem, reserve []byte, err error) {
 	if !guardedLinearMemory {
 		return make([]byte, minBytes, capBytes), nil, nil
 	}
 	// A shared memory is allocated at its ceiling, which a caller may set
 	// past the limit; nothing beyond the limit is reachable.
-	minBytes = min(minBytes, linearMemoryLimit)
-	size := linearMemoryReserve
+	minBytes = min(minBytes, limit)
+	size := limit + linearMemoryGuard
 	reserve, err = mmapLinearMemory(-1, int(size), syscall.PROT_NONE, syscall.MAP_PRIVATE|syscall.MAP_ANON)
 	if err != nil {
 		return nil, nil, fmt.Errorf("reserving linear memory: %w", err)
@@ -168,7 +172,9 @@ func releaseReservation(mem []byte) error {
 // MAP_SHARED (in-place image builds). The returned slice is exactly length
 // long and wide, or as long as the memory's limit where length is more:
 // memory.grow never passes the limit, so nothing past it is reachable.
-// Release it with releaseLinearMemory.
+// Where each instance has a limit of its own, the reservation is length
+// plus the guard: an instance on the memory takes its length as its
+// limit (maxMem). Release it with releaseLinearMemory.
 func mapLinearMemory(fd, length, flags int) ([]byte, error) {
 	if length <= 0 {
 		// Nothing could release a mapping that its slice cannot locate.
@@ -181,6 +187,9 @@ func mapLinearMemory(fd, length, flags int) ([]byte, error) {
 		length = int(limit)
 	}
 	size := linearMemoryReserve
+	if linearMemoryInstanceLimit {
+		size = uint64(length) + linearMemoryGuard
+	}
 	mem, err := mmapLinearMemory(fd, int(size), syscall.PROT_NONE, flags)
 	if err != nil {
 		return nil, err
@@ -189,4 +198,46 @@ func mapLinearMemory(fd, length, flags int) ([]byte, error) {
 		return nil, errors.Join(err, releaseReservation(mem))
 	}
 	return mem[:length:length], nil
+}
+
+// zeroLinearPages zeroes b, a part of a reservation newLinearMemory made
+// (private anonymous memory), by giving the whole pages it spans back to the
+// host and writing only the partial pages at either end; the pages read as
+// zero and hold no memory until they are touched again. It reports false,
+// having changed nothing, when b spans no whole page or the host refuses;
+// the caller then writes the zeros itself.
+//
+// Linux discards the pages (madvise MADV_DONTNEED), which zeroes private
+// anonymous memory and leaves the pages as they were when it fails. darwin's
+// MADV_DONTNEED keeps what the pages hold, so there fresh pages are mapped
+// over them (MAP_FIXED), which replaces them in one step and, when it fails,
+// leaves the old ones in place. Only darwin's mmap system call takes its
+// arguments in registers on every 64-bit host this file builds for (linux
+// s390x reads them from memory), so Linux never makes it.
+func zeroLinearPages(b []byte) bool {
+	if !guardedLinearMemory {
+		// No reservation is made here.
+		return false
+	}
+	page := uintptr(syscall.Getpagesize())
+	start := uintptr(unsafe.Pointer(unsafe.SliceData(b)))
+	lo := (start+page-1)&^(page-1) - start
+	hi := (start+uintptr(len(b)))&^(page-1) - start
+	if hi <= lo {
+		return false
+	}
+	if runtime.GOOS == "linux" {
+		if _, _, errno := syscall.Syscall(syscall.SYS_MADVISE, start+lo, hi-lo, syscall.MADV_DONTNEED); errno != 0 {
+			return false
+		}
+	} else {
+		_, _, errno := syscall.Syscall6(syscall.SYS_MMAP, start+lo, hi-lo, syscall.PROT_READ|syscall.PROT_WRITE,
+			syscall.MAP_PRIVATE|syscall.MAP_ANON|syscall.MAP_FIXED, ^uintptr(0), 0)
+		if errno != 0 {
+			return false
+		}
+	}
+	clear(b[:lo])
+	clear(b[hi:])
+	return true
 }

@@ -1,0 +1,26 @@
+//go:build darwin || (linux && !386 && !arm && !mips && !mipsle && !mips64 && !mips64le && !ppc64 && !ppc64le && !s390x)
+
+package {{.Pkg}}
+
+import (
+	"os"
+	"syscall"
+	"unsafe"
+)
+
+// imageRangesSupported reports that the platform maps a range of a file at
+// an address of a mapping (mapImageRange): darwin, and the architectures of
+// Linux whose mmap system call takes its arguments in registers.
+const imageRangesSupported = true
+
+// mapImageRange replaces mem, a part of a mapping that starts on a page, by a
+// private mapping of f from off, the same length, at the same address.
+func mapImageRange(f *os.File, mem []byte, off uint64) error {
+	addr := uintptr(unsafe.Pointer(unsafe.SliceData(mem)))
+	_, _, errno := syscall.Syscall6(syscall.SYS_MMAP, addr, uintptr(len(mem)),
+		syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_FIXED|mapNoReserve, f.Fd(), uintptr(off))
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}

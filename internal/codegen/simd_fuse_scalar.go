@@ -467,9 +467,18 @@ func (fb *fusedTreeBuilder) chaseI32(e ast.Expr) (simdfuse.Arg, bool) {
 	case *ast.IndexExpr:
 		// A package-level constant-table read (`_consts[k]`): passes as
 		// one deduplicated scalar parameter, evaluated at the call site.
+		// A wasm32 module's table holds u32 offsets, which pass as int32;
+		// a memory64 module's holds u64 addresses and offsets
+		// (emitLargeConstsDecl), which pass whole, as the int64 its
+		// trees' scalars are (through an int32, an offset of 2 GiB or
+		// more would come out sign-extended or without its high bits).
 		if base, ok := x.X.(*ast.Ident); ok && strings.HasPrefix(base.Name, "_") {
 			if _, isLit := x.Index.(*ast.BasicLit); isLit {
-				return fb.addChaseScalarArg(&ast.CallExpr{Fun: newID("int32"), Args: []ast.Expr{x}}, "x:"+exprKeyString(x))
+				conv := "int32"
+				if fb.sc != nil && fb.sc.em != nil && fb.sc.em.mem64 {
+					conv = "int64"
+				}
+				return fb.addChaseScalarArg(&ast.CallExpr{Fun: newID(conv), Args: []ast.Expr{x}}, "x:"+exprKeyString(x))
 			}
 		}
 		return simdfuse.Arg{}, false
