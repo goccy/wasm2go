@@ -44,6 +44,8 @@ func TestMem64ExactBounds(t *testing.T) {
 	run("dominated -1", func() any { return m.Dominated(-1, 0) })
 	run("between end-24", func() any { return m.Between(end - 24) })
 	run("between end-23", func() any { return m.Between(end - 23) })
+	run("constant 5", func() any { return m.Constant(5) })
+	run("narrower 8", func() any { return m.Narrower(8) })
 	run("grow 1", func() any { return m.Grow(1) })
 	run("wider end-15 after grow", func() any { return m.Wider(end - 15) })
 `, tc.opts))
@@ -61,6 +63,9 @@ func TestMem64ExactBounds(t *testing.T) {
 				// load at end-8.
 				"between end-24: 30064771072",
 				"between end-23: " + oob,
+				"constant 5: 0",
+				// constant's store at 8, read back as bytes 8 .. 16.
+				"narrower 8: 5",
 				"grow 1: 1",
 				// The store put 7 at end-4, the fourth byte of the second load.
 				"wider end-15 after grow: 117440512",
@@ -100,6 +105,7 @@ func TestMem64ExactBoundsPlacement(t *testing.T) {
 		{"wider", 2},
 		{"dominated", 1},
 		{"between", 2},
+		{"constant", 1},
 	} {
 		head := fmt.Sprintf("\nfunc fn%d(", i)
 		start := strings.Index(src, head)

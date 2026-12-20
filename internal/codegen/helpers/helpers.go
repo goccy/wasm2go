@@ -3602,7 +3602,7 @@ func simd_p_v128_store64_lane(m *Module, addr int32, offset int32, lane int32, v
 // page counts are u64/i64; effective-address arithmetic is u64 with
 // explicit overflow traps (there is no benign wrap at 2^64). Plain
 // scalar loads/stores never come through here — the emitter derefs
-// them inline behind a bounds check (see codegen's memBoundsTrapStmt).
+// them inline behind a bounds check (see codegen's memAccessGuard).
 
 // mem64HardCap bounds a memory64's linear memory. Far above any real
 // host, it exists so effective-address arithmetic in the checked

@@ -31,4 +31,11 @@
         (i64.load (local.get 0))
         (i64.load offset=16 (local.get 0)))
       (i64.load offset=8 (local.get 0))))
+  ;; The load at 16 .. 24 shows memory.size to reach the store at 8 .. 16
+  ;; too: one comparison.
+  (func (export "constant") (param i64) (result i64)
+    (local i64)
+    (local.set 1 (i64.load (i64.const 16)))
+    (i64.store (i64.const 8) (local.get 0))
+    (local.get 1))
   (func (export "grow") (param i64) (result i64) (memory.grow (local.get 0))))

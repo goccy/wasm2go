@@ -376,6 +376,9 @@ func gcasmBitsTrailingZeros64(x uint64) int  { return bits.TrailingZeros64(x) }
 func gcasmTrapBounds() { panic("wasm: out of bounds access") }
 
 //go:noinline
+func gcasmTrapMemoryOOB() { panic("wasm: memory access out of bounds") }
+
+//go:noinline
 func gcasmTrapIndirectSig() { panic("wasm: indirect call type mismatch") }
 
 //go:noinline
@@ -389,6 +392,7 @@ func gcasmTrapUnreachable() { panic("wasm: unreachable") }
 
 var (
 	_ = gcasmTrapBounds
+	_ = gcasmTrapMemoryOOB
 	_ = gcasmTrapIndirectSig
 	_ = gcasmTrapDivZero
 	_ = gcasmTrapOverflow

@@ -14,6 +14,9 @@ stay fast. All of it is automatic; there is no option to tune.
 | Unused code is still compiled | [drops unreachable functions](#dead-code-elimination) |
 | `go build` and linters parse every function body | [ships function bodies as assembly on amd64 and arm64](#assembly-bodies) |
 | Deeply nested control flow overflows `go/parser` | falls back to `goto` form past a nesting cap |
+| Structured Go needs a copy of a block that several paths join at | writes such a function in `goto` form, each block once |
+| A memory64 bounds check at every access multiplies the code | writes each check as one condition, leaves out those an earlier one implies, and keeps one trap stub per function in the assembly |
+| An assembly line per instruction costs two bytes of the binary's line table | joins a function's instructions on lines |
 | Data segments bloat the source | stores them in an embedded `data.bin` |
 
 ## Package chain

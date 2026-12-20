@@ -436,5 +436,5 @@ func (em *ssaEmitter) memLoopEntryGuards(pred, succ *ssa.Block, predIdx int, emi
 	if len(guards) == 0 {
 		return nil, nil
 	}
-	return []ast.Stmt{&ast.IfStmt{Cond: em.helperRef("guardedLinearMemory"), Body: &ast.BlockStmt{List: guards}}}, nil
+	return []ast.Stmt{&ast.IfStmt{Cond: em.guardedRef(), Body: &ast.BlockStmt{List: guards}}}, nil
 }

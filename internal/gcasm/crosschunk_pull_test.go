@@ -21,7 +21,7 @@ const fallbackCallerChunkBytes = 100
 
 var (
 	plainPullRe = regexp.MustCompile(`(?m)^//go:linkname (Fn\d+) (\S+)$`)
-	trampRe     = regexp.MustCompile(`(?m)^TEXT ·(Fn\d+)\(SB\), NOSPLIT, \$0-(\d+)\n\tJMP (\S+)·(Fn\d+)\(SB\)`)
+	trampRe     = regexp.MustCompile(`(?m)^TEXT ·(Fn\d+)\(SB\), NOSPLIT, \$0-(\d+)\nJMP (\S+)·(Fn\d+)\(SB\)`)
 )
 
 // chunkDirsOf lists the pN chunk packages of a materialised tree.

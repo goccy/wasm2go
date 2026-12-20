@@ -711,6 +711,35 @@ func Transform(fn *Fn, opts TransformOptions) (string, error) {
 			targets[r.target] = true
 		}
 	}
+	jtTargets := map[int]bool{}
+	for _, site := range jtSites {
+		for _, r := range site.runs {
+			jtTargets[r.target] = true
+		}
+	}
+	// The out-of-bounds traps (memtrap.go): branches to them go to the
+	// function's stub, so their own offsets get no label.
+	oob := findMemTraps(insns, nopAMD64, func(txt string) (int, bool) {
+		m := branchNumRe.FindStringSubmatch(txt)
+		if m == nil {
+			return 0, false
+		}
+		var t int
+		if _, err := fmt.Sscanf(m[2], "%d", &t); err != nil {
+			return 0, false
+		}
+		return t, true
+	}, jtTargets)
+	for off := range oob.starts {
+		// A jump table names its targets by their own labels: a trap it
+		// reaches keeps its label, and is a jump to the stub there.
+		if !jtTargets[off] {
+			delete(targets, off)
+		}
+	}
+	for off := range oob.loops {
+		delete(targets, off)
+	}
 
 	// Emit labels via a sorted pending list: a branch target whose
 	// instruction was STRIPPED (epilogue ADDQ/POPQ before a RET, the
@@ -725,18 +754,47 @@ func Transform(fn *Fn, opts TransformOptions) (string, error) {
 	}
 	sort.Ints(targetList)
 	tptr := 0
-	emitPending := func(upTo int) {
+	// emitPending reports whether it wrote a label: the instruction after
+	// one is reached whatever came before it.
+	emitPending := func(upTo int) bool {
+		wrote := false
 		for tptr < len(targetList) && targetList[tptr] <= upTo {
 			fmt.Fprintf(&b, "pc%d:\n", targetList[tptr])
 			tptr++
+			wrote = true
 		}
+		return wrote
 	}
 	// trapCallee, once set, marks that at least one memory splice
 	// branched to the shared out-of-bounds stub, emitted after the body.
 	trapCallee := ""
+	// memTrap: a branch or jump goes to the out-of-bounds stub. ends: the
+	// instruction emitted last never falls into the next one.
+	memTrap, ends := false, false
 	for idx := 0; idx < len(insns); idx++ {
 		in := insns[idx]
-		emitPending(in.Off)
+		if emitPending(in.Off) {
+			ends = false
+		}
+		if isListingData(in.Text) {
+			continue
+		}
+		fell := !ends
+		ends = false
+		if last, ok := oob.last[idx]; ok {
+			// A label inside the block (a jump table names the call past
+			// its padding) stands before the jump to the stub.
+			if emitPending(insns[last].Off) {
+				fell = true
+			}
+			if fell {
+				fmt.Fprintf(&b, "\tJMP %s\n", memTrapLabel)
+				memTrap = true
+			}
+			ends = true
+			idx = last
+			continue
+		}
 		if site, ok := jtSites[idx]; ok {
 			if opts.JT != nil {
 				emitJumpPad(&b, opts.JT, opts.SymName, site, in.Off)
@@ -746,13 +804,20 @@ func Transform(fn *Fn, opts TransformOptions) (string, error) {
 			idx = site.jmpIdx // swallow padding NOPs + the indirect JMP
 			continue
 		}
-		txt := in.Text
-		switch {
-		case strings.HasPrefix(txt, "FUNCDATA") || strings.HasPrefix(txt, "PCDATA"):
+		if isInlineMark(insns, idx, nopAMD64) {
+			ends = !fell
 			continue
 		}
+		txt := in.Text
+		ends = strings.HasPrefix(txt, "JMP\t") || strings.HasPrefix(txt, "RET")
 		if m := branchNumRe.FindStringSubmatch(txt); m != nil {
-			txt = m[1] + "\tpc" + m[2]
+			var t int
+			if _, err := fmt.Sscanf(m[2], "%d", &t); err == nil && oob.starts[t] {
+				txt = m[1] + "\t" + memTrapLabel
+				memTrap = true
+			} else {
+				txt = m[1] + "\tpc" + m[2]
+			}
 		}
 		// SP-relative rewrites: offsets pointing above the captured
 		// frame are INCOMING argument slots (gc spills ABIInternal
@@ -977,6 +1042,10 @@ func Transform(fn *Fn, opts TransformOptions) (string, error) {
 		fmt.Fprintf(&b, "%s:\n", x64SimdMemTrapLabel)
 		fmt.Fprintf(&b, "\tCALL %s(SB)\n", trapCallee)
 		b.WriteString("\tRET\n")
+	}
+	if memTrap {
+		// The stub of the out-of-bounds traps (memtrap.go), likewise.
+		fmt.Fprintf(&b, "%s:\n\tCALL ·gcasmTrapMemoryOOB(SB)\n\tRET\n", memTrapLabel)
 	}
 	// No raw SP arithmetic may survive: a missed prologue/epilogue
 	// variant corrupts SP (and marks the function SPWRITE, which the
