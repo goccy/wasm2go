@@ -5,6 +5,7 @@ package helpers
 import (
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"sync"
 	"syscall"
@@ -48,7 +49,8 @@ const guardedLinearMemory = unsafe.Sizeof(uintptr(0)) == 8
 // commitLinearMemory extends that in place as it grows, as far as limit.
 func newLinearMemory(minBytes, capBytes, limit uint64) (mem, reserve []byte, err error) {
 	if !guardedLinearMemory {
-		return make([]byte, minBytes, capBytes), nil, nil
+		mem, err = heapLinearMemory(minBytes, capBytes)
+		return mem, nil, err
 	}
 	// A shared memory is allocated at its ceiling, which a caller may set
 	// past the limit; nothing beyond the limit is reachable.
@@ -62,6 +64,21 @@ func newLinearMemory(minBytes, capBytes, limit uint64) (mem, reserve []byte, err
 		return nil, nil, errors.Join(err, releaseReservation(reserve))
 	}
 	return reserve[:minBytes:minBytes], reserve, nil
+}
+
+// heapLinearMemory is newLinearMemory where the memory is on the Go heap: a
+// slice minBytes long with capBytes capacity. An int counts a slice's bytes:
+// a memory longer than that (2 GiB on a 32-bit host) is refused, which
+// memory.grow reports as -1, and a capacity past it, room to grow into, is
+// left out.
+func heapLinearMemory(minBytes, capBytes uint64) ([]byte, error) {
+	if minBytes > math.MaxInt {
+		return nil, fmt.Errorf("a linear memory of %d bytes is larger than this host's address space", minBytes)
+	}
+	if capBytes > math.MaxInt {
+		capBytes = minBytes
+	}
+	return make([]byte, minBytes, capBytes), nil
 }
 
 // commitLinearMemory makes reserve[from:to] readable and writable. The pages

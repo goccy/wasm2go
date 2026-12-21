@@ -104,7 +104,7 @@ jobs:
       # out-of-bounds trap tests and TestMem64BeyondFourGiB assume one, or
       # a 64-bit int.
       - name: Test the memory64 bounds on a 32-bit host
-        run: go test -count=1 -run '^(TestMem64ExactBounds|TestMem64Semantics|TestMem64LoopEntryBounds)$' ./transpile/
+        run: go test -count=1 -run '^(TestMem64ExactBounds|TestMem64Semantics|TestMem64LoopEntryBounds|TestMem64GrowPastHostInt)$' ./transpile/
 
   lint:
     runs-on: ubuntu-latest
