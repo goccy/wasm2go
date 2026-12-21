@@ -23,7 +23,7 @@ import (
 // address plus a u32 static offset (< 8 GiB in all) and touches at most 16
 // bytes from there, so it always lands inside this range. A memory64
 // access is compared with linearMemoryLimit first (see codegen's
-// memReservedGuard), and its static offset plus width, at most the guard,
+// memReservedBound), and its static offset plus width, at most the guard,
 // keeps it inside too. Only the instance's own pages are readable and
 // writable; every other page in the range faults, and the export entry
 // points turn that fault into the out-of-bounds trap (see

@@ -61,8 +61,7 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 	if t.opts.OutputImportPath == "" {
 		return Result{}, fmt.Errorf("linkname-split mode requires Options.OutputImportPath")
 	}
-	chunkBytes := currentMultiPackageThreshold()
-	plan, err := planLinknamePackagesWith(t.mod, chunkBytes, t.reachable, t.callees)
+	plan, err := planLinknamePackagesWith(t.mod, packageBytes(), t.reachable, t.callees)
 	if err != nil {
 		return Result{}, fmt.Errorf("linkname-split plan: %w", err)
 	}
@@ -185,6 +184,10 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 		// literals.
 		if decl := t.emitLargeConstsDecl(chunkIdx); decl != nil {
 			pkgFile.Decls = append(pkgFile.Decls, decl)
+		}
+		if t.mod.Memory64() && len(t.mod.MemorySpace()) > 0 {
+			// Its memory64 checks test the constant (guardedRef).
+			pkgFile.Decls = append(pkgFile.Decls, t.guardedLinearMemoryAlias())
 		}
 		pkgFile.Decls = append(pkgFile.Decls, bodies...)
 

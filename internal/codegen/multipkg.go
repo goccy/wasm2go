@@ -12,8 +12,9 @@ import (
 // Go build system compiles them strictly serially — bounding peak compiler
 // memory to one chunk's SSA cost regardless of total module size.
 type MultiPackagePlan struct {
-	// Chunks in topological order. Chunks[0] has no chunk dependencies;
-	// Chunks[i] (i>0) depends on Chunks[0..i-1] via Go imports.
+	// Chunks in the order of the import chain: Chunks[i] (i>0) imports
+	// Chunks[i-1], which serializes their compilation; calls between
+	// chunks go through //go:linkname in any direction.
 	Chunks []MultiPackageChunk
 	// FuncToChunk maps a defined-function index (NumImportedFuncs..end) to
 	// the chunk index that holds it.
@@ -28,17 +29,19 @@ type MultiPackageChunk struct {
 }
 
 // PlanLinknamePackages builds a chunk plan for the linkname-split layout
-// (Options.LinknameSplit = true). Mutually-recursive functions are still kept
-// in the same SCC (so they don't have to pay a linkname hop to call each
-// other), but the SCC-level topological order is NOT used to bound chunk
-// dependencies — cross-chunk calls are wired by //go:linkname at emit time,
-// so chunks can call any other chunk regardless of ordering. The partitioner
-// uses first-fit-decreasing bin packing on SCC byte size to balance chunks
-// without the "later chunks must only call earlier ones" constraint.
-// PlanLinknamePackages builds the chunk plan for linkname-split mode.
-// reachable, when non-nil, is the whole-function dead-code-elimination
-// result keyed by local index; SCCs whose functions are all dead are
-// skipped so they neither consume chunk budget nor get emitted.
+// (Options.LinknameSplit = true). The SCC-level topological order is NOT used
+// to bound chunk dependencies — cross-chunk calls are wired by //go:linkname
+// at emit time, so chunks can call any other chunk regardless of ordering.
+// The partitioner uses first-fit-decreasing bin packing on byte size to
+// balance chunks without the "later chunks must only call earlier ones"
+// constraint. Mutually-recursive functions stay in one chunk while their
+// SCC fits in chunkBytes (a call inside a package can be inlined); a larger
+// SCC is packed function by function, since a chunk's size is what bounds
+// the memory its compilation takes. chunkBytes <= 0 means
+// defaultPackageBytes. reachable, when non-nil, is the whole-function
+// dead-code-elimination result keyed by local index; SCCs whose functions
+// are all dead are skipped so they neither consume chunk budget nor get
+// emitted.
 func PlanLinknamePackages(mod *wasm.Module, chunkBytes int, reachable map[uint32]bool) (*MultiPackagePlan, error) {
 	return planLinknamePackagesWith(mod, chunkBytes, reachable, nil)
 }
@@ -50,7 +53,7 @@ func PlanLinknamePackages(mod *wasm.Module, chunkBytes int, reachable map[uint32
 // planner.
 func planLinknamePackagesWith(mod *wasm.Module, chunkBytes int, reachable map[uint32]bool, callees [][]uint32) (*MultiPackagePlan, error) {
 	if chunkBytes <= 0 {
-		chunkBytes = 1024 * 1024
+		chunkBytes = defaultPackageBytes
 	}
 	nDefined := uint32(len(mod.Functions))
 	nImports := mod.NumImportedFuncs
@@ -80,12 +83,17 @@ func planLinknamePackagesWith(mod *wasm.Module, chunkBytes int, reachable map[ui
 		for _, f := range scc {
 			size += len(mod.Functions[f].Body)
 		}
-		bins = append(bins, sccBin{funcs: scc, bytes: size})
+		if size <= chunkBytes {
+			bins = append(bins, sccBin{funcs: scc, bytes: size})
+			continue
+		}
+		for _, f := range scc {
+			bins = append(bins, sccBin{funcs: []uint32{f}, bytes: len(mod.Functions[f].Body)})
+		}
 	}
 
-	// First-fit-decreasing: pack the biggest SCCs first. SCCs that exceed
-	// chunkBytes alone get their own chunk (we cannot split an SCC further
-	// without breaking call closure within the SCC).
+	// First-fit-decreasing: pack the biggest bins first. A function larger
+	// than chunkBytes gets a chunk of its own.
 	sort.SliceStable(bins, func(i, j int) bool {
 		return bins[i].bytes > bins[j].bytes
 	})
@@ -96,8 +104,7 @@ func planLinknamePackagesWith(mod *wasm.Module, chunkBytes int, reachable map[ui
 	var chunks []packedChunk
 	for _, b := range bins {
 		if b.bytes >= chunkBytes {
-			// Oversized SCC → its own chunk. Inserted at front so subsequent
-			// fitting decisions for smaller SCCs don't accidentally probe it.
+			// A full or oversized bin → its own chunk.
 			chunks = append(chunks, packedChunk(b))
 			continue
 		}

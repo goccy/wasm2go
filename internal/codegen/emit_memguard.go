@@ -3,6 +3,7 @@ package codegen
 import (
 	"go/ast"
 	"go/token"
+	"math/bits"
 
 	"github.com/goccy/wasm2go/internal/ssa"
 )
@@ -48,20 +49,37 @@ import (
 //
 // Everywhere else memory is a Go allocation with nothing past it to fault
 // on, and every memory64 access compares its whole byte range with
-// memory.size (memBoundsTrapStmt). The generated code carries both forms,
-// `if guardedLinearMemory { ... } else { ... }`, and the compiler keeps the
-// one the build selects. Inline atomics take the same checks. The assembly
+// memory.size (memExactBound). Such a comparison is left out where the
+// ones that always run before it imply it (memGuardCoverage): each earlier
+// check of the same root proved its bytes root+lo .. root+hi inside
+// memory.size, which never shrinks while the instance's code runs. Two
+// such starts differ by less than 2^31 and both lie in 0 .. memory.size,
+// so neither is the other wrapped around 2^64, and as memory is one range
+// every byte between two proven spans is inside it too: the checks prove
+// root+min(lo) .. root+max(hi), and an access whose span lies within it
+// needs no comparison of its own. Likewise an access at a constant address
+// needs none when one before it ends no earlier.
+//
+// An access carries both forms in the condition of one statement,
+//
+//	if guardedLinearMemory && <reserved> || !guardedLinearMemory && <exact> {
+//
+// and guardedLinearMemory is a constant, so the compiler keeps the
+// comparison the build's memory needs (memAccessGuard). The checks are
+// written out rather than calls of a helper for gc to inline: gc builds
+// debug information for every inlined call, which in a function of tens of
+// thousands of checks doubled its memory and its time. Inline atomics take
+// the same checks. The assembly
 // bundle of amd64 and arm64 is compiled once for linux and serves every OS
 // of its arch, so it carries the reserved form: on an amd64 or arm64 host
 // whose memory is no reservation (windows, the BSDs), its accesses are
 // kept below the limit but not below memory.size, and only a pure-Go build
 // there takes the exact form.
 //
-// The checks of a function branch to one trap block at the end of its body
-// (withMemTrapBlock) instead of each calling the trap: the trap never
-// returns, and the empty loop after its call tells gc so, which keeps the
-// cold path from saving and restoring what the accesses need. A call per
-// check costs several percent on memory-heavy code.
+// No check branches to a block that the function's other checks share: gc
+// places the phis of a large function without pruning dead ones, and such
+// a block would take a phi of every variable of the function, with an
+// argument per check.
 
 // memPlan is memGuardCoverage's verdict on one access.
 type memPlan struct {
@@ -71,7 +89,12 @@ type memPlan struct {
 	// the reservation's guard pages the others (see "Loop entry checks"
 	// in emit_memloop.go).
 	resLoopEntry bool
+	// exactCovered: a check before it keeps it inside memory.size.
+	exactCovered bool
 }
+
+// memSpan is the bytes root+lo .. root+hi of an access (memGuardSpan).
+type memSpan struct{ lo, hi uint64 }
 
 // memPlans is memGuardCoverage's plan of one function's checks.
 type memPlans struct {
@@ -130,64 +153,40 @@ func (em *ssaEmitter) memConstExpr(c uint64) ast.Expr {
 	return uintLit(c)
 }
 
-// memTrapLabel labels the block of a function that raises the
-// out-of-bounds trap of its memory64 checks (see withMemTrapBlock). The
-// emitters' own labels (L<N>, loop labels) never take this name.
-const memTrapLabel = "trapMem"
-
-// memTrapGoto is the branch of a check to the function's trap block.
-func memTrapGoto() ast.Stmt {
-	return &ast.BranchStmt{Tok: token.GOTO, Label: newID(memTrapLabel)}
-}
-
-// trapStmt is `if cond { goto trapMem }`.
-func (em *ssaEmitter) trapStmt(cond ast.Expr) ast.Stmt {
-	return &ast.IfStmt{Cond: cond, Body: &ast.BlockStmt{List: []ast.Stmt{memTrapGoto()}}}
-}
-
-// withMemTrapBlock closes the body of f with the block its checks branch
-// to, when any does:
+// trapStmt is a check that raises the out-of-bounds trap where it fails:
 //
-//	{
-//		<body>
-//	}
-//	return // only in a function without results, which may end there
-//	trapMem:
+//	if cond {
 //		wasm_trap_memory_oob()
 //		for {
 //		}
+//	}
 //
-// The body is nested in a block of its own so that no goto jumps over a
-// declaration into the label's scope, wherever the emitters and the passes
-// after them declare their variables.
-func (em *ssaEmitter) withMemTrapBlock(f *ssa.Func, body *ast.BlockStmt) *ast.BlockStmt {
-	used := false
-	ast.Inspect(body, func(n ast.Node) bool {
-		if used {
-			return false
-		}
-		if b, ok := n.(*ast.BranchStmt); ok && b.Tok == token.GOTO && b.Label != nil && b.Label.Name == memTrapLabel {
-			used = true
-		}
-		return true
-	})
-	if !used {
-		return body
-	}
+// The trap never returns, and the empty loop after it tells gc so: nothing
+// after the check runs on this path, so the cold path keeps none of the
+// values the accesses need alive (a call that gc thinks returns into the
+// access would make it save and restore them around the call). The loop
+// changes no stack pointer, where a return would: its epilogue in the
+// middle of the function adds two entries to the function's table of
+// stack pointer deltas, which the runtime reads from the function's start
+// at every stack growth and unwinding. In the assembly bundle the trap
+// calls of a function are one stub (see memtrap.go in internal/gcasm).
+func (em *ssaEmitter) trapStmt(cond ast.Expr) ast.Stmt {
 	em.useHelper("wasm_trap_memory_oob")
-	out := []ast.Stmt{body}
-	if len(f.Sig.Results) == 0 {
-		out = append(out, &ast.ReturnStmt{})
-	}
-	out = append(out,
-		&ast.LabeledStmt{Label: newID(memTrapLabel), Stmt: &ast.ExprStmt{X: &ast.CallExpr{Fun: em.helperRef("wasm_trap_memory_oob")}}},
-		&ast.ForStmt{Body: &ast.BlockStmt{}})
-	return &ast.BlockStmt{List: out}
+	return &ast.IfStmt{Cond: cond, Body: &ast.BlockStmt{List: []ast.Stmt{
+		&ast.ExprStmt{X: &ast.CallExpr{Fun: em.helperRef("wasm_trap_memory_oob")}},
+		&ast.ForStmt{Body: &ast.BlockStmt{}},
+	}}}
 }
 
 // memAccessGuard returns the statements that bound the memory64 access v
 // before it runs, or nil for any other value (see "Memory64 bounds
-// checks").
+// checks"). Both forms' conditions make one statement,
+//
+//	if guardedLinearMemory && <reserved> || !guardedLinearMemory && <exact> {
+//		<trap> // trapStmt
+//	}
+//
+// of which the compiler keeps the side the build's constant selects.
 func (em *ssaEmitter) memAccessGuard(v *ssa.Value, emit func(*ssa.Value) (ast.Expr, error)) ([]ast.Stmt, error) {
 	if !em.mem64 || em.t == nil {
 		return nil, nil
@@ -196,31 +195,66 @@ func (em *ssaEmitter) memAccessGuard(v *ssa.Value, emit func(*ssa.Value) (ast.Ex
 	if !ok {
 		return nil, nil
 	}
-	exact, err := em.memBoundsTrapStmt(v, emit)
-	if err != nil || exact == nil {
-		return nil, err
+	plan := em.memGuardPlan.access[v.ID]
+	// Each form's condition: the access is out of bounds, or nil where
+	// the form needs no comparison.
+	var exact ast.Expr
+	if !plan.exactCovered {
+		var err error
+		if exact, err = em.memExactBound(v, emit); err != nil {
+			return nil, err
+		}
 	}
-	res, err := em.memReservedGuard(v, size, off, em.memGuardPlan.access[v.ID], emit)
+	res, err := em.memReservedBound(v, size, off, plan, emit)
 	if err != nil {
 		return nil, err
 	}
-	guarded := em.helperRef("guardedLinearMemory")
-	if res == nil {
-		return []ast.Stmt{&ast.IfStmt{
-			Cond: &ast.UnaryExpr{Op: token.NOT, X: guarded},
-			Body: &ast.BlockStmt{List: []ast.Stmt{exact}},
-		}}, nil
+	var cond ast.Expr
+	if res != nil {
+		cond = &ast.BinaryExpr{X: em.guardedRef(), Op: token.LAND, Y: res}
 	}
-	return []ast.Stmt{&ast.IfStmt{
-		Cond: guarded,
-		Body: &ast.BlockStmt{List: []ast.Stmt{res}},
-		Else: &ast.BlockStmt{List: []ast.Stmt{exact}},
-	}}, nil
+	if exact != nil {
+		e := &ast.BinaryExpr{X: &ast.UnaryExpr{Op: token.NOT, X: em.guardedRef()}, Op: token.LAND, Y: exact}
+		if cond != nil {
+			cond = &ast.BinaryExpr{X: cond, Op: token.LOR, Y: e}
+		} else {
+			cond = e
+		}
+	}
+	if cond == nil {
+		return nil, nil
+	}
+	return []ast.Stmt{em.trapStmt(cond)}, nil
 }
 
-// memReservedGuard is v's check where memory is a reservation: a
-// comparison with the limit, or nothing (see "Memory64 bounds checks").
-func (em *ssaEmitter) memReservedGuard(v *ssa.Value, size, off uint64, plan memPlan, emit func(*ssa.Value) (ast.Expr, error)) (ast.Stmt, error) {
+// guardedRef names the constant guardedLinearMemory as a check tests it.
+// A package of function bodies in the multi-package layout has a constant
+// of that name of its own, equal to base's (guardedLinearMemoryAlias): the
+// name is in nearly every check, and base.GuardedLinearMemory spelled out
+// each time was a twentieth of a large module's source.
+func (em *ssaEmitter) guardedRef() ast.Expr {
+	if em.t.multiPackage && em.t.currentChunk >= 0 {
+		return newID("guardedLinearMemory")
+	}
+	return em.helperRef("guardedLinearMemory")
+}
+
+// guardedLinearMemoryAlias declares a body package's guardedLinearMemory
+// (see guardedRef).
+func (t *translator) guardedLinearMemoryAlias() ast.Decl {
+	return &ast.GenDecl{
+		Tok: token.CONST,
+		Specs: []ast.Spec{&ast.ValueSpec{
+			Names:  []*ast.Ident{newID("guardedLinearMemory")},
+			Values: []ast.Expr{&ast.SelectorExpr{X: newID("base"), Sel: newID("GuardedLinearMemory")}},
+		}},
+	}
+}
+
+// memReservedBound is v's bound where memory is a reservation: the
+// condition under which the access leaves it, a comparison with the limit,
+// or nil for none (see "Memory64 bounds checks").
+func (em *ssaEmitter) memReservedBound(v *ssa.Value, size, off uint64, plan memPlan, emit func(*ssa.Value) (ast.Expr, error)) (ast.Expr, error) {
 	k := off + size
 	limit := em.t.linearMemoryLimit()
 	if c, ok := memConstAddr(v.Args[0]); ok {
@@ -228,12 +262,12 @@ func (em *ssaEmitter) memReservedGuard(v *ssa.Value, size, off uint64, plan memP
 		end := ea + size
 		if ea < c || end < ea || end > limit+linearMemoryGuardBytes {
 			// Past the reservation's end: no memory gets there.
-			return em.trapStmt(newID("true")), nil
+			return newID("true"), nil
 		}
 		if em.t.memInstanceLimit() && end > linearMemoryGuardBytes {
 			// Past the guard, the instance's reservation may end first:
 			// end <= maxMem + guard.
-			return em.trapStmt(&ast.BinaryExpr{X: em.memResExpr(), Op: token.LSS, Y: em.memConstExpr(end - linearMemoryGuardBytes)}), nil
+			return &ast.BinaryExpr{X: em.memResExpr(), Op: token.LSS, Y: em.memConstExpr(end - linearMemoryGuardBytes)}, nil
 		}
 		// Inside the reservation: the memory, or a page that faults.
 		return nil, nil
@@ -250,15 +284,15 @@ func (em *ssaEmitter) memReservedGuard(v *ssa.Value, size, off uint64, plan memP
 	case k < off, k-linearMemoryGuardBytes > limit && k > linearMemoryGuardBytes:
 		// off+size overflowed, or no address keeps the access within
 		// the reservation.
-		return em.trapStmt(newID("true")), nil
+		return newID("true"), nil
 	case k <= linearMemoryGuardBytes:
-		return em.trapStmt(&ast.BinaryExpr{X: a, Op: token.GEQ, Y: em.memResExpr()}), nil
+		return &ast.BinaryExpr{X: a, Op: token.GEQ, Y: em.memResExpr()}, nil
 	}
 	// The access must end within the reservation: a+k <= limit+guard.
 	if em.t.memInstanceLimit() {
 		// maxMem < k-guard || a > maxMem-(k-guard), which cannot wrap.
 		over := k - linearMemoryGuardBytes
-		return em.trapStmt(&ast.BinaryExpr{
+		return &ast.BinaryExpr{
 			X:  &ast.BinaryExpr{X: em.memResExpr(), Op: token.LSS, Y: em.memConstExpr(over)},
 			Op: token.LOR,
 			Y: &ast.BinaryExpr{
@@ -266,9 +300,28 @@ func (em *ssaEmitter) memReservedGuard(v *ssa.Value, size, off uint64, plan memP
 				Op: token.GTR,
 				Y:  &ast.BinaryExpr{X: em.memResExpr(), Op: token.SUB, Y: em.memConstExpr(over)},
 			},
-		}), nil
+		}, nil
 	}
-	return em.trapStmt(&ast.BinaryExpr{X: a, Op: token.GTR, Y: uintLit(limit - (k - linearMemoryGuardBytes))}), nil
+	return &ast.BinaryExpr{X: a, Op: token.GTR, Y: uintLit(limit - (k - linearMemoryGuardBytes))}, nil
+}
+
+// memConstEnd returns where the bytes of v end when v is a memory64 access
+// at a constant address whose end does not pass 2^64: the bound its exact
+// check compares memory.size with (memExactBound).
+func (em *ssaEmitter) memConstEnd(v *ssa.Value) (uint64, bool) {
+	size, off, _, ok := em.memAccessShape(v)
+	if !ok {
+		return 0, false
+	}
+	c, ok := memConstAddr(v.Args[0])
+	if !ok {
+		return 0, false
+	}
+	end, carry := bits.Add64(off, size, 0)
+	if carry == 0 {
+		end, carry = bits.Add64(end, c, 0)
+	}
+	return end, carry == 0
 }
 
 // memGuardSpan describes the bytes a memory64 access with a run-time
@@ -304,7 +357,11 @@ func (em *ssaEmitter) memGuardSpan(v *ssa.Value) (root ssa.ValueID, lo, hi uint6
 }
 
 // memGuardCoverage plans the reservation checks of f's memory64 accesses
-// with a run-time address (see "Memory64 bounds checks").
+// with a run-time address, and the exact checks of all of them (see
+// "Memory64 bounds checks").
+// The exact checks on a root cover a later access whose span lies within the
+// union of theirs; the rest of this comment is about the reservation
+// checks.
 //
 // Every check of an access proves its address root+lo_u below the limit,
 // which every reservation of the module has and no memory outgrows. An
@@ -334,14 +391,44 @@ func (em *ssaEmitter) memGuardCoverage(f *ssa.Func) memPlans {
 	}
 	plans := map[ssa.ValueID]memPlan{}
 	reserved := map[ssa.ValueID][]uint64{} // lo of each check on the root
+	// exact holds, as a stack per root, the bytes the exact checks on the
+	// root have proven inside memory.size: its top is the union of every
+	// check that dominates the block being walked.
+	exact := map[ssa.ValueID][]memSpan{}
+	// constEnds holds, as a stack, how far the exact checks of accesses at
+	// constant addresses have proven memory.size to reach: its top is the
+	// farthest end among the checks that dominate the block being walked.
+	var constEnds []uint64
 	var walk func(b *ssa.Block)
 	walk = func(b *ssa.Block) {
 		for _, v := range b.Values {
+			if end, ok := em.memConstEnd(v); ok {
+				n := len(constEnds)
+				if n > 0 && end <= constEnds[n-1] {
+					plans[v.ID] = memPlan{exactCovered: true}
+				} else {
+					if n > 0 {
+						end = max(end, constEnds[n-1])
+					}
+					constEnds = append(constEnds, end)
+				}
+				continue
+			}
 			root, lo, hi, ok := em.memGuardSpan(v)
 			if !ok {
 				continue
 			}
 			var plan memPlan
+			proven := exact[root]
+			if n := len(proven); n > 0 && lo >= proven[n-1].lo && hi <= proven[n-1].hi {
+				plan.exactCovered = true
+			} else {
+				span := memSpan{lo: lo, hi: hi}
+				if n > 0 {
+					span = memSpan{lo: min(lo, proven[n-1].lo), hi: max(hi, proven[n-1].hi)}
+				}
+				exact[root] = append(proven, span)
+			}
 			for _, l := range reserved[root] {
 				if lo >= l && lo-l+hi-lo <= linearMemoryGuardBytes {
 					plan.resCovered = true
@@ -369,12 +456,24 @@ func (em *ssaEmitter) memGuardCoverage(f *ssa.Func) memPlans {
 			walk(c)
 		}
 		// Undo this block's additions: each of its accesses added at most
-		// one entry to its root, and a root's last entries are this
-		// block's.
+		// one entry to each list of its root, and a root's last entries
+		// are this block's.
 		for _, v := range b.Values {
+			if _, ok := em.memConstEnd(v); ok {
+				if !plans[v.ID].exactCovered {
+					constEnds = constEnds[:len(constEnds)-1]
+				}
+				continue
+			}
 			root, _, _, ok := em.memGuardSpan(v)
-			if ok && !plans[v.ID].resCovered {
+			if !ok {
+				continue
+			}
+			if !plans[v.ID].resCovered {
 				reserved[root] = reserved[root][:len(reserved[root])-1]
+			}
+			if !plans[v.ID].exactCovered {
+				exact[root] = exact[root][:len(exact[root])-1]
 			}
 		}
 	}

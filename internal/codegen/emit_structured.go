@@ -17,10 +17,10 @@ import (
 // then routes the function through emitMultiBlock.
 //
 // Supported shapes: straight-line, if/else, br_table (as a Go switch), and
-// nested natural loops each with a single exit. Shared forward joins whose
-// convergence point is not a clean post-dominator are handled by bounded block
-// duplication (see the re-entry path in region). Multi-exit loops and
-// irreducible CFGs fall back to the goto emitter.
+// nested natural loops each with a single exit. A function with a shared
+// forward join whose convergence point is not a clean post-dominator (see
+// the re-entry path in region), a multi-exit loop or an irreducible CFG falls
+// back to the goto emitter.
 
 // loopInfo describes one natural loop.
 type loopInfo struct {
@@ -47,10 +47,7 @@ type loopFrame struct {
 	// break needs to name it. Empty means the `for` is emitted unlabelled —
 	// which it must be, because Go rejects a label that nothing uses.
 	//
-	// The name comes from a per-function counter, not from the header block's
-	// ID: region() duplicates a shared forward join into each path that reaches
-	// it, so one loop header can be emitted more than once in a function, and
-	// two `for`s carrying the same label do not compile.
+	// The name comes from a per-function counter.
 	label string
 }
 
@@ -71,17 +68,11 @@ type structEmitter struct {
 	// `break` binds to the innermost for/switch/select, so a loop-exit break
 	// emitted at a deeper switch depth than its loop has to be labelled.
 	switchDepth int
-	// labelSeq names those labels. It is per function and monotonic, so a loop
-	// emitted twice (block duplication) gets two distinct labels.
+	// labelSeq names those labels. It is per function and monotonic.
 	labelSeq int
-	// emitted guards against emitting a block twice.
+	// emitted holds the blocks emitted. A block that region reaches a second
+	// time aborts structured emission (see the re-entry handling there).
 	emitted map[ssa.BlockID]bool
-	// emitCount counts block emissions; dupCap bounds duplication of shared
-	// forward-join blocks (see the re-entry handling in region). Exceeding it
-	// aborts structured emission (fall back to the goto emitter) rather than
-	// risk an exponential blow-up on a pathological CFG.
-	emitCount int
-	dupCap    int
 	// depth tracks the current region() nesting (one level per if/else arm,
 	// loop body, or try body). nestCap bounds it: a CFG whose structured form
 	// would nest deeper — e.g. a long chain of non-reconverging conditionals,
@@ -126,7 +117,6 @@ func (em *ssaEmitter) emitStructured(f *ssa.Func) (body *ast.BlockStmt, ok bool)
 		emitExpr: emitExpr, postdom: ssa.PostDominators(f),
 		loops:   analyzeLoops(f),
 		emitted: map[ssa.BlockID]bool{},
-		dupCap:  8*len(f.Blocks) + 64,
 		nestCap: 200,
 	}
 	for _, li := range se.loops {
@@ -284,17 +274,15 @@ func (se *structEmitter) region(b, stop *ssa.Block) ([]ast.Stmt, bool) {
 		}
 		// A block re-entered here is a shared FORWARD join: two branches (e.g.
 		// arms of a br_table whose targets do not reconverge at its post-
-		// dominator) both flow through it. Loops are already lifted out (the
-		// for{} + jump machinery turns back-edges into continue/break), so the
-		// residual CFG walked here is a DAG — duplicating the block into each
-		// path is correct (each path executes its own copy exactly once) and
-		// terminates. dupCap bounds the total emission so a pathological CFG
-		// that would duplicate exponentially aborts to the goto emitter instead.
-		se.emitted[b.ID] = true
-		se.emitCount++
-		if se.emitCount > se.dupCap {
+		// dominator) both flow through it. Structured Go could only give
+		// each path a copy of the block, and of everything after it: in a
+		// large module two fifths of what the structured functions emitted
+		// were such copies, in the Go source and in the machine code alike.
+		// The goto emitter gives the block one label instead.
+		if se.emitted[b.ID] {
 			return nil, false
 		}
+		se.emitted[b.ID] = true
 
 		vs, err := se.blockValues(b)
 		if err != nil {
@@ -384,7 +372,7 @@ func (se *structEmitter) region(b, stop *ssa.Block) ([]ast.Stmt, bool) {
 			// and the sub-region up to the common post-dominator join (via
 			// se.branch, exactly like an If arm — so a target that is an
 			// enclosing loop's header/follow lowers to continue/break, and a
-			// shared forward join is duplicated per arm). The wasm default
+			// shared forward join aborts to the goto emitter). The wasm default
 			// label's target is the `default:` clause.
 			if len(b.Succs) == 0 || b.Control == nil || len(b.TableCases) != len(b.Succs) {
 				return nil, false
@@ -645,7 +633,8 @@ func (se *structEmitter) retStmt(blk *ssa.Block) (ast.Stmt, error) {
 // by a blank-use read so Go's "declared and not used" check never
 // fires when a value's SSA-side users all land in pruned blocks
 // (e.g. a phi whose only consumer sits in a panic-terminated branch
-// the emitter omits). The blank-use is free at runtime.
+// the emitter omits). The blank-use is free at runtime. (compactVarDecls
+// later keeps it only for the variables nothing reads.)
 func (se *structEmitter) decls() []ast.Stmt {
 	var out []ast.Stmt
 	for _, id := range sortedValueIDs(se.hoist) {

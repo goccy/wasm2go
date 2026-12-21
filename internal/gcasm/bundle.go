@@ -1387,7 +1387,7 @@ var (
 		prefix = rel + "/"
 	}
 	files := map[string][]byte{
-		prefix + arch.name + ".s":             []byte(asmB.String()),
+		prefix + arch.name + ".s":             []byte(compactAsm(asmB.String())),
 		prefix + "decls_" + arch.name + ".go": []byte(decl.String()),
 	}
 	return files, nil
@@ -1468,4 +1468,79 @@ func crossChunkPullConflicts(pulled, spelled map[string]bool) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// compactAsm is asm in the form the bundle ships:
+//
+//   - without the tab each instruction line starts with, from which the
+//     assembler takes no meaning and which is a byte of every one of a
+//     bundle's millions of lines;
+//   - with the instructions and labels of each function's body joined on
+//     lines, separated by semicolons. The linker's line table (pcln) holds
+//     an entry wherever the source line changes, two bytes for every
+//     instruction that has a line of its own: a tenth of a large bundle's
+//     machine code. What goes is the line of an instruction within its
+//     function, in a traceback or a profile by line; the function and the
+//     address stay.
+//
+// A body is the lines after a TEXT line up to an empty one. An instruction
+// that go vet's asmdecl reads keeps a line of its own, since asmdecl takes
+// one instruction from a line: one that names an argument or result
+// (name+off(FP)), a RET, and one that writes the stack pointer. A body
+// that holds a comment, a preprocessor line or a continued line (assembly a
+// module's own project supplies may) keeps all its lines.
+func compactAsm(asm string) string {
+	var b strings.Builder
+	b.Grow(len(asm))
+	lines := strings.Split(asm, "\n")
+	for i := 0; i < len(lines); i++ {
+		line := strings.TrimPrefix(lines[i], "\t")
+		b.WriteString(line)
+		if !strings.HasPrefix(line, "TEXT ") {
+			if i < len(lines)-1 {
+				b.WriteByte('\n')
+			}
+			continue
+		}
+		b.WriteByte('\n')
+		end := i + 1
+		joinable := true
+		for ; end < len(lines) && lines[end] != ""; end++ {
+			l := strings.TrimSpace(lines[end])
+			if strings.HasPrefix(l, "TEXT ") {
+				break
+			}
+			if strings.HasPrefix(l, "#") || strings.Contains(l, "//") || strings.HasSuffix(l, "\\") {
+				joinable = false
+			}
+		}
+		// alone: the line before must end, and this one too.
+		prevAlone := true
+		for j := i + 1; j < end; j++ {
+			l := strings.TrimPrefix(lines[j], "\t")
+			alone := !joinable || asmdeclReads(l)
+			if j > i+1 {
+				if alone || prevAlone {
+					b.WriteByte('\n')
+				} else {
+					b.WriteByte(';')
+				}
+			}
+			b.WriteString(l)
+			prevAlone = alone
+		}
+		if end > i+1 {
+			b.WriteByte('\n')
+		}
+		i = end - 1
+	}
+	return b.String()
+}
+
+// asmdeclReads reports whether go vet's asmdecl analyzer reads the
+// instruction: it names an argument or a result, returns, or writes the
+// stack pointer (SP on amd64, RSP on arm64).
+func asmdeclReads(instr string) bool {
+	return strings.Contains(instr, "(FP)") || strings.HasPrefix(instr, "RET") ||
+		strings.HasSuffix(instr, ", SP") || strings.HasSuffix(instr, ", RSP")
 }

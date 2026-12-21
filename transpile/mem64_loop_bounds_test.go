@@ -192,6 +192,7 @@ func TestMem64LoopEntryBoundsPlacement(t *testing.T) {
 		}
 	}
 	loopStart := regexp.MustCompile(`(?m)^\s*(for \{|L\d+:)`)
+	trapLoop := regexp.MustCompile(`(?m)^\s*wasm_trap_memory_oob\(\)\n\s*for \{\n\s*\}\n`)
 	for i, tc := range []struct {
 		name  string
 		entry bool // the loop's entry edges check the accesses
@@ -217,19 +218,17 @@ func TestMem64LoopEntryBoundsPlacement(t *testing.T) {
 		}
 		body := src[start+1:]
 		body = body[:strings.Index(body, "\n}\n")]
-		// The trap block the checks branch to closes the body with a
-		// loop of its own; it is no loop of the function's.
-		if end := strings.Index(body, "\ntrapMem:"); end >= 0 {
-			body = body[:end]
-		}
+		// A check that fails calls the trap and then loops forever; that
+		// loop is no loop of the function's.
+		body = trapLoop.ReplaceAllString(body, "")
 		starts := loopStart.FindAllStringIndex(body, -1)
 		if len(starts) == 0 {
 			t.Fatalf("%s: no loop in fn%d", tc.name, i)
 		}
 		// The reservation check compares with the limit, the module's
 		// declared maximum of 8 pages.
-		inner := strings.Count(body[starts[len(starts)-1][0]:], ">= 524288 {")
-		before := strings.Count(body[:starts[len(starts)-1][0]], ">= 524288 {")
+		inner := strings.Count(body[starts[len(starts)-1][0]:], ">= 524288")
+		before := strings.Count(body[:starts[len(starts)-1][0]], ">= 524288")
 		switch {
 		case tc.entry && (inner != 0 || before == 0):
 			t.Errorf("%s: %d reservation checks in the innermost loop and %d before it, want none in it and one before", tc.name, inner, before)

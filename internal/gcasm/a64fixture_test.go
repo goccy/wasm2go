@@ -268,6 +268,9 @@ func gcasmTrapOverflow()     { panic("wasm: integer overflow") }
 func gcasmTrapUnreachable()  { panic("wasm: unreachable") }
 //go:noinline
 func gcasmTrapBounds()       { panic("wasm: out of bounds access") }
+
+//go:noinline
+func gcasmTrapMemoryOOB() { panic("wasm: memory access out of bounds") }
 //go:noinline
 func gcasmTrapIndirectSig()  { panic("wasm: indirect call type mismatch") }
 
@@ -276,6 +279,7 @@ var (
 	_ = gcasmTrapOverflow
 	_ = gcasmTrapUnreachable
 	_ = gcasmTrapBounds
+	_ = gcasmTrapMemoryOOB
 	_ = gcasmTrapIndirectSig
 )
 `

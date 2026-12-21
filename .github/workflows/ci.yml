@@ -81,6 +81,31 @@ jobs:
       - name: Test with the arm64 splices enabled
         run: go test -count=1 ./transpile/... ./internal/gcasm/...
 
+  # A 32-bit host has no guarded reservation for linear memory, so its
+  # memory64 accesses take the exact checks against memory.size, which no
+  # 64-bit linux or darwin job executes. linux/amd64 runs 386 binaries.
+  test-386:
+    runs-on: ubuntu-latest
+    env:
+      GOARCH: "386"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install wat2wasm
+        run: make install/wat2wasm
+
+      # Only tests that hold on a host without a guarded reservation: the
+      # out-of-bounds trap tests and TestMem64BeyondFourGiB assume one, or
+      # a 64-bit int.
+      - name: Test the memory64 bounds on a 32-bit host
+        run: go test -count=1 -run '^(TestMem64ExactBounds|TestMem64Semantics|TestMem64LoopEntryBounds)$' ./transpile/
+
   lint:
     runs-on: ubuntu-latest
     steps:

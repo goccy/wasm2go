@@ -59,7 +59,9 @@ func (t *translator) appendLinearMemoryFiles(files map[string][]byte) {
 // the allocation runtime and memory.grow read (the helpers package has
 // stand-ins for them, linearmem_limit_stub.go). In multi-package output the
 // function bodies of the other packages test guardedLinearMemory through an
-// exported name, as they reach every helper (helperRef).
+// exported name: the root package as it reaches every helper (helperRef),
+// a package of function bodies through a constant of its own that equals
+// it (guardedRef).
 func (t *translator) linearMemoryLimitFile(pkg string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "package %s\n\n", pkg)

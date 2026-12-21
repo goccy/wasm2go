@@ -14,6 +14,9 @@ stay fast. All of it is automatic; there is no option to tune.
 | Unused code is still compiled | [drops unreachable functions](#dead-code-elimination) |
 | `go build` and linters parse every function body | [ships function bodies as assembly on amd64 and arm64](#assembly-bodies) |
 | Deeply nested control flow overflows `go/parser` | falls back to `goto` form past a nesting cap |
+| Structured Go needs a copy of a block that several paths join at | writes such a function in `goto` form, each block once |
+| A memory64 bounds check at every access multiplies the code | writes each check as one condition, leaves out those an earlier one implies, and keeps one trap stub per function in the assembly |
+| An assembly line per instruction costs two bytes of the binary's line table | joins a function's instructions on lines |
 | Data segments bloat the source | stores them in an embedded `data.bin` |
 
 ## Package chain
@@ -30,8 +33,12 @@ packages (pass `-out-dir`):
 └── ...
 ```
 
-- Mutually recursive functions stay in one chunk; the rest are packed
-  to balance chunk sizes.
+- A chunk holds at most 64 KiB of wasm function bodies (a single larger
+  function gets a chunk of its own): the chunk's size bounds the memory
+  its compilation takes, which a 32-bit host's pure-Go build feels most.
+- Mutually recursive functions stay in one chunk while they fit in it;
+  a larger group is packed function by function. The rest are packed to
+  balance chunk sizes.
 - Cross-chunk calls are `//go:linkname` declarations, so chunks do not
   need to form a call-graph DAG.
 - Each chunk blank-imports the previous one. The Go toolchain therefore

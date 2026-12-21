@@ -248,7 +248,9 @@ func (em *ssaEmitter) emitFuncBody(f *ssa.Func) (*ast.BlockStmt, error) {
 		em.packedPrologue = nil
 	}
 	em.scalarizeSimd(body, paramsV128)
-	return em.withMemTrapBlock(f, body), nil
+	compactVarDecls(body)
+	flattenElse(body)
+	return body, nil
 }
 
 // spinGuardLocal is the per-function iteration counter the spinRelax
@@ -408,7 +410,8 @@ func (em *ssaEmitter) emitMultiBlock(f *ssa.Func) (*ast.BlockStmt, error) {
 		// branch the emitter omits). The blank-use is free at runtime
 		// — the Go compiler folds it away — and trades a tiny bit of
 		// source noise for a generator that's robust against every
-		// post-opt CFG shape.
+		// post-opt CFG shape. (compactVarDecls later keeps it only for
+		// the variables nothing reads.)
 		body.List = append(body.List, &ast.AssignStmt{
 			Tok: token.ASSIGN,
 			Lhs: []ast.Expr{newID("_")},

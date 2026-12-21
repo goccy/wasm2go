@@ -200,17 +200,17 @@ func Transpile(r io.Reader, w io.Writer, opts Options) (Result, error) {
 }
 
 // SetMultiPackageThreshold overrides the auto-multi-package decision
-// threshold to b bytes for the rest of the current process. Pass 0 to
-// always select the multi-package + linkname-split layout regardless
-// of wasm size; pass -1 to restore the default (auto-derived from
-// wasm size). The returned closure restores the previous value and
-// should be invoked via defer:
+// threshold to b bytes for the rest of the current process; a positive b
+// is also the byte budget of each package (64 KiB of wasm function bodies
+// otherwise). Pass 0 to always select the multi-package + linkname-split
+// layout regardless of wasm size; pass -1 to restore the defaults. The
+// returned closure restores the previous value and should be invoked via
+// defer:
 //
 //	defer transpile.SetMultiPackageThreshold(0)()
 //
 // //
-// The defaults are auto-derived from wasm size and most callers
-// should not touch this. The override is supported for diagnostics,
+// Most callers should not touch this. The override is supported for diagnostics,
 // build-time memory tuning, and exercising the multi-package path on
 // small fixtures in tests.
 func SetMultiPackageThreshold(b int) func() {
