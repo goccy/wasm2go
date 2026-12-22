@@ -548,7 +548,7 @@ func (se *structEmitter) phiCopies(pred, succ *ssa.Block, predIdx int) ([]ast.St
 		return nil, false
 	}
 	tmp := &ast.BlockStmt{List: guards}
-	if err := emitPhiAssignsFor(tmp, pred, succ, predIdx, se.emitExpr, se.stagedPhi); err != nil {
+	if err := se.em.emitPhiAssignsFor(tmp, pred, succ, predIdx, se.emitExpr, se.stagedPhi); err != nil {
 		return nil, false
 	}
 	return tmp.List, true
@@ -589,7 +589,7 @@ func (se *structEmitter) blockValues(blk *ssa.Block) ([]ast.Stmt, error) {
 			out = append(out, &ast.AssignStmt{
 				Tok: token.ASSIGN,
 				Lhs: []ast.Expr{newID(varNameForValue(v))},
-				Rhs: []ast.Expr{rhs},
+				Rhs: []ast.Expr{se.em.untypedInt(v, rhs)},
 			})
 		} else if v.HasSideEffect() {
 			stmt, err := se.em.emitSideEffectStmt(v, se.emitExpr)
@@ -623,7 +623,7 @@ func (se *structEmitter) retStmt(blk *ssa.Block) (ast.Stmt, error) {
 		if err != nil {
 			return nil, err
 		}
-		results[i] = e
+		results[i] = se.em.untypedInt(rv.Args[0], e)
 	}
 	return &ast.ReturnStmt{Results: results}, nil
 }
