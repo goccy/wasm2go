@@ -69,12 +69,11 @@ import (
 // written out rather than calls of a helper for gc to inline: gc builds
 // debug information for every inlined call, which in a function of tens of
 // thousands of checks doubled its memory and its time. Inline atomics take
-// the same checks. The assembly
-// bundle of amd64 and arm64 is compiled once for linux and serves every OS
-// of its arch, so it carries the reserved form: on an amd64 or arm64 host
-// whose memory is no reservation (windows, the BSDs), its accesses are
-// kept below the limit but not below memory.size, and only a pure-Go build
-// there takes the exact form.
+// the same checks. The assembly bundle of amd64 and arm64 is compiled once,
+// for linux, so it carries the reserved form, and a memory64 module's is
+// built only where memory is a reservation: an amd64 or arm64 host without
+// one (windows, the BSDs) builds the Go bodies, which take the exact form
+// there (see internal/asmhost).
 //
 // No check branches to a block that the function's other checks share: gc
 // places the phis of a large function without pruning dead ones, and such

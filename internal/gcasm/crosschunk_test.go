@@ -303,7 +303,7 @@ func assertBundleFileStructure(t *testing.T, importPath string) {
 		}
 		if data, ok := tree[dir+"/decls.go"]; ok {
 			hasArchDecls = true
-			if d := buildDirectiveOf(data); d != "amd64 && amd64.v2 || arm64" {
+			if d := buildDirectiveOf(data); d != "amd64 || arm64" {
 				t.Errorf("%s/decls.go build guard %q is not the asm arches'", dir, d)
 			}
 		}

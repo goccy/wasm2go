@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -91,16 +92,12 @@ func main() {
 	fmt.Println(m.Add(2, 3), m.Add(2147483647, 1), m.Sub(10, 3), m.Mul64(6, 7), m.Shifts(1, 4), m.Rotl(1, 31), m.DivS(-20, 4), m.LtU(-1, 1))
 }
 `))
-	cmd := exec.Command("go", "run", ".")
-	cmd.Dir = dir
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("go run: %v\n%s", err, out)
-	}
-	got := strings.TrimSpace(string(out))
 	// Same values the asmgen driver tests pin for the arith fixture.
-	if want := "5 -2147483648 7 42 1 -2147483648 -5 0"; got != want {
-		t.Fatalf("got %q, want %q", got, want)
+	const want = "5 -2147483648 7 42 1 -2147483648 -5 0"
+	for level, out := range goRunAtCPULevels(t, dir) {
+		if got := strings.TrimSpace(out); got != want {
+			t.Errorf("%s: got %q, want %q", level, got, want)
+		}
 	}
 }
 
@@ -190,17 +187,12 @@ func main() {
 	fmt.Println(m.Intarith(-123456, 789), m.Widen(-32768, 32767), m.Memv(0), m.Shuf(0x55), m.Cmpmask(-5, 3))
 }
 `))
-	cmd := exec.Command("go", "run", ".")
-	cmd.Dir = dir
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("go run: %v\n%s", err, out)
-	}
-	got := strings.TrimSpace(string(out))
 	// Values verified against the wazero reference (see TestGcasmSimd).
-	want := "1646524174 2147451134 437725748 176 131342"
-	if got != want {
-		t.Fatalf("got %q, want %q", got, want)
+	const want = "1646524174 2147451134 437725748 176 131342"
+	for level, out := range goRunAtCPULevels(t, dir) {
+		if got := strings.TrimSpace(out); got != want {
+			t.Errorf("%s: got %q, want %q", level, got, want)
+		}
 	}
 
 	// arm64 leg: the direct-asm bodies there contain SPLICED SIMD op
@@ -219,7 +211,7 @@ func main() {
 	if bout, err := cb.CombinedOutput(); err != nil {
 		t.Fatalf("GOARCH=arm64 go build: %v\n%s", err, bout)
 	}
-	out, err = exec.Command(exe).CombinedOutput()
+	out, err := exec.Command(exe).CombinedOutput()
 	if err != nil {
 		t.Fatalf("arm64 driver: %v\n%s", err, out)
 	}
@@ -522,4 +514,36 @@ func mergeFiles(sets ...map[string][]byte) map[string][]byte {
 		}
 	}
 	return out
+}
+
+// TestDirectAsmDeterministic: translating a module again gives the same
+// direct-asm bodies, and they satisfy go vet, on amd64 and arm64.
+func TestDirectAsmDeterministic(t *testing.T) {
+	bin := testfixture.Wasm(t, "cg_atomics_rmw_m64.wasm")
+	var direct []string
+	for i := range 64 {
+		direct = append(direct, "fn"+strconv.Itoa(i))
+	}
+	opts := transpile.Options{DirectAsmFuncs: direct}
+	const mainSrc = "package main\n\nimport \"prog/pkg\"\n\nfunc main() { _ = pkg.New() }\n"
+	dir, first := writeProgram(t, bin, opts, false, mainSrc)
+	for _, arch := range []string{"amd64", "arm64"} {
+		if !strings.Contains(first[arch+".s"], "// direct-asm: ") {
+			t.Fatalf("%s.s holds no direct-asm body", arch)
+		}
+		vet := exec.Command("go", "vet", "./pkg")
+		vet.Dir = dir
+		vet.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+arch)
+		if out, err := vet.CombinedOutput(); err != nil {
+			t.Errorf("%s: go vet: %v\n%s", arch, err, out)
+		}
+	}
+	for range 4 {
+		_, again := writeProgram(t, bin, opts, false, mainSrc)
+		for name, text := range first {
+			if again[name] != text {
+				t.Fatalf("%s differs between two translations", name)
+			}
+		}
+	}
 }

@@ -141,13 +141,13 @@ func TestAsmOverrideTextAndStub(t *testing.T) {
 	if s := asmOverrideText("amd64", "Fn7ovrsse4", "t", offs, AsmOverrideBody{Arch: "amd64", Feature: "sse4", Asm: "\tRET\n"}, "40"); strings.Contains(s, "VZEROUPPER") {
 		t.Error("sse4 epilogue must not use VZEROUPPER")
 	}
-	stub := overrideDispatchStub("arm64", "Fn7", [][2]string{{"gcasmCPUI8MM", "Fn7ovri8mm"}, {"gcasmCPUDotProd", "Fn7ovrdotprod"}}, "Fn7generic", "40")
+	stub := dispatchStub("arm64", "Fn7", [][2]string{{"gcasmCPUI8MM", "Fn7ovri8mm"}, {"gcasmCPUDotProd", "Fn7ovrdotprod"}}, "Fn7generic", "40")
 	want := "TEXT ·Fn7(SB), NOSPLIT, $0-40\n\tMOVBU ·gcasmCPUI8MM(SB), R27\n\tCBZ R27, 2(PC)\n\tJMP ·Fn7ovri8mm(SB)\n\tMOVBU ·gcasmCPUDotProd(SB), R27\n\tCBZ R27, 2(PC)\n\tJMP ·Fn7ovrdotprod(SB)\n\tJMP ·Fn7generic(SB)\n"
 	if stub != want {
 		t.Errorf("arm64 stub:\n%s\nwant:\n%s", stub, want)
 	}
-	xs := overrideDispatchStub("amd64", "Fn7", [][2]string{{"gcasmHasAVX2", "Fn7ovravx2"}}, "Fn7sse", "40")
-	if !strings.Contains(xs, "CMPB ·gcasmHasAVX2(SB), $0\n\tJEQ 2(PC)\n\tJMP ·Fn7ovravx2(SB)\n\tJMP ·Fn7sse(SB)") {
+	xs := dispatchStub("amd64", "Fn7", [][2]string{{"gcasmHasAVX2", "Fn7ovravx2"}}, "Fn7avx", "40")
+	if !strings.Contains(xs, "CMPB ·gcasmHasAVX2(SB), $0\n\tJEQ 2(PC)\n\tJMP ·Fn7ovravx2(SB)\n\tJMP ·Fn7avx(SB)") {
 		t.Errorf("amd64 stub:\n%s", xs)
 	}
 }

@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -110,13 +109,13 @@ func main() {
 			}
 		}
 		w("main.go", []byte(mainSrc))
-		cmd := exec.Command("go", "run", ".")
-		cmd.Dir = dir
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("go run: %v\n%s", err, out)
+		outs := goRunAtCPULevels(t, dir)
+		for level, out := range outs {
+			if out != outs["host"] {
+				t.Errorf("%s: got\n%s\nthe host's CPU level gives\n%s", level, out, outs["host"])
+			}
 		}
-		return strings.TrimSpace(string(out))
+		return strings.TrimSpace(outs["host"])
 	}
 
 	// Go-side reference.

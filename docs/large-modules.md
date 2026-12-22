@@ -56,8 +56,10 @@ packages (pass `-out-dir`):
 
 ## Assembly bodies
 
-On `arm64` and `amd64` (`GOAMD64=v2` or later) function bodies are Go
-assembly, not Go source:
+On `arm64` and `amd64` (at every `GOAMD64`) function bodies are Go
+assembly, not Go source. A memory64 module's are only on Linux and macOS:
+elsewhere its accesses take another [bounds check](security.md), which
+the Go bodies hold.
 
 1. wasm2go compiles the generated Go with the Go compiler **at
    generation time**.
@@ -75,3 +77,8 @@ Tools that work on Go source then see only declarations:
 
 A function the rewrite cannot carry keeps its Go body, one function at
 a time. `-pure` emits Go bodies only, for every target.
+
+The assembly runs on every CPU of its architecture. What only some have
+is tested at run time: a function that uses SIMD holds a body per level
+(on `amd64`: AVX2, AVX, neither), and its entry jumps to the one the CPU
+can run.

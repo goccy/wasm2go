@@ -430,7 +430,7 @@ func TestA64SpliceFusedLoad16x4Widen(t *testing.T) {
 // The dispatch stub must keep the caller's frame (NOSPLIT, $0 with
 // the body's argument area) and tail-jump so arguments stay in place.
 func TestA64DispatchStub(t *testing.T) {
-	got := a64DispatchStub("Fn9", "Fn9dotprod", "Fn9generic", "gcasmCPUDotProd", "40")
+	got := dispatchStub("arm64", "Fn9", [][2]string{{"gcasmCPUDotProd", "Fn9dotprod"}}, "Fn9generic", "40")
 	for _, want := range []string{
 		"TEXT ·Fn9(SB), NOSPLIT, $0-40",
 		"MOVBU ·gcasmCPUDotProd(SB), R27",

@@ -84,6 +84,12 @@ type TransformOptions struct {
 	// generated Go wrapper picks a body at runtime from the CPU
 	// feature vars in the base package.
 	PortableSIMD bool
+	// SimdCall, when non-nil, makes the pair-form SIMD helper calls stay
+	// calls of the helpers' Go bodies instead of being spliced (amd64
+	// only): the body then needs none of the CPU features the splices
+	// use. It resolves a helper to its parameter and result kinds and to
+	// the symbol the asm calls it by.
+	SimdCall func(sym string) (params, results []ArgKind, localSym string, ok bool)
 }
 
 // SpliceStats counts SIMD call-site outcomes across one build.
@@ -638,10 +644,31 @@ func Transform(fn *Fn, opts TransformOptions) (string, error) {
 		return nil, false, 0, "", false
 	}
 
+	// simdCall resolves a pair-form SIMD helper call this body keeps.
+	simdCall := func(sym string) (args, results []RegAssignment, size int, localSym string, ok bool, err error) {
+		if _, _, isPair := a64SplicePairOp(sym); !isPair || opts.SimdCall == nil {
+			return nil, nil, 0, "", false, nil
+		}
+		params, res, localSym, found := opts.SimdCall(sym)
+		if !found {
+			return nil, nil, 0, "", false, fmt.Errorf("%s: no signature for the SIMD helper", sym)
+		}
+		args, results, size, err = assignSimdCall(params, res)
+		return args, results, size, localSym, true, err
+	}
+
 	// Outgoing argument area: max over internal callees.
 	maxOut := 0
 	for _, in := range insns {
 		if m := callRe.FindStringSubmatch(in.Text); m != nil {
+			_, _, size, _, isSimd, err := simdCall(m[1])
+			if err != nil {
+				return "", err
+			}
+			if isSimd {
+				maxOut = max(maxOut, size)
+				continue
+			}
 			if params, hasRes, res, _, ok := resolveCallee(m[1]); ok {
 				sz := abi0ArgSize(params, hasRes, res)
 				if sz > maxOut {
@@ -854,8 +881,20 @@ func Transform(fn *Fn, opts TransformOptions) (string, error) {
 		}
 		entry = false
 		if m := callRe.FindStringSubmatch(txt); m != nil {
+			sargs, sres, _, simdSym, isSimd, serr := simdCall(m[1])
+			if serr != nil {
+				return "", serr
+			}
+			if isSimd {
+				storeCallArgs(&b, sargs, maxOut)
+				fmt.Fprintf(&b, "\tCALL %s(SB)\n", simdSym)
+				for _, r := range sres {
+					loadCallResult(&b, r, maxOut)
+				}
+				continue
+			}
 			// Pair-form SIMD calls splice BEFORE callee resolution:
-			// their two-result signatures have no marshalling, by the
+			// it knows no two-result signature, by the
 			// simdPairOps contract. See simdsplice_pair_amd64.go.
 			if pop, addr64, isPair := a64SplicePairOp(m[1]); isPair {
 				var spliced, wantsTrap bool
@@ -864,10 +903,9 @@ func Transform(fn *Fn, opts TransformOptions) (string, error) {
 					var fbuf strings.Builder
 					spliced, wantsTrap, perr = x64SpliceLoop(&fbuf, lp, pool, opts.ModOffsets, fmt.Sprintf("%d", in.Off), opts.PortableSIMD, maxOut)
 					if errors.Is(perr, errFusedCapacity) {
-						// Over-budget window: pair-form helpers cannot
-						// be marshalled as calls (their contract has no
-						// ABI0 shape), so the whole function keeps its
-						// pure Go body instead.
+						// Over-budget window: a body that splices has no
+						// calls of pair-form helpers, so the whole
+						// function keeps its pure Go body instead.
 						spliced, perr = false, errSimdPairUnspliced
 					}
 					if spliced {
@@ -913,51 +951,10 @@ func Transform(fn *Fn, opts TransformOptions) (string, error) {
 				if aerr != nil {
 					return "", aerr
 				}
-				for _, ca := range cargs {
-					if ca.Kind == ArgV128 {
-						// 16-byte stack-to-stack copy through R12.
-						fmt.Fprintf(&b, "\tMOVQ %d(SP), R12\n", ca.SeqOf+maxOut)
-						fmt.Fprintf(&b, "\tMOVQ R12, %d(SP)\n", ca.StackOf)
-						fmt.Fprintf(&b, "\tMOVQ %d(SP), R12\n", ca.SeqOf+maxOut+8)
-						fmt.Fprintf(&b, "\tMOVQ R12, %d(SP)\n", ca.StackOf+8)
-						continue
-					}
-					if ca.Reg != "" {
-						// (SP) is 0(SP), one byte shorter at every call.
-						slot := "(SP)"
-						if ca.StackOf != 0 {
-							slot = fmt.Sprintf("%d(SP)", ca.StackOf)
-						}
-						fmt.Fprintf(&b, "\t%s %s, %s\n", StoreFor(ca.Kind), ca.Reg, slot)
-						continue
-					}
-					// Stack-assigned under ABIInternal: the captured
-					// caller already wrote the value into its outgoing
-					// sequence at SeqOf(SP) — shifted by the new
-					// outgoing area like every in-frame offset. Copy it
-					// to the ABI0 slot through R12, which is dead at
-					// ABIInternal call sites (caller-saved, never an
-					// argument register). Widths copy bitwise.
-					mov := "MOVQ"
-					if ca.Kind == ArgI32 || ca.Kind == ArgU32 || ca.Kind == ArgF32 {
-						mov = "MOVL"
-					}
-					fmt.Fprintf(&b, "\t%s %d(SP), R12\n", mov, ca.SeqOf+maxOut)
-					fmt.Fprintf(&b, "\t%s R12, %d(SP)\n", mov, ca.StackOf)
-				}
+				storeCallArgs(&b, cargs, maxOut)
 				fmt.Fprintf(&b, "\tCALL %s(SB)\n", localSym)
 				if hasRes {
-					if cres.Kind == ArgV128 {
-						// Stack result: copy it back to where the captured
-						// ABIInternal caller reads it (its outgoing
-						// sequence, shifted like every in-frame offset).
-						fmt.Fprintf(&b, "\tMOVQ %d(SP), R12\n", cres.StackOf)
-						fmt.Fprintf(&b, "\tMOVQ R12, %d(SP)\n", cres.SeqOf+maxOut)
-						fmt.Fprintf(&b, "\tMOVQ %d(SP), R12\n", cres.StackOf+8)
-						fmt.Fprintf(&b, "\tMOVQ R12, %d(SP)\n", cres.SeqOf+maxOut+8)
-					} else {
-						fmt.Fprintf(&b, "\t%s %d(SP), %s\n", LoadFor(cres.Kind), cres.StackOf, cres.Reg)
-					}
+					loadCallResult(&b, *cres, maxOut)
 				}
 				continue
 			}
@@ -1011,7 +1008,7 @@ func Transform(fn *Fn, opts TransformOptions) (string, error) {
 			return "·" + pool.add(sub[1], sub[2]) + "(SB)"
 		})
 		// runtime DATA operands (CPU feature gates like
-		// runtime.x86HasSSE41): dot-rewrite (or the variable's macro),
+		// runtime.x86HasFMA): dot-rewrite (or the variable's macro),
 		// no ABI concerns for data symbols. runtime CALLs never reach here — they
 		// were rewritten or rejected above.
 		txt = runtimeRe.ReplaceAllStringFunc(txt, func(s string) string {
@@ -1097,6 +1094,68 @@ func Transform(fn *Fn, opts TransformOptions) (string, error) {
 		b.WriteString(pool.Emit())
 	}
 	return b.String(), nil
+}
+
+// storeCallArgs writes the stores of a call's arguments, which the
+// captured code holds where ABIInternal puts them, into the callee's ABI0
+// slots at the bottom of the frame. maxOut is the outgoing area those
+// slots take, by which every in-frame offset is shifted.
+func storeCallArgs(b *strings.Builder, args []RegAssignment, maxOut int) {
+	for _, ca := range args {
+		if ca.Kind == ArgV128 {
+			// 16-byte stack-to-stack copy through R12.
+			fmt.Fprintf(b, "\tMOVQ %d(SP), R12\n", ca.SeqOf+maxOut)
+			fmt.Fprintf(b, "\tMOVQ R12, %d(SP)\n", ca.StackOf)
+			fmt.Fprintf(b, "\tMOVQ %d(SP), R12\n", ca.SeqOf+maxOut+8)
+			fmt.Fprintf(b, "\tMOVQ R12, %d(SP)\n", ca.StackOf+8)
+			continue
+		}
+		if ca.Reg != "" {
+			// (SP) is 0(SP), one byte shorter at every call.
+			slot := "(SP)"
+			if ca.StackOf != 0 {
+				slot = fmt.Sprintf("%d(SP)", ca.StackOf)
+			}
+			fmt.Fprintf(b, "\t%s %s, %s\n", StoreFor(ca.Kind), ca.Reg, slot)
+			continue
+		}
+		// Stack-assigned under ABIInternal: the captured
+		// caller already wrote the value into its outgoing
+		// sequence at SeqOf(SP) — shifted by the new
+		// outgoing area like every in-frame offset. Copy it
+		// to the ABI0 slot through R12, which is dead at
+		// ABIInternal call sites (caller-saved, never an
+		// argument register). Widths copy bitwise.
+		mov := stackMove(ca.Kind)
+		fmt.Fprintf(b, "\t%s %d(SP), R12\n", mov, ca.SeqOf+maxOut)
+		fmt.Fprintf(b, "\t%s R12, %d(SP)\n", mov, ca.StackOf)
+	}
+}
+
+// loadCallResult writes the move of one result of a call from its ABI0
+// slot to where the captured code reads it: its register, or its place in
+// the caller's outgoing sequence, shifted like every in-frame offset.
+func loadCallResult(b *strings.Builder, r RegAssignment, maxOut int) {
+	if r.Reg != "" {
+		fmt.Fprintf(b, "\t%s %d(SP), %s\n", LoadFor(r.Kind), r.StackOf, r.Reg)
+		return
+	}
+	mov := stackMove(r.Kind)
+	fmt.Fprintf(b, "\t%s %d(SP), R12\n", mov, r.StackOf)
+	fmt.Fprintf(b, "\t%s R12, %d(SP)\n", mov, r.SeqOf+maxOut)
+	if r.Kind == ArgV128 {
+		fmt.Fprintf(b, "\tMOVQ %d(SP), R12\n", r.StackOf+8)
+		fmt.Fprintf(b, "\tMOVQ R12, %d(SP)\n", r.SeqOf+maxOut+8)
+	}
+}
+
+// stackMove returns the move that copies a value of kind k, or the first
+// half of a v128, between two stack slots through an integer register.
+func stackMove(k ArgKind) string {
+	if k == ArgI32 || k == ArgU32 || k == ArgF32 {
+		return "MOVL"
+	}
+	return "MOVQ"
 }
 
 // branchLabels names the branch targets of one body by their offset in

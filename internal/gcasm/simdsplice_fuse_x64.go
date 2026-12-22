@@ -337,8 +337,8 @@ func x64SpliceFusedCore(b *strings.Builder, tree *simdfuse.Tree, pool *ConstPool
 			continue
 		} else if n.Op == "f16x4_cvt" {
 			// Four f16 values in the low 16 bits of each i32 lane -> f32
-			// lanes, computed with the SSE2 bit trick (no F16C at the
-			// x86-64-v2 baseline): f = as_float(mag<<13) * 0x1p+112 is
+			// lanes, computed with the SSE2 bit trick (F16C is
+			// tested with AVX2): f = as_float(mag<<13) * 0x1p+112 is
 			// exact for normals and denormals; inf/NaN lanes blend in
 			// sh|0x70000000 (exponent forced to 0xFF, payload<<13
 			// preserved); the sign rides (h<<16)&0x80000000. Bit-exact

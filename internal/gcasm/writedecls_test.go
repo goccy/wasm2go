@@ -11,16 +11,16 @@ import (
 // one architecture makes stays in that architecture's file, and each file
 // imports what its own declarations use.
 func TestWriteDecls(t *testing.T) {
-	pd := func(parts ...declPart) *pkgDecls {
-		return &pkgDecls{pkgName: "p1", baseImport: "example.com/m/base", parts: parts}
+	pd := func(arch string, parts ...declPart) *pkgDecls {
+		return &pkgDecls{constraint: "(linux || darwin) && " + arch, pkgName: "p1", baseImport: "example.com/m/base", parts: parts}
 	}
 	shared := declPart{key: "Fn1", text: "func Fn1(m *base.Module)\n"}
 	out := map[string][]byte{}
 	writeDecls(out, "p1/", map[string]*pkgDecls{
-		"amd64": pd(shared,
+		"amd64": pd("amd64", shared,
 			declPart{key: "Fn2", text: "func Fn2(m *base.Module) { _ = math.Pi }\n", std: []string{"math"}},
 			declPart{key: "gcasmH0", text: "func gcasmH0() {}\n"}),
-		"arm64": pd(shared,
+		"arm64": pd("arm64", shared,
 			declPart{key: "Fn2", text: "func Fn2(m *base.Module)\n"},
 			declPart{key: "gcasmBitsOnesCount64", text: "func gcasmBitsOnesCount64(x uint64) int { return bits.OnesCount64(x) }\n", std: []string{"math/bits"}}),
 	})
@@ -31,9 +31,9 @@ func TestWriteDecls(t *testing.T) {
 		tag      string
 		has, not []string
 	}{
-		"p1/decls.go":       {"amd64 && amd64.v2 || arm64", []string{"func Fn1("}, []string{"Fn2", "gcasmH0", "gcasmBits", `"math`}},
-		"p1/decls_amd64.go": {"amd64 && amd64.v2", []string{"func Fn2(m *base.Module) {", "func gcasmH0(", "\t\"math\"\n"}, []string{"Fn1", `"math/bits"`}},
-		"p1/decls_arm64.go": {"arm64", []string{"func Fn2(m *base.Module)\n", "func gcasmBitsOnesCount64(", "\t\"math/bits\"\n"}, []string{"Fn1", "gcasmH0", "\t\"math\"\n"}},
+		"p1/decls.go":       {"(linux || darwin) && amd64 || (linux || darwin) && arm64", []string{"func Fn1("}, []string{"Fn2", "gcasmH0", "gcasmBits", `"math`}},
+		"p1/decls_amd64.go": {"(linux || darwin) && amd64", []string{"func Fn2(m *base.Module) {", "func gcasmH0(", "\t\"math\"\n"}, []string{"Fn1", `"math/bits"`}},
+		"p1/decls_arm64.go": {"(linux || darwin) && arm64", []string{"func Fn2(m *base.Module)\n", "func gcasmBitsOnesCount64(", "\t\"math/bits\"\n"}, []string{"Fn1", "gcasmH0", "\t\"math\"\n"}},
 	} {
 		src := string(out[name])
 		if !strings.HasPrefix(src, "//go:build "+want.tag+"\n") {

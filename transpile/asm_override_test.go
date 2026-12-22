@@ -196,16 +196,13 @@ func TestAsmOverrideEndToEnd(t *testing.T) {
 			w("pkg/"+n, data)
 		}
 		w("main.go", []byte(asmOverrideDriver))
-		cmd := exec.Command("go", append([]string{"run", "."}, args...)...)
-		cmd.Dir = mod
-		// The asm bundle is built for amd64 only at GOAMD64=v2 or
-		// higher (the SSE4.1 baseline); v1 compiles the pure tree.
-		cmd.Env = append(os.Environ(), "GOARCH="+runtime.GOARCH, "GOAMD64=v2")
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("%s: go run: %v\n%s", name, err, out)
+		outs := goRunAtCPULevels(t, mod, args...)
+		for level, out := range outs {
+			if out != outs["host"] {
+				t.Errorf("%s, %s: got\n%s\nthe host's CPU level gives\n%s", name, level, out, outs["host"])
+			}
 		}
-		return string(out), asm.String()
+		return outs["host"], asm.String()
 	}
 	plain, plainAsm := run("plain", "")
 	over, overAsm := run("override", filepath.Join(dir, "overrides", "overrides.json"), "oob")

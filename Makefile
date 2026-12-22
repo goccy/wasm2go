@@ -54,7 +54,7 @@ test:
 # past go test's default of 10.
 test-cover:
 	go test -count=1 -race -timeout 20m -covermode=atomic -coverpkg=./... -coverprofile=coverage.out ./...
-	GOAMD64=v2 go test -count=1 -race -timeout 20m -covermode=atomic -tags simdmatrix -coverpkg=./... -coverprofile=coverage.simdmatrix.out ./internal/codegen/helpers/
+	go test -count=1 -race -timeout 20m -covermode=atomic -tags simdmatrix -coverpkg=./... -coverprofile=coverage.simdmatrix.out ./internal/codegen/helpers/
 	@tail -n +2 coverage.simdmatrix.out >> coverage.out
 	@go tool cover -func=coverage.out | tail -1
 	@total=$$(go tool cover -func=coverage.out | awk '/^total:/ {print $$3}' | tr -d '%'); \

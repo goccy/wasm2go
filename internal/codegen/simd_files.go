@@ -7,12 +7,12 @@ import (
 
 // The SIMD helper implementation set. Unlike the name-filtered helpers in
 // helpers.go, these ship as whole files: the pure lane ops have per-arch
-// native bodies (simd_asm_*.s) selected by build tags. The asm arches only
-// compile the scalar bodies their assembly does not cover
-// (simd_scalar_rest_<arch>.go, a few KB) — the full reference set in
+// native bodies (simd_asm_*.s) selected by build tags. arm64 only compiles
+// the scalar bodies its assembly does not cover
+// (simd_scalar_rest_arm64.go, a few KB) — the full reference set in
 // simd_scalar.go is tagged out there, since keeping generated Go small is
-// the whole point of the asm backend. tools/gen-simd-asm regenerates all of
-// them.
+// the whole point of the asm backend. amd64 compiles the full set, which a
+// CPU without AVX runs. tools/gen-simd-asm regenerates all of them.
 
 //go:embed helpers/simd_scalar.go
 var simdScalarSrc string
@@ -31,9 +31,6 @@ var simdAsmDeclsAmd64Src string
 
 //go:embed helpers/simd_scalar_rest_arm64.go
 var simdScalarRestArm64Src string
-
-//go:embed helpers/simd_scalar_rest_amd64.go
-var simdScalarRestAmd64Src string
 
 //go:embed helpers/simd_asm_arm64.s
 var simdAsmArm64Src string
@@ -61,8 +58,12 @@ var cpufeatAmd64AsmSrc string
 // are exported (simd_ → Simd_) to match helperRef's capitalized cross-
 // package references; the internal utilities (simdToU8, simdConst*, ...)
 // stay package-private either way.
+//
+// The CPU feature detection also goes with assembly overrides and
+// direct-asm bodies, which are dispatched on it.
 func (t *translator) appendSimdHelperFiles(files map[string][]byte) {
-	if !t.usesSimd {
+	dispatched := !t.opts.PureOnly && (t.opts.AsmOverrides != "" || len(t.directAsmSet) > 0)
+	if !t.usesSimd && !dispatched {
 		return
 	}
 	dir, pkg := "", t.opts.Package
@@ -82,18 +83,20 @@ func (t *translator) appendSimdHelperFiles(files map[string][]byte) {
 		}
 		return []byte(src)
 	}
+	files[dir+"cpufeat_arm64_darwin.go"] = goFile(cpufeatArm64DarwinSrc)
+	files[dir+"cpufeat_arm64_linux.go"] = goFile(cpufeatArm64LinuxSrc)
+	files[dir+"cpufeat_arm64_other.go"] = goFile(cpufeatArm64OtherSrc)
+	files[dir+"cpufeat_amd64.go"] = goFile(cpufeatAmd64Src)
+	files[dir+"cpufeat_amd64.s"] = asmFile(cpufeatAmd64AsmSrc)
+	if !t.usesSimd {
+		return
+	}
 	files[dir+"simd_scalar.go"] = goFile(simdScalarSrc)
 	files[dir+"simd_pair.go"] = goFile(simdPairSrc)
 	files[dir+"simd_fallback.go"] = goFile(simdFallbackSrc)
 	files[dir+"simd_asm_decls_arm64.go"] = goFile(simdAsmDeclsArm64Src)
 	files[dir+"simd_asm_decls_amd64.go"] = goFile(simdAsmDeclsAmd64Src)
 	files[dir+"simd_scalar_rest_arm64.go"] = goFile(simdScalarRestArm64Src)
-	files[dir+"simd_scalar_rest_amd64.go"] = goFile(simdScalarRestAmd64Src)
 	files[dir+"simd_asm_arm64.s"] = asmFile(simdAsmArm64Src)
 	files[dir+"simd_asm_amd64.s"] = asmFile(simdAsmAmd64Src)
-	files[dir+"cpufeat_arm64_darwin.go"] = goFile(cpufeatArm64DarwinSrc)
-	files[dir+"cpufeat_arm64_linux.go"] = goFile(cpufeatArm64LinuxSrc)
-	files[dir+"cpufeat_arm64_other.go"] = goFile(cpufeatArm64OtherSrc)
-	files[dir+"cpufeat_amd64.go"] = goFile(cpufeatAmd64Src)
-	files[dir+"cpufeat_amd64.s"] = asmFile(cpufeatAmd64AsmSrc)
 }

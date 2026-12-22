@@ -8,9 +8,9 @@ package transpile_test
 //
 //	translation with fusion  x  translation without fusion
 //	    x
-//	gcasm splices (GOAMD64=v2 / arm64)  x  pure Go fallback (GOAMD64=v1)
+//	gcasm splices, at each CPU level  x  pure Go bodies (PureOnly)
 //
-// The pure fallback executes the synthetic fused helpers' ordinary Go
+// The pure bodies execute the synthetic fused helpers' ordinary Go
 // bodies, making it an oracle that shares no code with the splice
 // synthesizers; the fusion-off translation shares no code with the
 // fusion passes at all. Any divergence between the configurations is a
@@ -19,9 +19,7 @@ package transpile_test
 import (
 	"bytes"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -81,18 +79,6 @@ func main() {
 		return dir
 	}
 
-	run := func(t *testing.T, dir string, env []string) string {
-		t.Helper()
-		cmd := exec.Command("go", "run", ".")
-		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), env...)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("go run %v: %v\n%s", env, err, out)
-		}
-		return strings.TrimSpace(string(out))
-	}
-
 	// Values verified against the wazero reference in the codegen
 	// fixture test; every configuration must reproduce them.
 	const want = "1646524174 2147451134 437725748 176 131342"
@@ -105,15 +91,9 @@ func main() {
 			name = "pure"
 		}
 		t.Run(name, func(t *testing.T) {
-			dir := build(t, pure)
-			envs := [][]string{nil}
-			if !pure && runtime.GOARCH == "amd64" {
-				// v2 executes the gcasm splices, v1 the pure fallback.
-				envs = [][]string{{"GOAMD64=v2"}, {"GOAMD64=v1"}}
-			}
-			for _, env := range envs {
-				if got := run(t, dir, env); got != want {
-					t.Errorf("env %v: got %q, want %q", env, got, want)
+			for level, out := range goRunAtCPULevels(t, build(t, pure)) {
+				if got := strings.TrimSpace(out); got != want {
+					t.Errorf("%s: got %q, want %q", level, got, want)
 				}
 			}
 		})

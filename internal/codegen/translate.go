@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/goccy/wasm2go/internal/asmhost"
 	"github.com/goccy/wasm2go/internal/codegen/sharedimage"
 	"github.com/goccy/wasm2go/internal/lower"
 	"github.com/goccy/wasm2go/internal/simdfuse"
@@ -180,8 +181,8 @@ type Options struct {
 	// classification) to this path.
 	PromotionReportPath string
 	// PureOnly emits the pure-Go backend only: function bodies are
-	// written without the `!amd64 && !arm64` build gate (so they compile
-	// on every GOARCH) and the caller (transpile.Translate) skips the
+	// written without a build constraint (so they compile on every
+	// host) and the caller (transpile.Translate) skips the
 	// gcasm asm bundle entirely. The result is ABIInternal everywhere —
 	// slower to compile / heavier on tooling for large modules, but the
 	// reference backend for benchmarking codegen quality without the
@@ -657,8 +658,8 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 
 	// Render the Go source into a buffer first so the asm-bundle
 	// post-process can split it into a shared file (written to w)
-	// and a fallback `<pkg>_pure.go` file (in Result.Files, gated
-	// !amd64 && !arm64).
+	// and a fallback `<pkg>_pure.go` file (in Result.Files, under
+	// pureFallbackTag).
 	var goBuf bytes.Buffer
 	if err := format.Node(&goBuf, t.fset, out); err != nil {
 		return Result{}, err
@@ -881,11 +882,11 @@ func (t *translator) emitSharedImage(pkg string) (map[string][]byte, error) {
 // Translate. It splits the Go source produced by the translator into
 // a shared file (Module struct, helpers, exports, ...) — written to
 // the caller's w — and a `<pkg>_pure.go` file holding the function
-// bodies under `//go:build !amd64 && !arm64`. The asm bundle goes
+// bodies for the hosts that build no assembly. The asm bundle goes
 // into Result.Files. On asm-target GOARCHs the pure file is dormant
 // and the asm bodies in `<pkg>/amd64.s` (and arm64.s) take over.
 func finalizeSinglePkgWithAsm(m *wasm.Module, opts Options, w io.Writer, goSrc []byte, sidecars map[string][]byte, auxFiles map[string][]byte) (Result, error) {
-	shared, fallbacks, err := splitForAsm(goSrc, opts.Package, pureFallbackTag(opts))
+	shared, fallbacks, err := splitForAsm(goSrc, opts.Package, pureFallbackTag(m, opts))
 	if err != nil {
 		return Result{}, fmt.Errorf("asm-bundle split: %w", err)
 	}
@@ -909,13 +910,11 @@ func finalizeSinglePkgWithAsm(m *wasm.Module, opts Options, w io.Writer, goSrc [
 // pureFallbackTag returns the `//go:build` directive for the pure
 // function-body files: the asm-dormancy gate normally, empty (compile
 // everywhere) in PureOnly mode where no asm bundle will exist.
-func pureFallbackTag(opts Options) string {
+func pureFallbackTag(m *wasm.Module, opts Options) string {
 	if opts.PureOnly {
 		return ""
 	}
-	// The asm bundle covers arm64 and amd64/v2 (its SIMD splices are
-	// SSE4.1); every other target — including GOAMD64=v1 — runs pure.
-	return "//go:build !arm64 && (!amd64 || !amd64.v2)"
+	return "//go:build " + asmhost.GoConstraint(m)
 }
 
 // emitSidecarDecls returns //go:embed var decls for each registered sidecar.

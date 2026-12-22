@@ -91,17 +91,22 @@ func runGoSnippet(t *testing.T, generated string, mainSrc string, sidecars ...ma
 }
 
 // pureGuardRe matches codegen's pure-Go fallback build constraint.
-var pureGuardRe = regexp.MustCompile(`(?m)^//go:build (!amd64 && !arm64|!arm64 && \(!amd64 \|\| !amd64\.v2\))\n`)
+var pureGuardRe = regexp.MustCompile(`(?m)^//go:build (!amd64 && !arm64|(!\(linux \|\| darwin\) \|\| )?!arm64 && !amd64)\n`)
 
 // stripPureGuard removes the pure fallback constraint (`//go:build !arm64 &&
-// (!amd64 || !amd64.v2)`, or the older `//go:build !amd64 && !arm64`) from
-// a generated file so codegen's pure-Go function bodies compile and run on
-// the amd64/arm64 test host. In production the gcasm backend supplies the
+// !amd64`, or the older `//go:build !amd64 && !arm64`) from the generated
+// file name so codegen's pure-Go function bodies compile and run on the
+// amd64/arm64 test host. In production the gcasm backend supplies the
 // per-arch asm for those GOARCHs (see transpile.Translate); codegen alone
 // now emits only the pure bodies, so these codegen tests — which exercise
 // that output directly and cannot import transpile (import cycle) — must
-// activate the pure path on the host. No-op on files without the guard.
-func stripPureGuard(data []byte) []byte {
+// activate the pure path on the host. No-op on files without the guard, and
+// on the SIMD helpers' fallback, whose amd64 and arm64 versions codegen
+// emits itself.
+func stripPureGuard(name string, data []byte) []byte {
+	if filepath.Base(name) == "simd_fallback.go" {
+		return data
+	}
 	return pureGuardRe.ReplaceAll(data, nil)
 }
 
@@ -128,7 +133,7 @@ func runGoSnippetWithAux(t *testing.T, generated, mainSrc string, sidecars []map
 			if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(p, stripPureGuard(data), 0644); err != nil {
+			if err := os.WriteFile(p, stripPureGuard(p, data), 0644); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -138,7 +143,7 @@ func runGoSnippetWithAux(t *testing.T, generated, mainSrc string, sidecars []map
 		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(p, stripPureGuard(data), 0644); err != nil {
+		if err := os.WriteFile(p, stripPureGuard(p, data), 0644); err != nil {
 			t.Fatal(err)
 		}
 	}
