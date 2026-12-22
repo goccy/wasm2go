@@ -883,7 +883,8 @@ func adoptLinearMemory(m *Module, minBytes, capBytes uint64) ([]byte, error) {
 	}
 	if reserve != nil {
 		m.memReserve = reserve
-		m.threads.memCleanup = runtime.AddCleanup(m.threads, releaseLinearMemory, reserve)
+		c := runtime.AddCleanup(m.threads, releaseLinearMemory, reserve)
+		m.threads.memCleanup = &c
 	}
 	return mem, nil
 }
@@ -902,11 +903,11 @@ func releaseMemory(m *Module) {
 	// Only the instance that made the reservation gives it back: an agent
 	// joined to it (JoinAgent) shares its pool, cleanup included, but was
 	// handed the memory (no memReserve of its own).
-	if c == (runtime.Cleanup{}) || m.memReserve == nil {
+	if c == nil || m.memReserve == nil {
 		return
 	}
 	c.Stop()
-	m.threads.memCleanup = runtime.Cleanup{}
+	m.threads.memCleanup = nil
 	reserve := m.memReserve
 	m.memory, m.memReserve, m.M = nil, nil, nil
 	m.memSize.Store(0)
@@ -1393,7 +1394,7 @@ func freshPagesMin() int { return 1 << 20 }
 // written: the other agents use its pages while they would be replaced.
 func fillZero(m *Module, b []byte) {
 	if len(b) >= freshPagesMin() && !m.memShared && m.threads != nil &&
-		m.threads.memCleanup != (runtime.Cleanup{}) && zeroLinearPages(b) {
+		m.threads.memCleanup != nil && zeroLinearPages(b) {
 		return
 	}
 	clear(b)
@@ -2850,8 +2851,9 @@ type threadPool struct {
 	// instance's memory once neither the Module nor an agent copy of it is
 	// reachable (adoptLinearMemory); releaseMemory stops it when it gives
 	// the reservation back first, so that it cannot unmap a later mapping
-	// at the same address. Zero when the runtime made no reservation.
-	memCleanup runtime.Cleanup
+	// at the same address. Nil when the runtime made no reservation, or
+	// once it has been given back.
+	memCleanup *runtime.Cleanup
 }
 
 // stop ends the waits of the agents on the memory once the instance has
