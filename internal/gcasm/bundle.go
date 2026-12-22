@@ -705,7 +705,6 @@ func buildPkg(
 	// emission).
 	goForwards := map[string]string{} // localWrap → remote qualified
 	goForwardSig := map[string]goSigB{}
-	helperForwards := map[string]string{} // remote qualified helper → localWrap
 	stdlibUsed := map[string]bool{}
 
 	fallbackNames := map[string]bool{}
@@ -757,13 +756,14 @@ func buildPkg(
 	// than the helper's package and name (the decls file pairs each with
 	// its helper through a linkname).
 	helperForward := func(sym string, sig goSigB) string {
-		wrap, seen := helperForwards[sym]
-		if !seen {
-			wrap = "gcasmH" + strconv.Itoa(len(helperForwards))
-			helperForwards[sym] = wrap
-			goForwards[wrap] = sym
-			goForwardSig[wrap] = sig
+		for wrap, remote := range goForwards {
+			if remote == sym {
+				return wrap
+			}
 		}
+		wrap := "gcasmH" + strconv.Itoa(len(goForwards))
+		goForwards[wrap] = sym
+		goForwardSig[wrap] = sig
 		return wrap
 	}
 	calleeSig := func(sym string) ([]ArgKind, bool, ArgKind, string, bool) {
