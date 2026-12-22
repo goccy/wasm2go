@@ -1102,9 +1102,9 @@ func newBranchLabels(sortedTargets []int) branchLabels {
 // characters made of a lower-case letter followed by lower-case letters and
 // digits: a0, ..., zz, a00, .... The assembler's register names, mnemonics
 // and the macros of textflag.h and funcdata.h are upper case but for the
-// one-letter register g, and the transforms' other labels (gcasmmemoob,
-// jtN_N, ...) are longer than any body's count of targets needs or hold an
-// underscore, so no such name means anything else.
+// one-letter register g, and the transforms' other labels are upper case
+// (memTrapLabel), longer than any body's count of targets needs, or hold an
+// underscore (jtN_N), so no such name means anything else.
 func branchLabelName(i int) string {
 	const rest = "0123456789abcdefghijklmnopqrstuvwxyz"
 	width, count := 2, 26*len(rest)
