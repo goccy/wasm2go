@@ -46,7 +46,7 @@ type DirectAsmFn struct {
 // from asmgen's same-package CALL spelling yet, and a body that
 // emits but fails to link would break the build instead of falling
 // back.
-func emitDirectAsmBody(mod *wasm.Module, name string, df DirectAsmFn, archName string, cfg Config, modOffs *ModuleOffsets, pool *ConstPool, importPath, rel string, calleeSig calleeResolver, fnOwner map[string]string, stats *BuildStats) (string, bool) {
+func emitDirectAsmBody(mod *wasm.Module, name string, df DirectAsmFn, archName string, cfg Config, modOffs *ModuleOffsets, pool *ConstPool, macros asmMacros, importPath, rel string, calleeSig calleeResolver, fnOwner map[string]string, stats *BuildStats) (string, bool) {
 	if len(mod.MemorySpace()) > 0 && (modOffs == nil || modOffs.M != asmgen.ModuleMOffset) {
 		fmt.Fprintf(os.Stderr, "wasm2go: direct-asm (%s): %s falls back: Module layout unverified (probe %v)\n",
 			archName, name, modOffs)
@@ -56,7 +56,7 @@ func emitDirectAsmBody(mod *wasm.Module, name string, df DirectAsmFn, archName s
 	// The memory64 bounds trap is the decls file's, which every
 	// package of the bundle has; the bound is memSize, at the probed
 	// offset.
-	opts := asmgen.FuncOptions{Module: mod, ForbidCalls: true, BoundsTrapSymbol: "·gcasmTrapMemoryOOB"}
+	opts := asmgen.FuncOptions{Module: mod, ForbidCalls: true, BoundsTrapSymbol: trapMemoryOOB.callName(macros)}
 	if modOffs != nil {
 		opts.MemSizeOffset = modOffs.MemSize
 	}

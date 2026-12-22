@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/goccy/wasm2go/internal/simdfuse"
@@ -56,6 +57,11 @@ type TransformOptions struct {
 	// into the same package's arch-tagged Go file (the generated init
 	// fills the tables). nil ⇒ the legacy O(log n) compare tree.
 	JT *JTTable
+	// Macros, when non-nil, collects the macros the body names trap
+	// helpers, type descriptor vars and runtime feature variables by
+	// (see asmMacros); the caller defines them at the top of the .s
+	// file. nil spells every symbol out.
+	Macros asmMacros
 	// SpliceStats, when non-nil, counts SIMD helper calls that were
 	// spliced inline vs left as marshalled calls (table gaps). Purely
 	// observability — the build summary reports the ratio.
@@ -105,6 +111,13 @@ func (tt *TypeTable) add(typ string) int {
 	tt.index[typ] = i
 	tt.Names = append(tt.Names, typ)
 	return i
+}
+
+// typeVarName returns how an operand names the package var gcasmTypeN
+// holding the descriptor of typ (opts.Types must be non-nil).
+func (o *TransformOptions) typeVarName(typ string) string {
+	i := strconv.Itoa(o.Types.add(typ))
+	return o.Macros.name("Ty"+i, "·gcasmType"+i)
 }
 
 // ConstPool accumulates float constants for one output .s file.
@@ -280,19 +293,19 @@ func respellCrossSym(sym string) string {
 // unreachable — but they must assemble, and asm references only
 // resolve against ABI0 symbols, which runtime's Go panic entries
 // don't provide.
-var runtimeCallRewrites = map[string]string{
-	"runtime.panicdivide":   "·gcasmTrapDivZero",
-	"runtime.panicoverflow": "·gcasmTrapOverflow",
-	"runtime.panicshift":    "·gcasmTrapUnreachable",
+var runtimeCallRewrites = map[string]gcasmTrap{
+	"runtime.panicdivide":   trapDivZero,
+	"runtime.panicoverflow": trapOverflow,
+	"runtime.panicshift":    trapUnreachable,
 	// Reachable traps carrying ABIInternal register arguments the
 	// transform cannot marshal: the argument detail (index/length,
 	// concrete types) is dropped, the never-returning panic is kept.
 	// Both target helpers live in the generated gcasm decls file.
-	"runtime.panicIndex":    "·gcasmTrapBounds",
-	"runtime.panicIndexU":   "·gcasmTrapBounds",
-	"runtime.panicBounds":   "·gcasmTrapBounds",
-	"runtime.panicdottypeE": "·gcasmTrapIndirectSig",
-	"runtime.panicdottypeI": "·gcasmTrapIndirectSig",
+	"runtime.panicIndex":    trapBounds,
+	"runtime.panicIndexU":   trapBounds,
+	"runtime.panicBounds":   trapBounds,
+	"runtime.panicdottypeE": trapIndirectSig,
+	"runtime.panicdottypeI": trapIndirectSig,
 }
 
 // runtimeAsmCallees are runtime entry points that are legitimately
@@ -957,8 +970,8 @@ func Transform(fn *Fn, opts TransformOptions) (string, error) {
 			// helpers. Anything not on the map is a silent ABI
 			// mismatch waiting to happen — fail the transform.
 			if strings.HasPrefix(m[1], "runtime.") {
-				if repl, ok := runtimeCallRewrites[m[1]]; ok {
-					txt = "CALL\t" + repl + "(SB)"
+				if trap, ok := runtimeCallRewrites[m[1]]; ok {
+					txt = "CALL\t" + trap.callName(opts.Macros) + "(SB)"
 				} else if runtimeAsmCallees[m[1]] {
 					txt = runtimeRe.ReplaceAllString(txt, "runtime·$1(SB)")
 				} else {
@@ -978,7 +991,7 @@ func Transform(fn *Fn, opts TransformOptions) (string, error) {
 			if opts.Types == nil {
 				return "", fmt.Errorf("type reference %q at +%d with no TypeTable", m[1], in.Off)
 			}
-			txt = fmt.Sprintf("MOVQ\t·gcasmType%d(SB), %s", opts.Types.add(m[1]), m[2])
+			txt = fmt.Sprintf("MOVQ\t%s(SB), %s", opts.typeVarName(m[1]), m[2])
 		} else if strings.Contains(txt, "type:") {
 			return "", fmt.Errorf("unhandled type-descriptor operand %q at +%d", txt, in.Off)
 		}
@@ -998,10 +1011,12 @@ func Transform(fn *Fn, opts TransformOptions) (string, error) {
 			return "·" + pool.add(sub[1], sub[2]) + "(SB)"
 		})
 		// runtime DATA operands (CPU feature gates like
-		// runtime.x86HasSSE41): plain dot-rewrite, no ABI concerns
-		// for data symbols. runtime CALLs never reach here — they
+		// runtime.x86HasSSE41): dot-rewrite (or the variable's macro),
+		// no ABI concerns for data symbols. runtime CALLs never reach here — they
 		// were rewritten or rejected above.
-		txt = runtimeRe.ReplaceAllString(txt, "runtime·$1(SB)")
+		txt = runtimeRe.ReplaceAllStringFunc(txt, func(s string) string {
+			return runtimeDataName(opts.Macros, runtimeRe.FindStringSubmatch(s)[1]) + "(SB)"
+		})
 		// Remaining in-package symbol operands (globals, rodata): the
 		// captured spelling embeds the import path, whose '/' the
 		// assembler cannot lex — collapse to the package-local ·name.
@@ -1065,7 +1080,7 @@ func Transform(fn *Fn, opts TransformOptions) (string, error) {
 	}
 	if memTrap {
 		// The stub of the out-of-bounds traps (memtrap.go), likewise.
-		fmt.Fprintf(&b, "%s:\n\tCALL ·gcasmTrapMemoryOOB(SB)\n\tRET\n", memTrapLabel)
+		fmt.Fprintf(&b, "%s:\n\tCALL %s(SB)\n\tRET\n", memTrapLabel, trapMemoryOOB.callName(opts.Macros))
 	}
 	// No raw SP arithmetic may survive: a missed prologue/epilogue
 	// variant corrupts SP (and marks the function SPWRITE, which the

@@ -58,7 +58,8 @@ func TestCrossChunkDirectCalls(t *testing.T) {
 	var direct, wrappers int
 	for name, data := range files {
 		if strings.HasSuffix(name, ".s") {
-			direct += strings.Count(string(data), "CALL github·com∕gentest∕pkg")
+			s, _ := expandAsmMacros(string(data))
+			direct += strings.Count(s, "CALL github·com∕gentest∕pkg")
 		}
 		if strings.HasSuffix(name, ".go") {
 			wrappers += strings.Count(string(data), "func gcasmFwdFn")
@@ -173,7 +174,7 @@ func TestCrossChunkDirectAsmCallSymbols(t *testing.T) {
 		if !strings.HasSuffix(name, ".s") {
 			continue
 		}
-		s := string(data)
+		s, _ := expandAsmMacros(string(data))
 		// A spelled remote symbol re-wrapped as current-package-local
 		// can never link; it must not appear anywhere in the bundle.
 		if strings.Contains(s, "·github·com") {

@@ -450,8 +450,8 @@ func TransformARM64(fn *Fn, opts TransformOptions) (string, error) {
 				continue
 			}
 			if strings.HasPrefix(m[1], "runtime.") {
-				if repl, ok := runtimeCallRewrites[m[1]]; ok {
-					txt = "CALL\t" + repl + "(SB)"
+				if trap, ok := runtimeCallRewrites[m[1]]; ok {
+					txt = "CALL\t" + trap.callName(opts.Macros) + "(SB)"
 				} else if runtimeAsmCallees[m[1]] {
 					txt = a64RuntimeRe.ReplaceAllString(txt, "runtime·$1(SB)")
 				} else {
@@ -477,7 +477,7 @@ func TransformARM64(fn *Fn, opts TransformOptions) (string, error) {
 			if opts.Types == nil {
 				return "", fmt.Errorf("type reference %q at +%d with no TypeTable", m[1], in.Off)
 			}
-			txt = fmt.Sprintf("MOVD\t·gcasmType%d(SB), %s", opts.Types.add(m[1]), m[2])
+			txt = fmt.Sprintf("MOVD\t%s(SB), %s", opts.typeVarName(m[1]), m[2])
 		}
 		// Float constants.
 		txt = a64FconstRe.ReplaceAllStringFunc(txt, func(m string) string {
@@ -485,7 +485,9 @@ func TransformARM64(fn *Fn, opts TransformOptions) (string, error) {
 			return "·" + pool.add(sub[1], sub[2]) + "(SB)"
 		})
 		// runtime data operands.
-		txt = a64RuntimeRe.ReplaceAllString(txt, "runtime·$1(SB)")
+		txt = a64RuntimeRe.ReplaceAllStringFunc(txt, func(s string) string {
+			return runtimeDataName(opts.Macros, a64RuntimeRe.FindStringSubmatch(s)[1]) + "(SB)"
+		})
 		// In-package symbol operands.
 		txt = pkgSymRe.ReplaceAllString(txt, "·$1$2")
 		if strings.HasPrefix(txt, "RET") && opts.HasResult {
@@ -505,7 +507,7 @@ func TransformARM64(fn *Fn, opts TransformOptions) (string, error) {
 	}
 	if memTrap {
 		// The stub of the out-of-bounds traps (memtrap.go), likewise.
-		fmt.Fprintf(&b, "%s:\n\tCALL ·gcasmTrapMemoryOOB(SB)\n\tRET\n", memTrapLabel)
+		fmt.Fprintf(&b, "%s:\n\tCALL %s(SB)\n\tRET\n", memTrapLabel, trapMemoryOOB.callName(opts.Macros))
 	}
 	if ownPool && len(pool.names) > 0 {
 		b.WriteString("\n")

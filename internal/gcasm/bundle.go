@@ -730,15 +730,38 @@ func buildPkg(
 	pool := &ConstPool{}
 	types := &TypeTable{}
 	jt := &JTTable{}
+	// asmB holds the file's text after its header, which is written
+	// last: the header defines the macros the text uses (see asmMacros).
 	var asmB strings.Builder
-	// The build tag pins GOARCH explicitly: the bundle uses bare
-	// arch filenames (amd64.s/arm64.s), which — having no prefix
-	// before the arch — get NO implicit GOARCH constraint from the
-	// name (Go 1.4+ only auto-tags files with a non-empty prefix).
-	// This is exactly the header the own-asm backend emitted, and
-	// matches the plain `//go:build <arch>` tag on the decls and
-	// keepalive files below.
-	asmB.WriteString("//go:build " + arch.buildTag + "\n\n#include \"textflag.h\"\n#include \"funcdata.h\"\n\n")
+	// The macros of this file. A package holding a body its module's
+	// project supplies (an assembly override) has none: such a body may
+	// use any name, which a macro defined above it would replace.
+	macros := asmMacros{}
+	// overrideOf returns the assembly override of the function name
+	// for this architecture, or nil.
+	overrideOf := func(name string) *AsmOverride {
+		if ov := ovr[name]; ov != nil && modOffs != nil && len(ov.Bodies[arch.name]) > 0 {
+			return ov
+		}
+		return nil
+	}
+	// callRefs counts, per callee, the CALLs of this package's captured
+	// listings, which become the CALLs of its asm: what decides whether
+	// naming a callee by a macro shortens the file (macroPays). A body
+	// emitted twice (a feature-gated twin) or not at all (a fallback)
+	// makes the count differ from the file's; the file then is a few
+	// bytes longer than it could be, and assembles the same.
+	callRefs := map[string]int{}
+	for _, f := range pfns {
+		if overrideOf(f.Name[strings.LastIndex(f.Name, ".")+1:]) != nil {
+			macros = nil
+		}
+		for _, in := range f.Insns {
+			if m := callRe.FindStringSubmatch(in.Text); m != nil {
+				callRefs[m[1]]++
+			}
+		}
+	}
 	// decls are the declarations of the package's decls file, in order.
 	var decls []declPart
 	declFunc := func(name, sig string) {
@@ -754,17 +777,31 @@ func buildPkg(
 	// it on first use. The wrappers are numbered in the order of their
 	// first use: every call site spells the name, and a number is shorter
 	// than the helper's package and name (the decls file pairs each with
-	// its helper through a linkname).
+	// its helper through a linkname). The asm names wrapper gcasmH<n> by
+	// the macro Hp<n> where that pays (see asmMacros); helperForward
+	// returns n, the wrapper's number.
+	helperNums := map[string]string{} // helper → its wrapper's number
 	helperForward := func(sym string, sig goSigB) string {
-		for wrap, remote := range goForwards {
-			if remote == sym {
-				return wrap
-			}
+		if n, ok := helperNums[sym]; ok {
+			return n
 		}
-		wrap := "gcasmH" + strconv.Itoa(len(goForwards))
-		goForwards[wrap] = sym
-		goForwardSig[wrap] = sig
-		return wrap
+		n := strconv.Itoa(len(goForwards))
+		helperNums[sym] = n
+		goForwards["gcasmH"+n] = sym
+		goForwardSig["gcasmH"+n] = sig
+		return n
+	}
+	// remoteName returns how the asm names function name, of index idx,
+	// of the package at path pkg (one plan 9 can spell), when the file
+	// references it refs times: by the macro Fn<idx> where that pays, or
+	// spelled out. Two packages never both define a function of one
+	// index, so the macro stands for one symbol.
+	remoteName := func(pkg, name, idx string, refs int) string {
+		sym := asmSpellPath(pkg) + "·" + name
+		if !macroPays(refs, "Fn"+idx, sym) {
+			return sym
+		}
+		return macros.name("Fn"+idx, sym)
 	}
 	calleeSig := func(sym string) ([]ArgKind, bool, ArgKind, string, bool) {
 		if std, ok := stdlibWrapperTable[sym]; ok {
@@ -803,7 +840,7 @@ func buildPkg(
 			// Go-wrapper hop.
 			if fnOwner[cname] == cpkg && asmgen.Plan9AsmPathSafe(cpkg) {
 				spelledRemote[sym] = true
-				return params, hasRes, res, asmSpellPath(cpkg) + "·" + cname, true
+				return params, hasRes, res, remoteName(cpkg, cname, m[1], callRefs[sym]), true
 			}
 			wrap := "gcasmFwd" + cname
 			goForwards[wrap] = sym
@@ -819,7 +856,12 @@ func buildPkg(
 		if cpkg == selfPath {
 			return hs.params, hs.hasRes, hs.res, "·" + cname, true
 		}
-		return hs.params, hs.hasRes, hs.res, "·" + helperForward(sym, hs), true
+		n := helperForward(sym, hs)
+		wrap := "·gcasmH" + n
+		if macroPays(callRefs[sym], "Hp"+n, wrap) {
+			wrap = macros.name("Hp"+n, wrap)
+		}
+		return hs.params, hs.hasRes, hs.res, wrap, true
 	}
 
 	sort.Slice(pfns, func(i, j int) bool { return pfns[i].Name < pfns[j].Name })
@@ -884,7 +926,7 @@ func buildPkg(
 		// Emission shares this package's ConstPool so spliced bodies'
 		// constants intern alongside the transform's.
 		if df, isDirect := directSSA[name]; isDirect {
-			if dab, ok := emitDirectAsmBody(mod, name, df, arch.name, cfg, modOffs, pool, importPath, rel, calleeSig, fnOwner, stats); ok {
+			if dab, ok := emitDirectAsmBody(mod, name, df, arch.name, cfg, modOffs, pool, macros, importPath, rel, calleeSig, fnOwner, stats); ok {
 				asmB.WriteString(dab)
 				asmB.WriteString("\n")
 				stats.DirectAsm++
@@ -905,6 +947,7 @@ func buildPkg(
 			Consts:      pool,
 			Types:       types,
 			JT:          jt,
+			Macros:      macros,
 			SpliceStats: &splices,
 			ModOffsets:  modOffs,
 			FusedSimd:   fused,
@@ -935,8 +978,8 @@ func buildPkg(
 		// A assembly override rides the same split: the override bodies
 		// become the feature-selected symbols and the lowered body,
 		// transformed with PortableSIMD, stays as the baseline twin.
-		ov, isOverride := ovr[name]
-		isOverride = isOverride && modOffs != nil && len(ov.Bodies[arch.name]) > 0
+		ov := overrideOf(name)
+		isOverride := ov != nil
 		if isOverride && strings.Contains(body, arch.jtMarker) {
 			return nil, nil, fmt.Errorf("transform %s: assembly override %s: the lowered body carries a jump table, which the override split does not support", f.Name, ov.Export)
 		}
@@ -960,6 +1003,7 @@ func buildPkg(
 				Consts:       pool,
 				Types:        types,
 				JT:           jt,
+				Macros:       macros,
 				SpliceStats:  &splices,
 				ModOffsets:   modOffs,
 				FusedSimd:    fused,
@@ -986,7 +1030,7 @@ func buildPkg(
 					if !found || !hs.ok {
 						return nil, nil, fmt.Errorf("transform %s: assembly override %s: no signature for base.Wasm_trap_simd_oob", f.Name, ov.Export)
 					}
-					trapSym = helperForward(importPath+"/base.Wasm_trap_simd_oob", hs)
+					trapSym = "gcasmH" + helperForward(importPath+"/base.Wasm_trap_simd_oob", hs)
 				}
 				var levels [][2]string
 				baseSym := portSym
@@ -1210,7 +1254,8 @@ func buildPkg(
 			if err != nil {
 				return nil, nil, err
 			}
-			target := asmSpellPath(remoteTramp[n]) + "·" + n
+			// The JMP is one more reference than the bodies' CALLs.
+			target := remoteName(remoteTramp[n], n, fm[1], callRefs[remoteTramp[n]+"."+n]+1)
 			spelledRemote[remoteTramp[n]+"."+n] = true
 			fmt.Fprintf(&asmB, "TEXT ·%s(SB), NOSPLIT, $0-%d\n\tJMP %s(SB)\n\n", n, abi0ArgBytes(mod.FuncTypeOf(uint32(idx))), target)
 		}
@@ -1286,8 +1331,9 @@ func buildPkg(
 	// the pure trap helpers. gcasmTrapMemoryOOB, the direct-asm memory64
 	// access trap, panics with the helpers' out-of-bounds trap value
 	// itself, through wasm_trap_memory_oob (base's Wasm_trap_memory_oob
-	// in multi-package output).
-	var decl strings.Builder
+	// in multi-package output). Only the asm calls them, through their
+	// macros: a package declares those its asm calls, or every one when
+	// its asm has no macros to tell.
 	trapOOB := "wasm_trap_memory_oob"
 	switch {
 	case rel == "base":
@@ -1295,32 +1341,22 @@ func buildPkg(
 	case multi:
 		trapOOB = "base.Wasm_trap_memory_oob"
 	}
-	fmt.Fprintf(&decl, "//go:noinline\nfunc gcasmTrapMemoryOOB() { %s() }\n\n", trapOOB)
-	decl.WriteString(`//go:noinline
-func gcasmTrapBounds() { panic("wasm: out of bounds access") }
-
-//go:noinline
-func gcasmTrapIndirectSig() { panic("wasm: indirect call type mismatch") }
-
-//go:noinline
-func gcasmTrapDivZero() { panic("wasm: integer divide by zero") }
-
-//go:noinline
-func gcasmTrapOverflow() { panic("wasm: integer overflow") }
-
-//go:noinline
-func gcasmTrapUnreachable() { panic("wasm: unreachable") }
-
-var (
-	_ = gcasmTrapMemoryOOB
-	_ = gcasmTrapBounds
-	_ = gcasmTrapIndirectSig
-	_ = gcasmTrapDivZero
-	_ = gcasmTrapOverflow
-	_ = gcasmTrapUnreachable
-)
-`)
-	decls = append(decls, declPart{key: "gcasmTrap", text: decl.String()})
+	for _, tr := range []struct {
+		trap gcasmTrap
+		body string
+	}{
+		{trapMemoryOOB, trapOOB + "()"},
+		{trapBounds, `panic("wasm: out of bounds access")`},
+		{trapIndirectSig, `panic("wasm: indirect call type mismatch")`},
+		{trapDivZero, `panic("wasm: integer divide by zero")`},
+		{trapOverflow, `panic("wasm: integer overflow")`},
+		{trapUnreachable, `panic("wasm: unreachable")`},
+	} {
+		if _, called := macros[tr.trap.macro]; macros != nil && !called {
+			continue
+		}
+		decls = append(decls, declPart{key: tr.trap.fn, text: fmt.Sprintf("//go:noinline\nfunc %s() { %s }\n\nvar _ = %s\n\n", tr.trap.fn, tr.body, tr.trap.fn)})
+	}
 
 	// Remote fns referenced from the fallback bodies (extracted above):
 	// a bare local decl per trampoline (the asm above implements it),
@@ -1394,8 +1430,16 @@ var (
 	if rel != "" {
 		prefix = rel + "/"
 	}
+	// The build tag pins GOARCH explicitly: the bundle uses bare
+	// arch filenames (amd64.s/arm64.s), which — having no prefix
+	// before the arch — get NO implicit GOARCH constraint from the
+	// name (Go 1.4+ only auto-tags files with a non-empty prefix).
+	// This is exactly the header the own-asm backend emitted, and
+	// matches the plain `//go:build <arch>` tag on the decls and
+	// keepalive files below. The macros follow the includes.
+	head := "//go:build " + arch.buildTag + "\n\n#include \"textflag.h\"\n#include \"funcdata.h\"\n\n" + macros.defines()
 	files := map[string][]byte{
-		prefix + arch.name + ".s": []byte(compactAsm(asmB.String())),
+		prefix + arch.name + ".s": []byte(compactAsm(head + asmB.String())),
 	}
 	pd := &pkgDecls{pkgName: pkgNameOf(rel, pure), parts: decls}
 	if multi && rel != "base" {
