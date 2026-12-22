@@ -30,8 +30,12 @@ import (
 //
 //   - Each distinct dispatch target gets a STUB right after the
 //     dispatch: a signature marker and a direct jump to the target's
-//     label. Entries hold the stubs' ABSOLUTE addresses — computed and
-//     written at init, never baked, so PIE/relocation is a non-issue.
+//     label. Entries hold ABSOLUTE addresses — computed and written at
+//     init, never baked, so PIE/relocation is a non-issue: where the
+//     stub's jump goes, or, should the assembler have left that out,
+//     what follows the signature. No dispatch runs the stub itself: an
+//     interpreter's loop dispatches for every guest instruction, and the
+//     marker and the second jump made one up to a tenth slower.
 //
 //   - Stub addresses cannot be known at generation time (the consumer's
 //     assembler picks final encodings), so the table is FILLED AT INIT:
@@ -257,7 +261,7 @@ func (jt *JTTable) EmitGo(arch string) string {
 }
 
 // jtScannerGoAMD64 locates each stub by its 14-byte double-NOP
-// signature and writes the stubs' absolute addresses.
+// signature and writes the absolute addresses of their targets.
 const jtScannerGoAMD64 = `type gcasmJTSpec struct {
 	tab     []uint64
 	entries []uint16
@@ -291,17 +295,27 @@ func gcasmJTInit(pc unsafe.Pointer, specs []gcasmJTSpec) {
 			continue
 		}
 		if _, dup := found[uint64(sig)]; !dup {
-			found[uint64(sig)] = unsafe.Add(pc, off)
+			// The stub is entered past its signature, and past the jump
+			// that follows: the table then leads straight to the target.
+			at := off + 14
+			switch *(*byte)(unsafe.Add(pc, at)) {
+			case 0xEB:
+				at += 2 + int(*(*int8)(unsafe.Add(pc, at+1)))
+			case 0xE9:
+				d := (*[4]byte)(unsafe.Add(pc, at+1))
+				at += 5 + int(int32(uint32(d[0])|uint32(d[1])<<8|uint32(d[2])<<16|uint32(d[3])<<24))
+			}
+			found[uint64(sig)] = unsafe.Add(pc, at)
 			n++
 		}
 	}
 	for _, s := range specs {
 		for k, ti := range s.entries {
-			stub, ok := found[s.sigs[ti]]
+			target, ok := found[s.sigs[ti]]
 			if !ok {
 				panic("gcasm: jump-table signature missing")
 			}
-			s.tab[k] = uint64(uintptr(stub))
+			s.tab[k] = uint64(uintptr(target))
 		}
 	}
 }
@@ -340,7 +354,13 @@ func gcasmJTInit(pc unsafe.Pointer, specs []gcasmJTSpec) {
 			continue
 		}
 		if _, dup := found[sig]; !dup {
-			found[sig] = unsafe.Add(pc, off)
+			// The stub is entered past its signature, and past the branch
+			// that follows: the table then leads straight to the target.
+			at := off + 12
+			if b := *(*uint32)(unsafe.Add(pc, at)); b>>26 == 0b000101 {
+				at += int(int32(b<<6) >> 4)
+			}
+			found[sig] = unsafe.Add(pc, at)
 			n++
 		}
 	}
