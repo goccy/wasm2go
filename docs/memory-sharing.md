@@ -46,6 +46,29 @@ copy-on-write: the duplicate is a private mapping of the parent's
 image, and only the pages the parent has written are copied. Elsewhere
 the duplicate is a copy.
 
+## Several instances on one shared memory
+
+A module whose memory is shared (the threads proposal) can run as several
+instances of the module on that one memory, each on a goroutine of its
+own and each with its own globals and tables: one instance per CPU of a
+guest built for that, for example. The host makes the first instance, and
+each other one with `NewWithMemory`, given the first's memory and its
+size, and joins it to the first:
+
+| API | Does |
+|---|---|
+| `JoinAgent(m, agent)` | makes `agent` one more agent of `m`'s instance: they share the memory's size and its wait queue, so the `memory.atomic.notify` of either ends the other's `memory.atomic.wait`, and their atomic operations take their locked forms |
+| `WaitNotify(m, addr)` | parks a wait of the host's on `addr`, which an agent's `memory.atomic.notify` (or `Notify`) ends, so that the host can wait for the agents together with events of its own |
+| `Notify(m, addr, count)` | ends up to `count` waits on `addr`, the agents' and the host's |
+| `EndAgents(m, end)` | ends every wait on the memory, the agents' (which panic with `end`, for the host to recover where it runs them) and the host's, as the instance's end does |
+
+The host runs the joined instances and waits for them itself
+(`ThreadsWait` counts only the threads of `wasi_thread_spawn`). The joined
+instances use the first instance's WASI host, and only the first gives the
+memory back (`ReleaseMemory`). `NewWithMemory` runs a joined instance's start
+function before `JoinAgent` joins it, so the memory must be initialized by
+then.
+
 ## Platforms
 
 | Platform | Images | Forks |

@@ -899,7 +899,10 @@ func adoptLinearMemory(m *Module, minBytes, capBytes uint64) ([]byte, error) {
 // again, so the reservation is m.memReserve.
 func releaseMemory(m *Module) {
 	c := m.threads.memCleanup
-	if c == (runtime.Cleanup{}) {
+	// Only the instance that made the reservation gives it back: an agent
+	// joined to it (JoinAgent) shares its pool, cleanup included, but was
+	// handed the memory (no memReserve of its own).
+	if c == (runtime.Cleanup{}) || m.memReserve == nil {
 		return
 	}
 	c.Stop()
@@ -1513,12 +1516,15 @@ func atomicPtr64At(m *Module, ea uint64) *uint64 {
 }
 
 // atomicsContended reports whether more than the main agent can touch the
-// memory — i.e. at least one wasi thread has been spawned. Until that happens
-// the engine's own atomic ops (interrupt-flag reads, GC bookkeeping) have no
-// peer to race, so store/RMW helpers take an ordinary read-modify-write
-// instead of a LOCKed one. The 0->1 transition happens inside threadSpawn on
-// the sole agent, and the `go` statement that starts the child publishes
-// every prior non-atomic write to it, so the fast path is race-free.
+// memory: a wasi thread has been spawned, or the host has joined an instance
+// of its own to m's (JoinAgent, which takes a thread ID for it). Until that
+// happens the engine's own atomic ops (interrupt-flag reads, GC bookkeeping)
+// have no peer to race, so store/RMW helpers take an ordinary
+// read-modify-write instead of a LOCKed one. The 0->1 transition happens on
+// the sole agent (inside threadSpawn, or in the JoinAgent the host makes
+// before the joined instance runs), and the `go` statement that starts the
+// other agent publishes every prior non-atomic write to it, so the fast path
+// is race-free.
 func atomicsContended(m *Module) bool {
 	return m.threads != nil && m.threads.nextTID.Load() != 0
 }
@@ -3002,6 +3008,114 @@ func threadSpawn_m64(m *Module, arg int64) int32 {
 //
 //go:noinline
 func ThreadsWait(m *Module) { m.threads.wg.Wait() }
+
+// ----- Agents the host runs --------------------------------------------------
+//
+// A host may run more than one instance of a module on one shared memory, each
+// on a goroutine of its own, as the agents of one program: an instance per CPU
+// of a guest whose code was built for that, each with its own globals and
+// tables. JoinAgent makes such instances one program's agents, WaitNotify and
+// Notify let the host take part in their memory.atomic.wait and notify, and
+// EndAgents ends their waits when the host stops them.
+
+// JoinAgent makes agent, an instance of m's module that the host made on m's
+// shared memory (NewWithMemory, given m's memory and its size), one more agent
+// of m's instance: they share the memory's size, its lock and its wait queue,
+// so that the memory.atomic.notify of either ends the other's
+// memory.atomic.wait, and the atomic operations of both take their locked
+// forms from then on. agent keeps its own globals, tables and step budget; it
+// takes a thread ID, which nothing names. Call it before agent runs, from the
+// goroutine of an agent of m's instance or while none runs. NewWithMemory has
+// run agent's start function by then, on agent alone: a start function that
+// waits for another agent (one that initializes the memory while another
+// instance does) must find the memory initialized. agent must have the imports
+// m has (the same WASI host): what an agent tells its WASI host goes to the
+// instance's. The host runs agent, and waits for it, itself: ThreadsWait does
+// not count it, and its ReleaseMemory leaves m's memory alone.
+func JoinAgent(m, agent *Module) {
+	shared, memory, memMu, memSize, threads := agentState(m)
+	agentShared, agentMemory, _, _, _ := agentState(agent)
+	if !shared || !agentShared || memory != agentMemory {
+		panic("wasm2go: JoinAgent needs two instances on one shared memory")
+	}
+	joinAgentState(agent, memMu, memSize, threads)
+	threads.nextTID.Add(1)
+}
+
+// EndAgents ends the waits on m's memory, as the end of the instance does
+// (its WASI host's proc_exit): every memory.atomic.wait of an agent of m's
+// instance, parked or to come, panics with end, which the host recovers where
+// it runs the agent, and every WaitNotify of the host's is notified. The first
+// end is the one.
+func EndAgents(m *Module, end any) { m.threads.stop(end) }
+
+// agentState returns what the agents of m's instance share: whether its
+// memory is shared, the memory, its lock, its size and the wait queue.
+// (Generated output renames the Module's fields; a helper reaches them
+// through its parameter m.)
+func agentState(m *Module) (shared bool, memory *byte, memMu *sync.Mutex, memSize *atomic.Uint64, threads *threadPool) {
+	return m.memShared, unsafe.SliceData(m.memory), m.memMu, m.memSize, m.threads
+}
+
+// joinAgentState gives m the memory lock, the memory size and the wait
+// queue of the instance it joins (JoinAgent).
+func joinAgentState(m *Module, memMu *sync.Mutex, memSize *atomic.Uint64, threads *threadPool) {
+	m.memMu, m.memSize, m.threads = memMu, memSize, threads
+}
+
+// WaitNotify parks a wait of the host's on the address ea of m's memory, as
+// memory.atomic.wait parks an agent's wait there: a memory.atomic.notify of ea
+// by an agent of m's instance, or a Notify of ea, that wakes it closes
+// notified, as does the end of the instance (EndAgents). withdraw takes the
+// wait back unless it was woken, and reports whether it was (called again, it
+// reports the same). A host that waits
+// for an agent's notify together with events of its own parks first, then
+// reads what the agents notify about, and then waits on notified with its
+// events, so that no notify between its reading and its wait is lost. ea must
+// be an address of the memory, which the host's wait does not read.
+func WaitNotify(m *Module, ea uint64) (notified <-chan struct{}, withdraw func() bool) {
+	ch := make(chan struct{})
+	p := m.threads
+	p.parkMu.Lock()
+	if p.end != nil {
+		p.parkMu.Unlock()
+		close(ch)
+		return ch, func() bool { return true }
+	}
+	if p.parked == nil {
+		p.parked = make(map[uint64][]chan struct{})
+	}
+	p.parked[ea] = append(p.parked[ea], ch)
+	p.parkMu.Unlock()
+	withdrawn := false // taken back by a withdraw (parkMu)
+	return ch, func() bool {
+		p.parkMu.Lock()
+		defer p.parkMu.Unlock()
+		if withdrawn {
+			return false
+		}
+		waiters := p.parked[ea]
+		for i, c := range waiters {
+			if c == ch {
+				p.parked[ea] = append(waiters[:i], waiters[i+1:]...)
+				if len(p.parked[ea]) == 0 {
+					delete(p.parked, ea)
+				}
+				withdrawn = true
+				return false
+			}
+		}
+		return true
+	}
+}
+
+// Notify wakes up to count waits on the address ea of m's memory, the agents'
+// memory.atomic.wait and the host's WaitNotify, as memory.atomic.notify does
+// (a negative count wakes every one), and reports how many it woke. (An
+// instance with no other agent, no wasi thread and none joined, traps a
+// memory.atomic.wait without a timeout as a deadlock before it parks: a notify
+// of the host's alone does not keep it waiting.)
+func Notify(m *Module, ea uint64, count int32) int32 { return m.threads.wake(ea, count) }
 
 // ----- SIMD (v128) helpers ------------------------------------------------
 //

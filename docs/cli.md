@@ -34,7 +34,7 @@ runtime) is derived from the input.
 |---|---|
 | `-step-budget` | Count steps, for `SetStepLimit`, `Steps` and `Interrupt`. See [Security model](security.md#cpu-limits). |
 | `-memory64-max` | The most bytes a memory64 memory without a declared maximum may grow to (default 4 GiB). |
-| `-memory64-instance-limit` | Give each instance of a memory64 module a limit of its own (`NewWithWASIReserve`'s `reserveBytes`, or the length of the memory handed in): its accesses are compared with that limit, loaded from the instance, and it reserves only that much address space plus the guard. Off by default: every instance then reserves the module's limit plus the guard, and accesses are compared with a constant. |
+| `-memory64-instance-limit` | Give each instance of a memory64 module a limit of its own (`NewWithWASIReserve`'s `reserveBytes`, or the length of the memory handed in): its accesses are compared with that limit, loaded from the instance, and it reserves only that much address space plus the guard. A shared memory, which never moves, is reserved at that limit at once and grows no further. Off by default: every instance then reserves the module's limit plus the guard, and accesses are compared with a constant. |
 
 ## Code generation
 
