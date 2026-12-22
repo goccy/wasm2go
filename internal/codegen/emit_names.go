@@ -28,19 +28,32 @@ func shortenNames(fd *ast.FuncDecl) {
 	renameLabels(fd)
 }
 
-// renameLocals renames the variables declared at the top level of fd's
-// body (by `var` or `:=`, and the names of local types and constants). A
-// name is left as it is when the renaming could change what one of its
-// identifiers denotes: when a nested scope (a block, a function literal's
+// renameLocals renames the variables and constants declared at the top
+// level of fd's body (by `var`, `const` or `:=`). A name is left as it is
+// when the renaming could change what one of its identifiers denotes: when
+// it is a parameter or a result (a `:=` in the body assigns to it rather
+// than declaring it), when a nested scope (a block, a function literal's
 // parameters, a statement's header) declares it again, when an identifier
 // of it comes before its declaration (and so denotes something outside the
 // function), or when it is the key of a composite literal, which may be a
-// struct field instead of the variable.
+// struct field instead of the variable. Local types keep their names: an
+// embedded field is named after its type, and a selector of that field
+// would not follow the renaming.
 func renameLocals(fd *ast.FuncDecl) {
 	var order []string // in order of declaration
 	top := map[string]bool{}
 	topIDs := map[*ast.Ident]bool{} // the identifiers of those declarations
 	excluded := map[string]bool{}
+	for _, fl := range []*ast.FieldList{fd.Recv, fd.Type.Params, fd.Type.Results} {
+		if fl == nil {
+			continue
+		}
+		for _, f := range fl.List {
+			for _, id := range f.Names {
+				excluded[id.Name] = true
+			}
+		}
+	}
 	for _, st := range fd.Body.List {
 		names := topLevelDecls(st)
 		// The statement's own identifiers, other than the names it
@@ -208,9 +221,9 @@ func shortName(k int) string {
 	return string(b)
 }
 
-// topLevelDecls returns the identifiers of the variables st declares in
-// the scope it stands in: the names of a `var` declaration and the left
-// side of a `:=`.
+// topLevelDecls returns the identifiers of the variables and constants st
+// declares in the scope it stands in: the names of a `var` or `const`
+// declaration and the left side of a `:=`.
 func topLevelDecls(st ast.Stmt) []*ast.Ident {
 	var out []*ast.Ident
 	switch x := st.(type) {
@@ -220,11 +233,8 @@ func topLevelDecls(st ast.Stmt) []*ast.Ident {
 			break
 		}
 		for _, s := range g.Specs {
-			switch s := s.(type) {
-			case *ast.ValueSpec:
+			if s, ok := s.(*ast.ValueSpec); ok {
 				out = append(out, s.Names...)
-			case *ast.TypeSpec:
-				out = append(out, s.Name)
 			}
 		}
 	case *ast.AssignStmt:

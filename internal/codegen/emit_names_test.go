@@ -13,12 +13,19 @@ import (
 // prints it.
 func renamedFunc(t *testing.T, src string) string {
 	t.Helper()
+	return printedFunc(t, src, shortenNames)
+}
+
+// printedFunc parses a function declaration, applies edit to it and
+// prints it.
+func printedFunc(t *testing.T, src string, edit func(*ast.FuncDecl)) string {
+	t.Helper()
 	f, err := parser.ParseFile(token.NewFileSet(), "x.go", "package p\n\n"+unindent(src)+"\n", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	fd := f.Decls[0].(*ast.FuncDecl)
-	shortenNames(fd)
+	edit(fd)
 	var buf bytes.Buffer
 	if err := format.Node(&buf, token.NewFileSet(), fd); err != nil {
 		t.Fatal(err)
@@ -83,6 +90,64 @@ func TestShortenNames(t *testing.T) {
 		}`)
 	if got != want {
 		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// TestShortenNamesKeepsOuterNames pins the names that a top-level
+// declaration of the body spells but does not declare anew: a `:=` that
+// reuses a result assigns to the result, and a bare return returns it; a
+// local type names the field that embeds it.
+func TestShortenNamesKeepsOuterNames(t *testing.T) {
+	for _, tc := range []struct{ name, in, want string }{
+		{
+			name: "result reused by :=",
+			in: `
+				func f(m *M, l0 int64) (r0 int64) {
+					r0, x := g(l0)
+					_ = x
+					return
+				}`,
+			want: `
+				func f(m *M, l0 int64) (r0 int64) {
+					r0, a := g(l0)
+					_ = a
+					return
+				}`,
+		},
+		{
+			name: "parameter reused by :=",
+			in: `
+				func f(m *M, l0 int64) int64 {
+					l0, x := g(l0)
+					return l0 + x
+				}`,
+			want: `
+				func f(m *M, l0 int64) int64 {
+					l0, a := g(l0)
+					return l0 + a
+				}`,
+		},
+		{
+			name: "embedded local type",
+			in: `
+				func f() int64 {
+					type T struct{ v int64 }
+					var s struct{ T }
+					return s.T.v
+				}`,
+			want: `
+				func f() int64 {
+					type T struct{ v int64 }
+					var a struct{ T }
+					return a.T.v
+				}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, want := renamedFunc(t, tc.in), printedFunc(t, tc.want, func(*ast.FuncDecl) {}); got != want {
+				t.Errorf("got:\n%s\nwant:\n%s", got, want)
+			}
+		})
 	}
 }
 
