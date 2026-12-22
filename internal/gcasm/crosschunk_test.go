@@ -256,15 +256,16 @@ func buildDirectiveOf(src []byte) string {
 // TestPlan9SafeBundleFileStructure asserts the final bundle a
 // plan-9-spellable consumer compiles has no amd64/arm64 linkname
 // alias file: the codegen amd64||arm64 alias.go is deleted by the
-// gcasm backend, its cross-chunk declarations fold into the
-// decls_<arch>.go the asm bodies need anyway, and every remaining
-// linkname-only alias file is guarded off the asm arches. This is the
+// gcasm backend, its cross-chunk declarations fold into the decls
+// files (decls.go, decls_<arch>.go) the asm bodies need anyway, and
+// every remaining linkname-only alias file is guarded off the asm
+// arches. This is the
 // file-set contract the direct-call path relies on for parse economy.
 func TestPlan9SafeBundleFileStructure(t *testing.T) {
 	// The file-set contract (no separate amd64/arm64 linkname alias
-	// file; cross-chunk decls in decls_<arch>.go) holds for BOTH the
-	// spellable and the hyphenated path — only the CONTENT of
-	// decls_<arch>.go differs (direct symbols vs gcasmFwd wrappers).
+	// file; cross-chunk decls in the decls files) holds for BOTH the
+	// spellable and the hyphenated path — only the CONTENT of the
+	// decls files differs (direct symbols vs gcasmFwd wrappers).
 	for _, importPath := range []string{"github.com/gentest/pkg", "github.com/gen-test/pkg"} {
 		t.Run(importPath, func(t *testing.T) { assertBundleFileStructure(t, importPath) })
 	}
@@ -286,7 +287,7 @@ func assertBundleFileStructure(t *testing.T, importPath string) {
 
 	for dir := range chunkDirs {
 		// No amd64||arm64 alias.go survives — it was deleted, its
-		// decls folded into decls_<arch>.go.
+		// decls folded into the decls files.
 		if _, ok := tree[dir+"/alias.go"]; ok {
 			t.Errorf("%s/alias.go survived; the gcasm backend must delete the amd64||arm64 alias", dir)
 		}
@@ -294,13 +295,19 @@ func assertBundleFileStructure(t *testing.T, importPath string) {
 		for _, arch := range []string{"amd64", "arm64"} {
 			if data, ok := tree[dir+"/decls_"+arch+".go"]; ok {
 				hasArchDecls = true
-				if d := buildDirectiveOf(data); !strings.Contains(d, arch) {
+				if d := buildDirectiveOf(data); !strings.Contains(d, arch) || strings.Contains(d, "||") {
 					t.Errorf("%s/decls_%s.go build guard %q does not restrict to %s", dir, arch, d, arch)
 				}
 			}
 		}
+		if data, ok := tree[dir+"/decls.go"]; ok {
+			hasArchDecls = true
+			if d := buildDirectiveOf(data); d != "amd64 && amd64.v2 || arm64" {
+				t.Errorf("%s/decls.go build guard %q is not the asm arches'", dir, d)
+			}
+		}
 		if !hasArchDecls {
-			t.Errorf("%s: no decls_amd64.go/decls_arm64.go to carry the asm-body and cross-chunk decls", dir)
+			t.Errorf("%s: no decls.go/decls_amd64.go/decls_arm64.go to carry the asm-body and cross-chunk decls", dir)
 		}
 		// Every linkname-only alias file left in the chunk must be
 		// guarded OFF the asm arches (the pure fallback path only).
@@ -314,7 +321,7 @@ func assertBundleFileStructure(t *testing.T, importPath string) {
 			d := buildDirectiveOf(data)
 			// The arch decls legitimately carry linkname forwards; the
 			// concern is a SEPARATE alias file compiled on the asm arch.
-			if strings.HasSuffix(name, "/decls_amd64.go") || strings.HasSuffix(name, "/decls_arm64.go") {
+			if strings.HasSuffix(name, "/decls.go") || strings.HasSuffix(name, "/decls_amd64.go") || strings.HasSuffix(name, "/decls_arm64.go") {
 				continue
 			}
 			if !strings.Contains(d, "!amd64") && !strings.Contains(d, "!arm64") {

@@ -112,7 +112,7 @@ func assertNoAsmArtifacts(t *testing.T, main []byte, res transpile.Result) {
 		if strings.HasSuffix(name, ".s") {
 			t.Errorf("PureOnly emitted an asm file: %s", name)
 		}
-		if strings.Contains(filepath.Base(name), "decls_") {
+		if base := filepath.Base(name); base == "decls.go" || strings.Contains(base, "decls_") {
 			t.Errorf("PureOnly emitted a gcasm decls file: %s", name)
 		}
 		src := string(data)

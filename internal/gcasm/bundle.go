@@ -32,8 +32,8 @@ import (
 // OutputImportPath. Output: a file map to MERGE over the translated
 // tree — it re-tags each pure file to `//go:build !amd64`, drops the
 // own-backend .s/decls files (returning empty content marks deletion:
-// callers skip writing empties), and adds amd64.s +
-// decls_amd64.go per package.
+// callers skip writing empties), and adds amd64.s, arm64.s and the decls
+// files (see writeDecls) per package.
 type BuildStats struct {
 	Transformed int
 	Fallback    int
@@ -260,6 +260,10 @@ func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importP
 		}
 	}
 
+	// declsByPkg holds, by package and architecture, what the package's
+	// decls files declare; they are written once every architecture is
+	// built (see writeDecls).
+	declsByPkg := map[string]map[string]*pkgDecls{}
 	for _, spec := range archSpecs {
 		ac := caps[spec.name]
 		// stats accumulate across arches; count only the first (amd64)
@@ -281,13 +285,17 @@ func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importP
 			if len(pfns) == 0 {
 				continue
 			}
-			files, err := buildPkg(mod, importPath, rel, pfns, ac.dm, pkgSigs, fnKinds, isFallbackSig, fnOwnerByArch[spec.name], pure, archStats, spec, modOffs, fused, fusedLoops, outlined[rel], synth, ovr, cfg)
+			files, pd, err := buildPkg(mod, importPath, rel, pfns, ac.dm, pkgSigs, fnKinds, isFallbackSig, fnOwnerByArch[spec.name], pure, archStats, spec, modOffs, fused, fusedLoops, outlined[rel], synth, ovr, cfg)
 			if err != nil {
 				return nil, nil, fmt.Errorf("gcasm bundle %s/%s: %w", pkgOrRoot(rel), spec.name, err)
 			}
 			for k, v := range files {
 				out[k] = v
 			}
+			if declsByPkg[rel] == nil {
+				declsByPkg[rel] = map[string]*pkgDecls{}
+			}
+			declsByPkg[rel][spec.name] = pd
 		}
 		// The SIMD splice counters are per-arch work (each arch
 		// transforms every body), so they are summed across arches
@@ -295,6 +303,15 @@ func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importP
 		if archStats != stats {
 			stats.SimdSpliced += archStats.SimdSpliced
 			stats.SimdKept += archStats.SimdKept
+		}
+	}
+	for _, rel := range pkgList {
+		if byArch := declsByPkg[rel]; byArch != nil {
+			prefix := ""
+			if rel != "" {
+				prefix = rel + "/"
+			}
+			writeDecls(out, prefix, byArch)
 		}
 	}
 
@@ -573,8 +590,6 @@ var stdlibWrapperTable = map[string]struct {
 	"math/bits.TrailingZeros64": {goSigB{[]ArgKind{ArgI64}, true, ArgI64, true}, "gcasmBitsTrailingZeros64", "func gcasmBitsTrailingZeros64(x uint64) int { return bits.TrailingZeros64(x) }"},
 }
 
-// buildPkg transforms one package's functions and renders its bundle
-// files (amd64.s, decls_amd64.go, retagged pure file).
 // archSpec carries the per-architecture transform and its emission
 // details so buildPkg can produce amd64 and arm64 bundles from one
 // code path.
@@ -657,6 +672,9 @@ func declSig(rel, name string, declParams []wasm.ValType, hasRes bool, res ArgKi
 	return sigB.String()
 }
 
+// buildPkg transforms one package's functions for one architecture: it
+// returns the package's <arch>.s and what its decls files declare (see
+// writeDecls).
 func buildPkg(
 	mod *wasm.Module,
 	importPath, rel string,
@@ -676,7 +694,7 @@ func buildPkg(
 	synth map[string]SynthSig,
 	ovr map[string]*AsmOverride,
 	cfg Config,
-) (map[string][]byte, error) {
+) (map[string][]byte, *pkgDecls, error) {
 	directSSA := cfg.DirectAsm
 	selfPath := importPath
 	if rel != "" {
@@ -687,6 +705,7 @@ func buildPkg(
 	// emission).
 	goForwards := map[string]string{} // localWrap → remote qualified
 	goForwardSig := map[string]goSigB{}
+	helperForwards := map[string]string{} // remote qualified helper → localWrap
 	stdlibUsed := map[string]bool{}
 
 	fallbackNames := map[string]bool{}
@@ -721,9 +740,32 @@ func buildPkg(
 	// matches the plain `//go:build <arch>` tag on the decls and
 	// keepalive files below.
 	asmB.WriteString("//go:build " + arch.buildTag + "\n\n#include \"textflag.h\"\n#include \"funcdata.h\"\n\n")
-	var declFns strings.Builder
+	// decls are the declarations of the package's decls file, in order.
+	var decls []declPart
+	declFunc := func(name, sig string) {
+		decls = append(decls, declPart{key: name, text: "func " + name + sig + "\n"})
+	}
+	declMirror := func(mirror, ref string) {
+		decls = append(decls, declPart{key: mirror, text: fmt.Sprintf("// %s mirrors %s for the feature-dispatch stubs\n// (asm reads package-local data only).\nvar %s = %s\n\n", mirror, ref, mirror, ref)})
+	}
 	mirrorVars := map[string]bool{} // feature mirrors already declared in this package
 
+	// helperForward returns the local Go wrapper through which this
+	// package's asm calls sym, a Go helper of another package, declaring
+	// it on first use. The wrappers are numbered in the order of their
+	// first use: every call site spells the name, and a number is shorter
+	// than the helper's package and name (the decls file pairs each with
+	// its helper through a linkname).
+	helperForward := func(sym string, sig goSigB) string {
+		wrap, seen := helperForwards[sym]
+		if !seen {
+			wrap = "gcasmH" + strconv.Itoa(len(helperForwards))
+			helperForwards[sym] = wrap
+			goForwards[wrap] = sym
+			goForwardSig[wrap] = sig
+		}
+		return wrap
+	}
 	calleeSig := func(sym string) ([]ArgKind, bool, ArgKind, string, bool) {
 		if std, ok := stdlibWrapperTable[sym]; ok {
 			stdlibUsed[sym] = true
@@ -777,10 +819,7 @@ func buildPkg(
 		if cpkg == selfPath {
 			return hs.params, hs.hasRes, hs.res, "·" + cname, true
 		}
-		wrap := "gcasmFwdH_" + strings.ReplaceAll(crel, "/", "_") + "_" + cname
-		goForwards[wrap] = sym
-		goForwardSig[wrap] = hs
-		return hs.params, hs.hasRes, hs.res, "·" + wrap, true
+		return hs.params, hs.hasRes, hs.res, "·" + helperForward(sym, hs), true
 	}
 
 	sort.Slice(pfns, func(i, j int) bool { return pfns[i].Name < pfns[j].Name })
@@ -816,18 +855,18 @@ func buildPkg(
 			// this shape from ever being extracted.
 			args, _, err := AssignABIInternal(params, hasRes, res)
 			if err != nil {
-				return nil, fmt.Errorf("outlined %s: %w", name, err)
+				return nil, nil, fmt.Errorf("outlined %s: %w", name, err)
 			}
 			for _, a := range args {
 				if a.Reg == "" {
-					return nil, fmt.Errorf("outlined %s: argument beyond the register ABI", name)
+					return nil, nil, fmt.Errorf("outlined %s: argument beyond the register ABI", name)
 				}
 			}
 		} else {
 			m := fnSymRe.FindStringSubmatch(name)
 			idx64, err := strconv.ParseUint(m[1], 10, 32)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			idx := uint32(idx64)
 			if isFallbackSig(idx) {
@@ -850,7 +889,7 @@ func buildPkg(
 				asmB.WriteString("\n")
 				stats.DirectAsm++
 				textNames[name] = true
-				declFns.WriteString("func " + name + declSig(rel, name, declParams, hasRes, res, synth) + "\n")
+				declFunc(name, declSig(rel, name, declParams, hasRes, res, synth))
 				continue
 			}
 			stats.DirectAsmFallback++
@@ -887,7 +926,7 @@ func buildPkg(
 				stats.Fallback++
 				continue
 			}
-			return nil, fmt.Errorf("transform %s: %w", f.Name, terr)
+			return nil, nil, fmt.Errorf("transform %s: %w", f.Name, terr)
 		}
 		sig := declSig(rel, name, declParams, hasRes, res, synth)
 		// Synthetic bodies take the same feature-gated twin split as
@@ -899,7 +938,7 @@ func buildPkg(
 		ov, isOverride := ovr[name]
 		isOverride = isOverride && modOffs != nil && len(ov.Bodies[arch.name]) > 0
 		if isOverride && strings.Contains(body, arch.jtMarker) {
-			return nil, fmt.Errorf("transform %s: assembly override %s: the lowered body carries a jump table, which the override split does not support", f.Name, ov.Export)
+			return nil, nil, fmt.Errorf("transform %s: assembly override %s: the lowered body carries a jump table, which the override split does not support", f.Name, ov.Export)
 		}
 		if isOverride || (arch.gatedMarker != "" &&
 			strings.Contains(body, arch.gatedMarker) && !strings.Contains(body, arch.jtMarker)) {
@@ -928,22 +967,26 @@ func buildPkg(
 				PortableSIMD: true,
 			})
 			if perr != nil {
-				return nil, fmt.Errorf("transform %s (portable twin): %w", f.Name, perr)
+				return nil, nil, fmt.Errorf("transform %s (portable twin): %w", f.Name, perr)
 			}
 			if strings.Contains(portBody, arch.gatedMarker) {
-				return nil, fmt.Errorf("transform %s: portable twin still contains gated instructions", f.Name)
+				return nil, nil, fmt.Errorf("transform %s: portable twin still contains gated instructions", f.Name)
 			}
 			m := regexp.MustCompile(`^TEXT [^,]+, \$\d+-(\d+)`).FindStringSubmatch(featBody)
 			if m == nil {
-				return nil, fmt.Errorf("transform %s: no arg size in the TEXT header", f.Name)
+				return nil, nil, fmt.Errorf("transform %s: no arg size in the TEXT header", f.Name)
 			}
 			if isOverride {
 				if want := abi0ArgBytes(mod.FuncTypeOf(ov.FuncIdx)); m[1] != strconv.Itoa(want) {
-					return nil, fmt.Errorf("transform %s: assembly override %s: the lowered body declares a %s-byte argument frame, the ABI rule gives %d", f.Name, ov.Export, m[1], want)
+					return nil, nil, fmt.Errorf("transform %s: assembly override %s: the lowered body declares a %s-byte argument frame, the ABI rule gives %d", f.Name, ov.Export, m[1], want)
 				}
 				trapSym := "wasm_trap_simd_oob"
 				if rel != "" && rel != "base" {
-					trapSym = "gcasmFwdH_base_Wasm_trap_simd_oob"
+					hs, found := pkgSigs["base"]["Wasm_trap_simd_oob"]
+					if !found || !hs.ok {
+						return nil, nil, fmt.Errorf("transform %s: assembly override %s: no signature for base.Wasm_trap_simd_oob", f.Name, ov.Export)
+					}
+					trapSym = helperForward(importPath+"/base.Wasm_trap_simd_oob", hs)
 				}
 				var levels [][2]string
 				baseSym := portSym
@@ -951,7 +994,7 @@ func buildPkg(
 					bsym := name + "ovr" + ob.Feature
 					asmB.WriteString(asmOverrideText(arch.name, bsym, trapSym, modOffs, ob, m[1]))
 					asmB.WriteString("\n")
-					fmt.Fprintf(&declFns, "func %s%s\n", bsym, sig)
+					declFunc(bsym, sig)
 					featureVar := ""
 					for _, l := range overrideFeatureLevels[arch.name] {
 						if l.name == ob.Feature {
@@ -969,7 +1012,7 @@ func buildPkg(
 						if rel != "" && rel != "base" {
 							ref = "base." + ref
 						}
-						fmt.Fprintf(&declFns, "// %s mirrors %s for the feature-dispatch stubs\n// (asm reads package-local data only).\nvar %s = %s\n\n", mirror, ref, mirror, ref)
+						declMirror(mirror, ref)
 					}
 					levels = append(levels, [2]string{mirror, bsym})
 				}
@@ -978,9 +1021,9 @@ func buildPkg(
 				if baseSym == portSym {
 					asmB.WriteString(portBody)
 					asmB.WriteString("\n")
-					fmt.Fprintf(&declFns, "func %s%s\n", portSym, sig)
+					declFunc(portSym, sig)
 				}
-				fmt.Fprintf(&declFns, "func %s%s\n", name, sig)
+				declFunc(name, sig)
 				textNames[name] = true
 				stats.Transformed++
 				stats.AsmOverrides++
@@ -1000,10 +1043,11 @@ func buildPkg(
 				if rel != "" && rel != "base" {
 					featureRef = "base." + featureRef
 				}
-				fmt.Fprintf(&declFns, "// %s mirrors %s for the feature-dispatch stubs\n// (asm reads package-local data only).\nvar %s = %s\n\n",
-					mirrorVar, featureRef, mirrorVar, featureRef)
+				declMirror(mirrorVar, featureRef)
 			}
-			fmt.Fprintf(&declFns, "func %s%s\nfunc %s%s\nfunc %s%s\n", name, sig, featSym, sig, portSym, sig)
+			declFunc(name, sig)
+			declFunc(featSym, sig)
+			declFunc(portSym, sig)
 			textNames[name] = true
 			continue
 		}
@@ -1014,7 +1058,7 @@ func buildPkg(
 		}
 		stats.Transformed++
 		textNames[name] = true
-		declFns.WriteString("func " + name + sig + "\n")
+		declFunc(name, sig)
 	}
 	stats.SimdSpliced += splices.Spliced
 	stats.SimdKept += splices.Kept
@@ -1023,7 +1067,7 @@ func buildPkg(
 	// body on an asm GOARCH.
 	for _, n := range outlinedNames {
 		if !seenSynth[n] {
-			return nil, fmt.Errorf("outlined %s: not present in the %s capture", n, arch.name)
+			return nil, nil, fmt.Errorf("outlined %s: not present in the %s capture", n, arch.name)
 		}
 	}
 	// Every captured fn must leave the loop above either with a TEXT
@@ -1037,7 +1081,7 @@ func buildPkg(
 	for _, f := range pfns {
 		name := f.Name[strings.LastIndex(f.Name, ".")+1:]
 		if !textNames[name] && !fallbackNames[name] {
-			return nil, fmt.Errorf("%s: dropped by the %s build: neither transformed to asm nor registered as a pure-Go fallback", name, arch.name)
+			return nil, nil, fmt.Errorf("%s: dropped by the %s build: neither transformed to asm nor registered as a pure-Go fallback", name, arch.name)
 		}
 	}
 
@@ -1066,12 +1110,12 @@ func buildPkg(
 			asmB.WriteString("\tJMP ·" + n + "(SB)\n")
 		}
 		asmB.WriteString("\n")
-		declFns.WriteString("\n// gcasmABI0Keep is an assembly-only anchor (see the .s file).\nfunc gcasmABI0Keep()\n\nvar _ = gcasmABI0Keep\n")
+		decls = append(decls, declPart{key: "gcasmABI0Keep", text: "\n// gcasmABI0Keep is an assembly-only anchor (see the .s file).\nfunc gcasmABI0Keep()\n\nvar _ = gcasmABI0Keep\n"})
 	}
 
 	// Fallback bodies (extracted early: their Go-level FnN references
 	// feed the trampoline/linkname sets below).
-	var fallbackBodies []string
+	var fallbackBodies []declPart
 	fnTokRe := regexp.MustCompile(`\b[Ff]n\d+\b`)
 	remoteFallbackLN := map[string]string{} // local FnN name → remote qualified (unspellable owner paths)
 	remoteTramp := map[string]string{}      // local FnN name → owner import path (spellable)
@@ -1095,7 +1139,7 @@ func buildPkg(
 			}
 		}
 		if len(pureSrcs) == 0 {
-			return nil, fmt.Errorf("pure source with fallback fn %s not found", names[0])
+			return nil, nil, fmt.Errorf("pure source with fallback fn %s not found", names[0])
 		}
 		for _, n := range names {
 			var m []byte
@@ -1107,10 +1151,20 @@ func buildPkg(
 				}
 			}
 			if m == nil {
-				return nil, fmt.Errorf("fallback body %s not extractable", n)
+				return nil, nil, fmt.Errorf("fallback body %s not extractable", n)
 			}
 			body := string(m)
-			fallbackBodies = append(fallbackBodies, body)
+			// Extracted fallback bodies may reference math and math/bits
+			// directly (float NaN/Inf constants, rotate helpers inlined by
+			// gofmt) and sync/atomic (the inline full-width atomic
+			// loads/stores, see codegen/emit_memops.go).
+			var std []string
+			for _, imp := range []struct{ pkg, ref string }{{"math", "math."}, {"math/bits", "bits."}, {"sync/atomic", "atomic."}} {
+				if strings.Contains(body, imp.ref) {
+					std = append(std, imp.pkg)
+				}
+			}
+			fallbackBodies = append(fallbackBodies, declPart{key: n, text: body + "\n\n", std: std})
 			// Cross-chunk references from Go code. On a plan-9-spellable
 			// owner path the reference goes through a LOCAL bodyless
 			// decl implemented by a NOSPLIT tail-JMP trampoline to the
@@ -1154,7 +1208,7 @@ func buildPkg(
 			fm := fnSymRe.FindStringSubmatch(n)
 			idx, err := strconv.ParseUint(fm[1], 10, 32)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			target := asmSpellPath(remoteTramp[n]) + "·" + n
 			spelledRemote[remoteTramp[n]+"."+n] = true
@@ -1165,60 +1219,7 @@ func buildPkg(
 	asmB.WriteString(pool.Emit())
 	asmB.WriteString(jt.EmitAsm(arch.name))
 
-	// Decls file.
-	var decl strings.Builder
-	decl.WriteString("//go:build " + arch.buildTag + "\n\n")
-	decl.WriteString("// Code generated by wasm2go (gcasm backend). DO NOT EDIT.\n\n")
-	decl.WriteString("package " + pkgNameOf(rel, pure) + "\n\n")
-	// unsafe is always imported: gcasmTypePtr needs it, and the
-	// //go:linkname forwards require it in scope. Chunk packages
-	// reference the shared Module type as base.Module.
-	mathUsed, bitsUsed, atomicUsed := false, false, false
-	for k := range stdlibUsed {
-		if strings.HasPrefix(k, "math/bits.") {
-			bitsUsed = true
-		} else if strings.HasPrefix(k, "math.") {
-			mathUsed = true
-		}
-	}
-	// Extracted fallback bodies may reference math/bits directly
-	// (float NaN/Inf constants, rotate helpers inlined by gofmt) and
-	// sync/atomic (the inline full-width atomic loads/stores, see
-	// codegen/emit_memops.go).
-	for _, body := range fallbackBodies {
-		if strings.Contains(body, "math.") {
-			mathUsed = true
-		}
-		if strings.Contains(body, "bits.") {
-			bitsUsed = true
-		}
-		if strings.Contains(body, "atomic.") {
-			atomicUsed = true
-		}
-	}
-	decl.WriteString("import (\n")
-	if mathUsed {
-		decl.WriteString("\t\"math\"\n")
-	}
-	if bitsUsed {
-		decl.WriteString("\t\"math/bits\"\n")
-	}
-	if atomicUsed {
-		decl.WriteString("\t\"sync/atomic\"\n")
-	}
-	decl.WriteString("\t\"unsafe\"\n")
-	// Multi-package output keeps the Module and the helpers in base.
-	_, multi := pkgSigs["base"]
-	if multi && rel != "base" {
-		fmt.Fprintf(&decl, "\n\tbase %q\n", importPath+"/base")
-	}
-	decl.WriteString(")\n\n")
-	decl.WriteString("var _ = unsafe.Pointer(nil)\n\n")
-	if multi && rel != "base" {
-		decl.WriteString("var _ = base.Module{}\n\n")
-	}
-	decl.WriteString(declFns.String())
-	decl.WriteString("\n")
+	// Decls file: the declarations, in order, after those of the bodies.
 	if len(stdlibUsed) > 0 {
 		var keys []string
 		for k := range stdlibUsed {
@@ -1226,10 +1227,16 @@ func buildPkg(
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			decl.WriteString(stdlibWrapperTable[k].body + "\n")
+			std := "math"
+			if strings.HasPrefix(k, "math/bits.") {
+				std = "math/bits"
+			}
+			w := stdlibWrapperTable[k]
+			decls = append(decls, declPart{key: w.wrap, text: w.body + "\n", std: []string{std}})
 		}
-		decl.WriteString("\n")
 	}
+	// Multi-package output keeps the Module and the helpers in base.
+	_, multi := pkgSigs["base"]
 	// Go forwards via linkname (fallback fns + cross-package helpers).
 	if len(goForwards) > 0 {
 		var keys []string
@@ -1257,27 +1264,30 @@ func buildPkg(
 				ret = " " + goTypeName(sig.res)
 			}
 			pulledRemote[goForwards[k]] = true
-			fmt.Fprintf(&decl, "//go:linkname gcasmLN%s %s\nfunc gcasmLN%s(%s)%s\n\n", k, goForwards[k], k, ps.String(), ret)
-			fmt.Fprintf(&decl, "func %s(%s)%s {\n\t", k, ps.String(), ret)
+			var fwd strings.Builder
+			fmt.Fprintf(&fwd, "//go:linkname gcasmLN%s %s\nfunc gcasmLN%s(%s)%s\n\n", k, goForwards[k], k, ps.String(), ret)
+			fmt.Fprintf(&fwd, "func %s(%s)%s {\n\t", k, ps.String(), ret)
 			if sig.hasRes {
-				decl.WriteString("return ")
+				fwd.WriteString("return ")
 			}
-			fmt.Fprintf(&decl, "gcasmLN%s(%s)\n}\n\n", k, call.String())
+			fmt.Fprintf(&fwd, "gcasmLN%s(%s)\n}\n\n", k, call.String())
+			decls = append(decls, declPart{key: k, text: fwd.String()})
 		}
 	}
 	// Type descriptor vars.
 	if len(types.Names) > 0 {
-		decl.WriteString("func gcasmTypePtr(v any) uintptr {\n\treturn *(*uintptr)(unsafe.Pointer(&v))\n}\n\n")
+		decls = append(decls, declPart{key: "gcasmTypePtr", text: "func gcasmTypePtr(v any) uintptr {\n\treturn *(*uintptr)(unsafe.Pointer(&v))\n}\n\n"})
 		for i, typ := range types.Names {
-			fmt.Fprintf(&decl, "var gcasmType%d = gcasmTypePtr((%s)(nil))\n", i, localTypeSpelling(typ, importPath, rel))
+			name := fmt.Sprintf("gcasmType%d", i)
+			decls = append(decls, declPart{key: name, text: fmt.Sprintf("var %s = gcasmTypePtr((%s)(nil))\n", name, localTypeSpelling(typ, importPath, rel))})
 		}
-		decl.WriteString("\n")
 	}
 	// Never-returning trap targets, one set per package. Messages match
 	// the pure trap helpers. gcasmTrapMemoryOOB, the direct-asm memory64
 	// access trap, panics with the helpers' out-of-bounds trap value
 	// itself, through wasm_trap_memory_oob (base's Wasm_trap_memory_oob
 	// in multi-package output).
+	var decl strings.Builder
 	trapOOB := "wasm_trap_memory_oob"
 	switch {
 	case rel == "base":
@@ -1310,6 +1320,7 @@ var (
 	_ = gcasmTrapUnreachable
 )
 `)
+	decls = append(decls, declPart{key: "gcasmTrap", text: decl.String()})
 
 	// Remote fns referenced from the fallback bodies (extracted above):
 	// a bare local decl per trampoline (the asm above implements it),
@@ -1339,13 +1350,14 @@ var (
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
-		decl.WriteString("\n// Remote functions referenced from local fallback bodies, reached\n// through the tail-JMP trampolines in the asm file.\n\n")
+		// Remote functions referenced from local fallback bodies, reached
+		// through the tail-JMP trampolines in the asm file.
 		for _, k := range keys {
 			d, err := remoteDecl(k)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
-			decl.WriteString(d + "\n\n")
+			decls = append(decls, declPart{key: k, text: d + "\n\n"})
 		}
 	}
 	if len(remoteFallbackLN) > 0 {
@@ -1354,32 +1366,28 @@ var (
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
-		decl.WriteString("\n// Remote functions referenced from local fallback bodies on an\n// import path plan 9 asm cannot spell (Go-to-Go via linkname).\n\n")
+		// Remote functions referenced from local fallback bodies on an
+		// import path plan 9 asm cannot spell (Go-to-Go via linkname).
 		for _, k := range keys {
 			d, err := remoteDecl(k)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			pulledRemote[remoteFallbackLN[k]] = true
-			fmt.Fprintf(&decl, "//go:linkname %s %s\n%s\n\n", k, remoteFallbackLN[k], d)
+			decls = append(decls, declPart{key: k, text: fmt.Sprintf("//go:linkname %s %s\n%s\n\n", k, remoteFallbackLN[k], d)})
 		}
 	}
 	if conflicts := crossChunkPullConflicts(pulledRemote, spelledRemote); len(conflicts) > 0 {
-		return nil, fmt.Errorf("%s/%s: cross-chunk symbols both //go:linkname-pulled and asm-referenced in one package (the compiler would emit a DUPOK ABI0 wrapper that can shadow the remote TEXT): %s", pkgOrRoot(rel), arch.name, strings.Join(conflicts, ", "))
+		return nil, nil, fmt.Errorf("%s/%s: cross-chunk symbols both //go:linkname-pulled and asm-referenced in one package (the compiler would emit a DUPOK ABI0 wrapper that can shadow the remote TEXT): %s", pkgOrRoot(rel), arch.name, strings.Join(conflicts, ", "))
 	}
-	if len(fallbackBodies) > 0 {
-		decl.WriteString("\n// Per-function pure fallbacks (signatures ABIInternal cannot\n// register-assign).\n\n")
-		for _, body := range fallbackBodies {
-			decl.WriteString(body)
-			decl.WriteString("\n\n")
-		}
-	}
+	// Per-function pure fallbacks (signatures ABIInternal cannot
+	// register-assign).
+	decls = append(decls, fallbackBodies...)
 
 	// O(1) jump-table support: table vars + the init that fills them
 	// by scanning for the pad signatures (see jumppad.go).
 	if jtGo := jt.EmitGo(arch.name); jtGo != "" {
-		decl.WriteString("\n// Jump-table dispatch tables, filled at init by signature scan.\n\n")
-		decl.WriteString(jtGo)
+		decls = append(decls, declPart{key: "gcasmJT", text: "\n// Jump-table dispatch tables, filled at init by signature scan.\n\n" + jtGo})
 	}
 
 	prefix := ""
@@ -1387,10 +1395,130 @@ var (
 		prefix = rel + "/"
 	}
 	files := map[string][]byte{
-		prefix + arch.name + ".s":             []byte(compactAsm(asmB.String())),
-		prefix + "decls_" + arch.name + ".go": []byte(decl.String()),
+		prefix + arch.name + ".s": []byte(compactAsm(asmB.String())),
 	}
-	return files, nil
+	pd := &pkgDecls{pkgName: pkgNameOf(rel, pure), parts: decls}
+	if multi && rel != "base" {
+		pd.baseImport = importPath + "/base"
+	}
+	return files, pd, nil
+}
+
+// declPart is one declaration of a package's decls file. key names what it
+// declares, unique in the package: the identifier, or a name for a block of
+// them. std lists the standard packages besides unsafe that text uses.
+type declPart struct {
+	key, text string
+	std       []string
+}
+
+// pkgDecls is what one package's decls files declare for one architecture.
+type pkgDecls struct {
+	pkgName string
+	// baseImport is the import path of base, which a package other than
+	// base imports in multi-package output.
+	baseImport string
+	parts      []declPart
+}
+
+// writeDecls adds to out the decls files of one package, whose files are
+// named with prefix, from what each architecture's build declares. A
+// declaration every architecture makes alike goes once into decls.go, built
+// for all of them; the others go into decls_<arch>.go. Each architecture
+// compiles the same declarations as when each had a file of its own.
+func writeDecls(out map[string][]byte, prefix string, byArch map[string]*pkgDecls) {
+	var specs []archSpec
+	for _, spec := range archSpecs {
+		if byArch[spec.name] != nil {
+			specs = append(specs, spec)
+		}
+	}
+	// shared maps the key of each declaration every architecture makes to
+	// its text.
+	shared := map[string]string{}
+	if len(specs) > 1 {
+		for _, p := range byArch[specs[0].name].parts {
+			shared[p.key] = p.text
+		}
+		for _, spec := range specs[1:] {
+			alike := map[string]bool{}
+			for _, p := range byArch[spec.name].parts {
+				if text, ok := shared[p.key]; ok && text == p.text {
+					alike[p.key] = true
+				}
+			}
+			for k := range shared {
+				if !alike[k] {
+					delete(shared, k)
+				}
+			}
+		}
+	}
+	isShared := func(p declPart) bool {
+		text, ok := shared[p.key]
+		return ok && text == p.text
+	}
+	if len(shared) > 0 {
+		var parts []declPart
+		tags := make([]string, len(specs))
+		for i, spec := range specs {
+			// Each tag is a conjunction, which binds tighter than ||.
+			tags[i] = spec.buildTag
+		}
+		for _, p := range byArch[specs[0].name].parts {
+			if isShared(p) {
+				parts = append(parts, p)
+			}
+		}
+		out[prefix+"decls.go"] = renderDecls(strings.Join(tags, " || "), byArch[specs[0].name], parts)
+	}
+	for _, spec := range specs {
+		var parts []declPart
+		for _, p := range byArch[spec.name].parts {
+			if !isShared(p) {
+				parts = append(parts, p)
+			}
+		}
+		if len(parts) > 0 {
+			out[prefix+"decls_"+spec.name+".go"] = renderDecls(spec.buildTag, byArch[spec.name], parts)
+		}
+	}
+}
+
+// renderDecls renders a decls file built under buildTag that holds parts,
+// declarations of the package pd describes.
+func renderDecls(buildTag string, pd *pkgDecls, parts []declPart) []byte {
+	var b strings.Builder
+	b.WriteString("//go:build " + buildTag + "\n\n")
+	b.WriteString("// Code generated by wasm2go (gcasm backend). DO NOT EDIT.\n\n")
+	b.WriteString("package " + pd.pkgName + "\n\n")
+	std := map[string]bool{}
+	for _, p := range parts {
+		for _, s := range p.std {
+			std[s] = true
+		}
+	}
+	// unsafe is always imported: gcasmTypePtr needs it, and the
+	// //go:linkname forwards require it in scope. Chunk packages
+	// reference the shared Module type as base.Module.
+	b.WriteString("import (\n")
+	for _, s := range []string{"math", "math/bits", "sync/atomic"} {
+		if std[s] {
+			fmt.Fprintf(&b, "\t%q\n", s)
+		}
+	}
+	b.WriteString("\t\"unsafe\"\n")
+	if pd.baseImport != "" {
+		fmt.Fprintf(&b, "\n\tbase %q\n", pd.baseImport)
+	}
+	b.WriteString(")\n\nvar _ = unsafe.Pointer(nil)\n\n")
+	if pd.baseImport != "" {
+		b.WriteString("var _ = base.Module{}\n\n")
+	}
+	for _, p := range parts {
+		b.WriteString(p.text)
+	}
+	return []byte(b.String())
 }
 
 // moduleTypeName spells the Module pointer type from inside a chunk

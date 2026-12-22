@@ -1,7 +1,6 @@
 package gcasm
 
 import (
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -123,13 +122,17 @@ func Kern(n int32, seed int32) int32 {
 		t.Fatalf("unexpected type refs: %v", types.Names)
 	}
 
-	// fib: gc's instructions plus exactly the ABI0 marshal.
+	// fib: gc's instructions plus exactly the ABI0 marshal, without gc's
+	// NOPs (they assemble to nothing).
 	fibGC, err := capturedBody(fib)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := len(fibGC) + 1 // the entry load of n
 	for _, in := range fibGC {
+		if in.Text == "NOP" {
+			want--
+		}
 		if m := callRe.FindStringSubmatch(in.Text); m != nil && strings.HasSuffix(m[1], ".Fib") {
 			want += 2 // store of the argument, load of the result
 		}
@@ -147,6 +150,18 @@ func Kern(n int32, seed int32) int32 {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var targets []int
+	for _, in := range kernGC {
+		if m := branchNumRe.FindStringSubmatch(in.Text); m != nil {
+			target, err := strconv.Atoi(m[2])
+			if err != nil {
+				t.Fatal(err)
+			}
+			targets = append(targets, target)
+		}
+	}
+	slices.Sort(targets)
+	labels := newBranchLabels(slices.Compact(targets))
 	var loop []string
 	var head int
 	for i, in := range kernGC {
@@ -163,9 +178,18 @@ func Kern(n int32, seed int32) int32 {
 		}
 		head = target
 		for _, l := range kernGC[:i+1] {
-			if l.Off >= target {
-				loop = append(loop, branchNumRe.ReplaceAllString(l.Text, "$1\tpc$2"))
+			if l.Off < target || l.Text == "NOP" {
+				continue
 			}
+			if lm := branchNumRe.FindStringSubmatch(l.Text); lm != nil {
+				lt, err := strconv.Atoi(lm[2])
+				if err != nil {
+					t.Fatal(err)
+				}
+				loop = append(loop, lm[1]+"\t"+labels[lt])
+				continue
+			}
+			loop = append(loop, l.Text)
 		}
 		break
 	}
@@ -173,9 +197,9 @@ func Kern(n int32, seed int32) int32 {
 		t.Fatalf("captured Kern has no backward branch: %v", kernGC)
 	}
 	lines := strings.Split(kernBody, "\n")
-	start := slices.Index(lines, fmt.Sprintf("pc%d:", head))
+	start := slices.Index(lines, labels[head]+":")
 	if start < 0 {
-		t.Fatalf("kern: no label pc%d\n--- asm ---\n%s", head, kernBody)
+		t.Fatalf("kern: no label %s\n--- asm ---\n%s", labels[head], kernBody)
 	}
 	got := asmInsns(lines[start+1:])
 	if got = got[:min(len(got), len(loop))]; !slices.Equal(got, loop) {

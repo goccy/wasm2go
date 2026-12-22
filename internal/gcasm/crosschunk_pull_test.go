@@ -24,6 +24,12 @@ var (
 	trampRe     = regexp.MustCompile(`(?m)^TEXT ·(Fn\d+)\(SB\), NOSPLIT, \$0-(\d+)\nJMP (\S+)·(Fn\d+)\(SB\)`)
 )
 
+// archDecls returns what the decls files of package dir declare for arch:
+// those every architecture shares (decls.go) and its own.
+func archDecls(tree map[string][]byte, dir, arch string) string {
+	return string(tree[dir+"/decls.go"]) + string(tree[dir+"/decls_"+arch+".go"])
+}
+
 // chunkDirsOf lists the pN chunk packages of a materialised tree.
 func chunkDirsOf(tree map[string][]byte) []string {
 	seen := map[string]bool{}
@@ -58,10 +64,10 @@ func TestCrossChunkFallbackBodyCallsUseTrampolines(t *testing.T) {
 	var directCalls, tramps int
 	for _, dir := range chunkDirsOf(tree) {
 		for _, arch := range []string{"amd64", "arm64"} {
-			decls := string(tree[dir+"/decls_"+arch+".go"])
+			decls := archDecls(tree, dir, arch)
 			asm := string(tree[dir+"/"+arch+".s"])
 			for _, m := range plainPullRe.FindAllStringSubmatch(decls, -1) {
-				t.Errorf("%s/decls_%s.go: bodyless //go:linkname pull of %s (%s) — asm-referenced remote fns must use a trampoline", dir, arch, m[2], m[1])
+				t.Errorf("%s decls for %s: bodyless //go:linkname pull of %s (%s) — asm-referenced remote fns must use a trampoline", dir, arch, m[2], m[1])
 			}
 			directCalls += strings.Count(asm, "CALL "+spelledRoot)
 			for _, m := range trampRe.FindAllStringSubmatch(asm, -1) {
@@ -75,7 +81,7 @@ func TestCrossChunkFallbackBodyCallsUseTrampolines(t *testing.T) {
 				// The local decl the trampoline implements must be a bare
 				// asm decl (no linkname) so the compiler binds it locally.
 				if !strings.Contains(decls, "\nfunc "+m[1]+"(") {
-					t.Errorf("%s/decls_%s.go: no local decl for trampoline %s", dir, arch, m[1])
+					t.Errorf("%s decls for %s: no local decl for trampoline %s", dir, arch, m[1])
 				}
 			}
 		}
@@ -97,7 +103,7 @@ func TestCrossChunkFallbackBodyCallsKeepPullOnUnspellablePath(t *testing.T) {
 	var pulls, tramps, spelled int
 	for _, dir := range chunkDirsOf(tree) {
 		for _, arch := range []string{"amd64", "arm64"} {
-			pulls += len(plainPullRe.FindAllString(string(tree[dir+"/decls_"+arch+".go"]), -1))
+			pulls += len(plainPullRe.FindAllString(archDecls(tree, dir, arch), -1))
 			asm := string(tree[dir+"/"+arch+".s"])
 			tramps += len(trampRe.FindAllString(asm, -1))
 			spelled += strings.Count(asm, "∕")

@@ -29,7 +29,7 @@ import (
 //     flag-replay machinery the compare tree needed does not apply.
 //
 //   - Each distinct dispatch target gets a STUB right after the
-//     dispatch: a signature marker and a direct jump to the real pcN
+//     dispatch: a signature marker and a direct jump to the target's
 //     label. Entries hold the stubs' ABSOLUTE addresses — computed and
 //     written at init, never baked, so PIE/relocation is a non-issue.
 //
@@ -136,7 +136,7 @@ func jtExpandEntries(site *jtSite) (entries []uint16, targets []int) {
 
 // emitJumpPad writes the amd64 O(1) dispatch + stubs for one site and
 // registers its table metadata on jt.
-func emitJumpPad(b *strings.Builder, jt *JTTable, symName string, site *jtSite, siteOff int) {
+func emitJumpPad(b *strings.Builder, jt *JTTable, symName string, site *jtSite, siteOff int, labels branchLabels) {
 	fn := jt.fn(symName)
 	tab := fmt.Sprintf("%s_jt%d", symName, siteOff)
 	entries, targets := jtExpandEntries(site)
@@ -150,23 +150,21 @@ func emitJumpPad(b *strings.Builder, jt *JTTable, symName string, site *jtSite, 
 		sigs[i] = sig
 		writeAmd64SigNop(b, uint32(sig))
 		writeAmd64SigNop(b, ^uint32(sig))
-		fmt.Fprintf(b, "\tJMP pc%d\n", t)
+		fmt.Fprintf(b, "\tJMP %s\n", labels[t])
 	}
 	fn.Sites = append(fn.Sites, JTSite{TabVar: tab, Entries: entries, Sigs: sigs})
 }
 
 // writeAmd64SigNop emits `0F 1F 80 imm32` — NOPL imm32(AX), a 7-byte
-// executable no-op carrying a 4-byte signature.
+// executable no-op carrying a 4-byte signature (LONG writes it little
+// endian, as the displacement is encoded).
 func writeAmd64SigNop(b *strings.Builder, imm uint32) {
-	fmt.Fprintf(b, "\tBYTE $0x0F; BYTE $0x1F; BYTE $0x80\n")
-	for i := 0; i < 4; i++ {
-		fmt.Fprintf(b, "\tBYTE $0x%02X\n", byte(imm>>(8*i)))
-	}
+	fmt.Fprintf(b, "\tBYTE $0x0F; BYTE $0x1F; BYTE $0x80; LONG $0x%08X\n", imm)
 }
 
 // a64EmitJumpPad is the arm64 twin — the same triple gc emitted,
 // pointed at the Go table var.
-func a64EmitJumpPad(b *strings.Builder, jt *JTTable, symName string, site *jtSite, siteOff int) {
+func a64EmitJumpPad(b *strings.Builder, jt *JTTable, symName string, site *jtSite, siteOff int, labels branchLabels) {
 	fn := jt.fn(symName)
 	tab := fmt.Sprintf("%s_jt%d", symName, siteOff)
 	entries, targets := jtExpandEntries(site)
@@ -198,7 +196,7 @@ func a64EmitJumpPad(b *strings.Builder, jt *JTTable, symName string, site *jtSit
 		fmt.Fprintf(b, "\tWORD $0x%08X\n", 0xD2800000|uint32(sig&0xFFFF)<<5|rd)
 		fmt.Fprintf(b, "\tWORD $0x%08X\n", 0xF2A00000|uint32(sig>>16&0xFFFF)<<5|rd)
 		fmt.Fprintf(b, "\tWORD $0x%08X\n", 0xF2C00000|uint32(sig>>32&0xFFFF)<<5|rd)
-		fmt.Fprintf(b, "\tJMP pc%d\n", t)
+		fmt.Fprintf(b, "\tJMP %s\n", labels[t])
 	}
 	fn.Sites = append(fn.Sites, JTSite{TabVar: tab, Entries: entries, Sigs: sigs})
 }

@@ -285,9 +285,10 @@ func a64FindJumpTables(fnName string, insns []Insn, datas map[string]*DataSym, f
 }
 
 // a64EmitJumpTree emits a binary search tree over the site's runs
-// dispatching to pcN labels (O(log n)). The selector is bounds-checked
-// by the captured code (CMP/BHI to default) before the table jump.
-func a64EmitJumpTree(b *strings.Builder, site *jtSite, leaqOff int) {
+// dispatching to the targets' labels (O(log n)). The selector is
+// bounds-checked by the captured code (CMP/BHI to default) before the
+// table jump.
+func a64EmitJumpTree(b *strings.Builder, site *jtSite, leaqOff int, labels branchLabels) {
 	labelID := 0
 	var rec func(lo, hi int)
 	rec = func(lo, hi int) {
@@ -299,7 +300,7 @@ func a64EmitJumpTree(b *strings.Builder, site *jtSite, leaqOff int) {
 			if site.replay != "" {
 				fmt.Fprintf(b, "\t%s\n", site.replay)
 			}
-			fmt.Fprintf(b, "\tJMP pc%d\n", site.runs[lo].target)
+			fmt.Fprintf(b, "\tJMP %s\n", labels[site.runs[lo].target])
 			return
 		}
 		mid := (lo + hi + 1) / 2

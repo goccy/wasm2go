@@ -193,18 +193,23 @@ func TransformARM64(fn *Fn, opts TransformOptions) (string, error) {
 		targetList = append(targetList, off)
 	}
 	sort.Ints(targetList)
+	labels := newBranchLabels(targetList)
 	tptr := 0
 	// emitPending reports whether it wrote a label: the instruction after
 	// one is reached whatever came before it.
 	emitPending := func(upTo int) bool {
 		wrote := false
 		for tptr < len(targetList) && targetList[tptr] <= upTo {
-			fmt.Fprintf(&b, "pc%d:\n", targetList[tptr])
+			fmt.Fprintf(&b, "%s:\n", labels[targetList[tptr]])
 			tptr++
 			wrote = true
 		}
 		return wrote
 	}
+	// entry: no instruction other than an argument's store into its own
+	// slot has been written yet, and no label (see argSpills).
+	entry := true
+	spills := argSpills(args, opts, storeForARM64)
 
 	// trapCallee, once set, marks that at least one memory splice
 	// branched to the shared out-of-bounds stub, emitted after the body.
@@ -216,12 +221,14 @@ func TransformARM64(fn *Fn, opts TransformOptions) (string, error) {
 		in := insns[idx]
 		if emitPending(in.Off) {
 			ends = false
+			entry = false
 		}
 		fell := !ends
 		if !isListingData(in.Text) {
 			ends = false
 		}
 		if last, ok := oob.last[idx]; ok {
+			entry = false
 			// A label inside the block (a jump table names the call past
 			// its padding) stands before the jump to the stub.
 			if emitPending(insns[last].Off) {
@@ -236,15 +243,17 @@ func TransformARM64(fn *Fn, opts TransformOptions) (string, error) {
 			continue
 		}
 		if site, ok := jtSites[idx]; ok {
+			entry = false
 			if opts.JT != nil {
-				a64EmitJumpPad(&b, opts.JT, opts.SymName, site, in.Off)
+				a64EmitJumpPad(&b, opts.JT, opts.SymName, site, in.Off, labels)
 			} else {
-				a64EmitJumpTree(&b, site, in.Off)
+				a64EmitJumpTree(&b, site, in.Off, labels)
 			}
 			idx = site.jmpIdx
 			continue
 		}
-		if isInlineMark(insns, idx, nopARM64) {
+		if isInlineMark(insns, idx, nopARM64) || in.Text == "NOP" {
+			// gc's NOP assembles to no bytes.
 			ends = !fell
 			continue
 		}
@@ -258,11 +267,19 @@ func TransformARM64(fn *Fn, opts TransformOptions) (string, error) {
 			if _, err := fmt.Sscanf(m[3], "%d", &t); err == nil && oob.starts[t] {
 				txt = m[1] + "\t" + m[2] + memTrapLabel
 				memTrap = true
+			} else if lbl, ok := labels[t]; err == nil && ok {
+				txt = m[1] + "\t" + m[2] + lbl
 			} else {
-				txt = m[1] + "\t" + m[2] + "pc" + m[3]
+				return "", fmt.Errorf("%s: branch %q at +%d names no label", fn.Name, txt, in.Off)
 			}
 		}
 		txt = a64RewriteSlots(txt, local, maxOut, args, opts)
+		if entry && spills[txt] {
+			continue
+		}
+		if !isListingData(txt) {
+			entry = false
+		}
 		if m := a64CallRe.FindStringSubmatch(txt); m != nil {
 			// Pair-form SIMD calls splice BEFORE callee resolution:
 			// their two-result signatures have no marshalling, by the
