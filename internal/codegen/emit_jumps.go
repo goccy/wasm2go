@@ -51,7 +51,9 @@ import (
 // declaration the old jump did not; a statement moved into an if arm
 // declares no name; and the code dropped as never run is branch and empty
 // statements only, so no variable, label or import loses a use that
-// matters: a label that loses its last branch is dropped with it.
+// matters: a label that loses its last branch is dropped with it. The last
+// statement of a list is never dropped as never run, so a body that ended
+// in a terminating statement still does.
 func simplifyJumps(body *ast.BlockStmt) {
 	// Function literals first: their labels are not this function's.
 	ast.Inspect(body, func(n ast.Node) bool {
@@ -325,7 +327,11 @@ func (js *jumpSimplifier) rewriteList(list []ast.Stmt, after follow) []ast.Stmt 
 		} else if _, empty := st.(*ast.EmptyStmt); empty {
 			continue
 		}
-		if dead {
+		// The last statement of a list stays even where nothing reaches
+		// it: it can be what makes a function's body end in a
+		// terminating statement, when the dead run before it holds a
+		// statement that is not one.
+		if dead && i < len(list)-1 {
 			switch x := st.(type) {
 			case *ast.EmptyStmt:
 				js.changed = true

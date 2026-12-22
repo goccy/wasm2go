@@ -35,17 +35,20 @@ import (
 
 // memTrapLabel labels the stub. A label is scoped to its function, and the
 // other labels of a transformed function are all longer than one letter:
-// "pc" and an offset where the listing's branches land (its own labels do
-// not survive), and the labels of the splices' code (jtN_M, gcasmfx...,
-// gcasmdiv..., gcasmsimdoob). It names no register on amd64 or arm64, and
-// a label is no symbol, so no symbol clashes with it either.
+// the names of the targets of the listing's branches, lower case
+// (branchLabelName; the listing's own labels do not survive), and the
+// labels of the splices' code (jtN_M, gcasmfx..., gcasmdiv...,
+// gcasmsimdoob). It names no register on amd64 or arm64, and a label is
+// no symbol, so no symbol clashes with it either.
 const memTrapLabel = "T"
 
 // memTrapArch is how one architecture's listing spells the blocks of
 // panic(memoryOutOfBounds{}): the no-op gc puts after a call that ends a
 // block, and where an inlined call starts; the load of the type
 // descriptor of memoryOutOfBounds into the register of gopanic's first
-// argument word; and the load of runtime.zerobase, the address gc gives
+// argument word (that type itself: the descriptor of *memoryOutOfBounds or
+// of an array of it is spelled with a '*' or brackets before the package
+// path, which holds none); and the load of runtime.zerobase, the address gc gives
 // every value of no size, into the register of its second.
 type memTrapArch struct {
 	nop      string
@@ -62,12 +65,12 @@ const (
 var (
 	memTrapAMD64 = memTrapArch{
 		nop:      nopAMD64,
-		typeLoad: regexp.MustCompile(`^LEAQ\ttype:[^\s(]*\.memoryOutOfBounds\(SB\), AX$`),
+		typeLoad: regexp.MustCompile(`^LEAQ\ttype:[^\s(*[\]]*\.memoryOutOfBounds\(SB\), AX$`),
 		zeroLoad: "LEAQ\truntime.zerobase(SB), BX",
 	}
 	memTrapARM64 = memTrapArch{
 		nop:      nopARM64,
-		typeLoad: regexp.MustCompile(`^MOVD\t\$type:[^\s(]*\.memoryOutOfBounds\(SB\), R0$`),
+		typeLoad: regexp.MustCompile(`^MOVD\t\$type:[^\s(*[\]]*\.memoryOutOfBounds\(SB\), R0$`),
 		zeroLoad: "MOVD\t$runtime.zerobase(SB), R1",
 	}
 )

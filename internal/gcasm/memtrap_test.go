@@ -88,6 +88,12 @@ func TestFindMemTraps(t *testing.T) {
 			last:  map[int]int{}, starts: map[int]bool{},
 		},
 		{
+			name: "a panic with a pointer to the type, or an array of it, is left alone",
+			insns: listing("0 LEAQ\ttype:*m/pkg.memoryOutOfBounds(SB), AX", "7 "+zero, "14 "+call,
+				"19 LEAQ\ttype:[0]m/pkg.memoryOutOfBounds(SB), AX", "26 "+zero, "33 "+call),
+			last: map[int]int{}, starts: map[int]bool{},
+		},
+		{
 			name:  "a panic with another value is left alone",
 			insns: listing("0 "+typ, "7 MOVQ\tCX, BX", "10 "+call),
 			last:  map[int]int{}, starts: map[int]bool{},

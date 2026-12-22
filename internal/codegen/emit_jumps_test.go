@@ -325,6 +325,27 @@ L5:
 	f()
 }`,
 		},
+		{
+			name: "the last statement of a dead run stays",
+			in: `
+	L0:
+		;
+		if a > 3 {
+			return a
+		}
+		goto L0
+		a++
+		goto L0`,
+			want: `{
+L0:
+	if a > 3 {
+		return a
+	}
+	goto L0
+	a++
+	goto L0
+}`,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
