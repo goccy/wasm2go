@@ -2188,7 +2188,7 @@ func fuseInterferenceFree(inter []ast.Stmt, interSlot map[ast.Stmt]int, fb *fuse
 // the pure fallback executes and what the capture compile type-checks
 // and compiles; the gcasm transform replaces the CALL SITES with the
 // synthesized fused body, so this function's own code only runs on the
-// pure tree.
+// pure tree and on an amd64 CPU without AVX.
 func (t *translator) fusedHelperDecls() []ast.Decl {
 	if t.fusedShapes == nil {
 		return nil
@@ -2262,6 +2262,27 @@ func fusedHelperDecl(tree *simdfuse.Tree, multiPackage bool) *ast.FuncDecl {
 			return intLitSigned(int64(a.Const))
 		}
 	}
+	// read holds the nodes something reads: another node or the results. The
+	// value of any other is dropped: a store's (a dummy int32), and one the
+	// module computes and never uses.
+	read := map[int]bool{}
+	for _, n := range tree.Nodes {
+		for _, a := range n.Args {
+			if a.Kind == simdfuse.ArgNode {
+				read[a.Index] = true
+			}
+		}
+	}
+	for _, r := range tree.RootList() {
+		read[r] = true
+	}
+	assign := func(i int, call ast.Expr) {
+		lhs, tok := newID(fmt.Sprintf("n%d", i)), token.DEFINE
+		if !read[i] {
+			lhs, tok = newID("_"), token.ASSIGN
+		}
+		body = append(body, &ast.AssignStmt{Tok: tok, Lhs: []ast.Expr{lhs}, Rhs: []ast.Expr{call}})
+	}
 	for i, n := range tree.Nodes {
 		// A const-pattern shuffle calls the plain shuffle helper with
 		// the control vector rebuilt from its four descriptor
@@ -2283,11 +2304,7 @@ func fusedHelperDecl(tree *simdfuse.Tree, multiPackage bool) *ast.FuncDecl {
 					Elts: []ast.Expr{uintLit(lo), uintLit(hi)},
 				},
 			}
-			body = append(body, &ast.AssignStmt{
-				Tok: token.DEFINE,
-				Lhs: []ast.Expr{newID(fmt.Sprintf("n%d", i))},
-				Rhs: []ast.Expr{&ast.CallExpr{Fun: newID(helper), Args: callArgs}},
-			})
+			assign(i, &ast.CallExpr{Fun: newID(helper), Args: callArgs})
 			continue
 		}
 		helper := "simd_" + n.Op
@@ -2322,18 +2339,7 @@ func fusedHelperDecl(tree *simdfuse.Tree, multiPackage bool) *ast.FuncDecl {
 		for _, a := range n.Args {
 			callArgs = append(callArgs, argExpr(a, narrow))
 		}
-		lhs := ast.Expr(newID(fmt.Sprintf("n%d", i)))
-		tok := token.DEFINE
-		if simdfuse.IsStore(n.Op) {
-			// Sinks produce nothing worth naming (the helper returns a
-			// dummy int32).
-			lhs, tok = newID("_"), token.ASSIGN
-		}
-		body = append(body, &ast.AssignStmt{
-			Tok: tok,
-			Lhs: []ast.Expr{lhs},
-			Rhs: []ast.Expr{&ast.CallExpr{Fun: newID(helper), Args: callArgs}},
-		})
+		assign(i, &ast.CallExpr{Fun: newID(helper), Args: callArgs})
 	}
 	// Window statements can reassign a variable, mapping two roots to
 	// one node; every root still returns its (then-identical) value.
