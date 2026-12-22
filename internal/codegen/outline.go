@@ -152,11 +152,13 @@ func (t *translator) emitOutlinedDecls() ([]ast.Decl, error) {
 				{Names: []*ast.Ident{newID("m")}, Type: t.moduleType()},
 			}}
 		}
-		out = append(out, &ast.FuncDecl{
+		fd := &ast.FuncDecl{
 			Name: newID(g.Name),
 			Type: ftype,
 			Body: body,
-		})
+		}
+		shortenNames(fd)
+		out = append(out, fd)
 	}
 	t.pendingOutlined = nil
 	return out, nil

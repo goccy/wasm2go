@@ -1559,12 +1559,14 @@ func (t *translator) emitWasmFnForwards(callerChunk int, kind linknameForwardKin
 		ft := t.mod.FuncTypeOf(funcIdx)
 
 		if kind == linknameForwardBare {
+			// Nothing names the parameters of a bodiless alias, and a
+			// large module declares tens of thousands of them.
 			decls = append(decls, &ast.FuncDecl{
 				Doc: &ast.CommentGroup{List: []*ast.Comment{
 					{Text: fmt.Sprintf("//go:linkname %s %s", fnName, linknameTarget)},
 				}},
 				Name: newID(fnName),
-				Type: t.funcSignature(ft, true /*withModuleParam*/),
+				Type: t.funcSignatureUnnamed(ft, true /*withModuleParam*/),
 			})
 			continue
 		}
@@ -3407,11 +3409,13 @@ func (t *translator) emitOneDefinedFunction(funcIdx uint32) ([]ast.Decl, error) 
 	// the splitter does not yet recognise, so this is a no-op until
 	// that gap is closed (either by emitting a Go switch from the
 	// chain or by introducing a BlockSwitch SSA op).
-	out := []ast.Decl{&ast.FuncDecl{
+	fd := &ast.FuncDecl{
 		Name: newID(fnName),
 		Type: t.funcSignature(ft, true /*withModuleParam*/),
 		Body: body,
-	}}
+	}
+	shortenNames(fd)
+	out := []ast.Decl{fd}
 	outlined, err := t.emitOutlinedDecls()
 	if err != nil {
 		return nil, fmt.Errorf("ssa: function %d (%s): %w", funcIdx, fnName, err)

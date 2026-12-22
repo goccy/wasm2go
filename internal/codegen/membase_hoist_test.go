@@ -41,8 +41,13 @@ func TestMemBaseHoistEmitted(t *testing.T) {
 		sb.Write(data)
 	}
 	src := sb.String()
-	if !strings.Contains(src, "mBase := m.M") {
+	// The local's name is the emitter's choice.
+	hoist := regexp.MustCompile(`\b(\w+) := m\.M\n`).FindStringSubmatch(src)
+	if hoist == nil {
 		t.Fatalf("no hoisted mBase declaration in output")
+	}
+	if !strings.Contains(src, "unsafe.Add("+hoist[1]+",") {
+		t.Errorf("no memop goes through the hoisted base %s", hoist[1])
 	}
 	// Every unsafe.Add memop must go through the hoisted local; the
 	// only remaining `m.M` reads are the hoist/refresh assignments.
@@ -64,10 +69,15 @@ func TestMemBaseHoistAbsentWithoutMemops(t *testing.T) {
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer
-	if _, err := codegen.Translate(&buf, mod, codegen.Options{Package: "arithmod", OutputImportPath: "gentest/arithmod"}); err != nil {
+	res, err := codegen.Translate(&buf, mod, codegen.Options{Package: "arithmod", OutputImportPath: "gentest/arithmod"})
+	if err != nil {
 		t.Fatalf("translate: %v", err)
 	}
-	if strings.Contains(buf.String(), "mBase") {
+	src := buf.String()
+	for _, data := range res.Files {
+		src += string(data)
+	}
+	if regexp.MustCompile(`:= m\.M\n`).MatchString(src) {
 		t.Errorf("memory-less module declared mBase")
 	}
 }

@@ -24,13 +24,20 @@ import (
 // variable that is read needs none.
 //
 // Each run of consecutive declarations and blank uses is rewritten where it
-// stands; the declarations keep their order within a type.
+// stands; the declarations keep their order within a type. Any other blank
+// use at the top level, such as `_ = mBase` after `mBase := m.M`, is
+// dropped when something else reads its variable.
 func compactVarDecls(body *ast.BlockStmt) {
 	reads := identReads(body)
 	var out []ast.Stmt
 	for i := 0; i < len(body.List); {
 		if _, _, ok := plainVarDecl(body.List[i]); !ok {
-			out = append(out, body.List[i])
+			// A blank use of a variable that something else reads
+			// (`_ = mBase` where the body loads through mBase) keeps
+			// nothing legal that is not legal already.
+			if name, ok := blankUse(body.List[i]); !ok || reads[name] == 0 {
+				out = append(out, body.List[i])
+			}
 			i++
 			continue
 		}
