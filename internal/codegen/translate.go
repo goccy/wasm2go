@@ -449,6 +449,14 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 		t.helpers["stopAgents"] = true
 		// onAgentEnd tells the WASI host of each agent that ends.
 		t.helpers["onAgentEnd"] = true
+		// A shared memory may have agents the host runs: more instances of
+		// the module on it, which the host joins to the first.
+		if t.memoryIsShared() {
+			t.helpers["JoinAgent"] = true
+			t.helpers["WaitNotify"] = true
+			t.helpers["Notify"] = true
+			t.helpers["EndAgents"] = true
+		}
 		// The constructors and the export entry points reference these from
 		// the main package, which multi-package output renders after base's
 		// helper set is fixed.
@@ -2609,7 +2617,9 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 			}
 			handedMaxExpr = &ast.CallExpr{Fun: newID("min"), Args: []ast.Expr{given, uintLit(t.linearMemoryLimit())}}
 		}
-		if t.memInstanceLimit() && emitReserve && !memFromArg && !mem.Limits.Shared {
+		// A shared memory is allocated at its ceiling (above), which is then
+		// the instance's limit: its reservation holds no more than that.
+		if t.memInstanceLimit() && emitReserve && !memFromArg {
 			limit := t.linearMemoryLimit()
 			body.List = append(body.List,
 				&ast.AssignStmt{
@@ -3304,7 +3314,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 		reserveFwdArgs = append(reserveFwdArgs, newID(MangleModuleField(mod)))
 	}
 	reserveArg := uintLit(defaultReserveCap)
-	if t.memInstanceLimit() && !t.mod.MemorySpace()[0].Limits.Shared {
+	if t.memInstanceLimit() {
 		// reserveBytes is the instance's limit too: 0 gives the module's.
 		reserveArg = uintLit(0)
 	}

@@ -16,6 +16,15 @@ import (
 // that a reservation of size bytes made next ends at the plug on such a
 // host, and readablePageAt makes the page at end readable: the plug, or a
 // page mapped at end where nothing is.
+//
+// The page is not always there: the Go runtime maps memory of its own at
+// any time (its heap, its threads' stacks), and one of its mappings may
+// take the room before the reservation does, or the place past it. An
+// access past the reservation must trap whatever is there, so the programs
+// make the same accesses either way: with the page there, an access that
+// were let through would read it, and with something else or nothing
+// there, it would read that or end the program with a fault outside the
+// reservation; either is not the trap the test asks for.
 const pageAboveSrc = `
 func makeRoom(size uintptr) uintptr {
 	page := uintptr(syscall.Getpagesize())
@@ -37,6 +46,13 @@ func readablePageAt(end, plug uintptr) bool {
 	}
 	at, _, errno := syscall.Syscall6(syscall.SYS_MMAP, end, page, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANON, ^uintptr(0), 0)
 	return errno == 0 && at == end
+}
+
+// mapped says whether the page at addr is mapped, with any protection:
+// msync fails with ENOMEM on a page that is not.
+func mapped(addr uintptr) bool {
+	_, _, errno := syscall.Syscall(syscall.SYS_MSYNC, addr, uintptr(syscall.Getpagesize()), syscall.MS_ASYNC)
+	return errno != syscall.ENOMEM
 }
 `
 
@@ -94,13 +110,12 @@ func main() {
 	run("grow 1", func() any { return m.Grow(1) })
 	run("load8 limit-1", func() any { return m.Load8(limit - 1) })
 	run("load8 limit", func() any { return m.Load8(limit) })
-	// A readable page right where the instance's reservation ends.
+	// A readable page right where the instance's reservation ends, where
+	// it can be put (pageAboveSrc).
 	end := uintptr(unsafe.Pointer(unsafe.SliceData(mem))) + limit + guard
-	if !readablePageAt(end, plug) {
-		fmt.Println("past the reservation: no page there")
-		return
+	if readablePageAt(end, plug) {
+		*(*byte)(unsafe.Pointer(end)) = 0x5a
 	}
-	*(*byte)(unsafe.Pointer(end)) = 0x5a
 	run("load8 past the reservation", func() any { return m.Load8(limit + guard) })
 	run("load8 at a constant past the reservation", func() any { return m.Load8Const() })
 	run("load8 with an offset past the guard", func() any { return m.Load8Far(limit) })
@@ -162,13 +177,20 @@ func main() {
 		fmt.Printf("%s: %v\n", label, f())
 	}
 	wasi := pkg.NewWASI(pkg.HostWASIConfig())
-	plug := makeRoom(limit + guard)
 	m := pkg.NewWithWASIReserve(wasi, limit)
 	run("grow 15", func() any { return m.Grow(15) })
 	run("grow 1", func() any { return m.Grow(1) })
 	run("load8 limit", func() any { return m.Load8(limit) })
+	// The reservation ends at the limit and the guard: the page there is
+	// not mapped, or, if a mapping of another's is there, it stays once
+	// the instance's memory is given back.
 	end := uintptr(unsafe.Pointer(unsafe.SliceData(m.Memory()))) + limit + guard
-	fmt.Println("a page fits right past the reservation:", readablePageAt(end, plug))
+	endsThere := !mapped(end)
+	if !endsThere {
+		m.ReleaseMemory()
+		endsThere = mapped(end)
+	}
+	fmt.Println("the reservation ends at the limit and the guard:", endsThere)
 	d := pkg.NewWithWASI(pkg.NewWASI(pkg.HostWASIConfig()))
 	run("default grow 32", func() any { return d.Grow(32) })
 }
@@ -177,7 +199,7 @@ func main() {
 		"grow 15: 1",
 		"grow 1: -1",
 		"load8 limit: trap wasm: memory access out of bounds",
-		"a page fits right past the reservation: true",
+		"the reservation ends at the limit and the guard: true",
 		"default grow 32: 1",
 	}, "\n")
 	if got != want {
@@ -231,12 +253,12 @@ func main() {
 	run("grow 15", func() any { return m.Grow(15) })
 	run("grow 1", func() any { return m.Grow(1) })
 	run("load8 limit", func() any { return m.Load8(limit) })
+	// A readable page right where the reservation ends, where it can be
+	// put (pageAboveSrc).
 	end := uintptr(unsafe.Pointer(unsafe.SliceData(m.Memory()))) + limit + guard
-	if !readablePageAt(end, plug) {
-		fmt.Println("past the reservation: no page there")
-		return
+	if readablePageAt(end, plug) {
+		*(*byte)(unsafe.Pointer(end)) = 0x5a
 	}
-	*(*byte)(unsafe.Pointer(end)) = 0x5a
 	run("load8 with an offset past the guard", func() any { return m.Load8Far(limit) })
 }
 `+pageAboveSrc, tc.opts))
