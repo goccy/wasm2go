@@ -2537,17 +2537,29 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 				// __memcap is reserveBytes clamped up to minBytes; for a
 				// shared memory it IS the ceiling, so a caller passing 0
 				// falls back to the declared maximum rather than to a
-				// headroom that could not grow later.
+				// headroom that could not grow later. __memcap is an int,
+				// and the ceiling can be more than an int holds where int
+				// is 32 bits: it is compared as a uint64, and what is
+				// assigned is the ceiling clamped to the largest int,
+				// min(ceiling, uint64(^uint(0)>>1)), a constant that fits
+				// int on every architecture.
+				maxInt := &ast.CallExpr{Fun: newID("uint64"), Args: []ast.Expr{&ast.BinaryExpr{
+					X:  &ast.UnaryExpr{Op: token.XOR, X: &ast.CallExpr{Fun: newID("uint"), Args: []ast.Expr{intLit(0)}}},
+					Op: token.SHR,
+					Y:  intLit(1),
+				}}}
 				body.List = append(body.List, &ast.IfStmt{
 					Cond: &ast.BinaryExpr{
-						X:  newID("__memcap"),
+						X:  &ast.CallExpr{Fun: newID("uint64"), Args: []ast.Expr{newID("__memcap")}},
 						Op: token.LSS,
 						Y:  ceiling,
 					},
 					Body: &ast.BlockStmt{List: []ast.Stmt{&ast.AssignStmt{
 						Tok: token.ASSIGN,
 						Lhs: []ast.Expr{newID("__memcap")},
-						Rhs: []ast.Expr{ceiling},
+						Rhs: []ast.Expr{&ast.CallExpr{Fun: newID("int"), Args: []ast.Expr{
+							&ast.CallExpr{Fun: newID("min"), Args: []ast.Expr{ceiling, maxInt}},
+						}}},
 					}}},
 				})
 				lenArg = newID("__memcap")
