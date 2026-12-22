@@ -181,7 +181,17 @@ func TestAsmMacrosAssembleSame(t *testing.T) {
 			}
 		}
 	}
-	for _, stem := range []string{"Fn", "Hp", "To", "Tb", "Ts", "Ty", "Ls", "Po"} {
+	stems := []string{"Fn", "Hp", "To", "Tb", "Ts", "Ty", "Ls"}
+	// gc reads runtime·x86HasPOPCNT only below GOAMD64=v2, and the
+	// capture compiles at the GOAMD64 of the environment.
+	amd64Level, err := exec.Command("go", "env", "GOAMD64").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(amd64Level)) == "v1" {
+		stems = append(stems, "Po")
+	}
+	for _, stem := range stems {
 		if !used[stem] {
 			t.Errorf("no file names a symbol by a %s macro; the fixtures no longer exercise it", stem)
 		}
