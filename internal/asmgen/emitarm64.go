@@ -244,7 +244,7 @@ func (archARM64) EmitReturn(b *strings.Builder, blk *ssa.Block, sig wasm.FuncTyp
 	rets := blk.Values[len(blk.Values)-k:]
 	for i, rv := range rets {
 		off := frame.resultOffsets[i]
-		retName := "ret"
+		retName := "r0"
 		if k > 1 {
 			retName = fmt.Sprintf("ret%d", i)
 		}

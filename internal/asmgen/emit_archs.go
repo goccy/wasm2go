@@ -306,12 +306,13 @@ func (archAMD64) EmitReturn(b *strings.Builder, blk *ssa.Block, sig wasm.FuncTyp
 	rets := blk.Values[len(blk.Values)-k:]
 	for i, rv := range rets {
 		off := frame.resultOffsets[i]
-		// Single-result is the common case; go vet asmdecl uses
-		// `ret+<off>(FP)` for the lone (unnamed) return. With ≥2
+		// Single-result is the common case; the declarations of the
+		// bodies name the lone result r0, which go vet asmdecl wants
+		// `r0+<off>(FP)` to match. With ≥2
 		// results we fall back to a positional name; the wasm
 		// lowering doesn't produce multi-result calls today so
 		// this branch is a future-proofing stub.
-		retName := "ret"
+		retName := "r0"
 		if k > 1 {
 			retName = fmt.Sprintf("ret%d", i)
 		}
