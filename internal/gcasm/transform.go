@@ -910,7 +910,12 @@ func Transform(fn *Fn, opts TransformOptions) (string, error) {
 						continue
 					}
 					if ca.Reg != "" {
-						fmt.Fprintf(&b, "\t%s %s, %d(SP)\n", StoreFor(ca.Kind), ca.Reg, ca.StackOf)
+						// (SP) is 0(SP), one byte shorter at every call.
+						slot := "(SP)"
+						if ca.StackOf != 0 {
+							slot = fmt.Sprintf("%d(SP)", ca.StackOf)
+						}
+						fmt.Fprintf(&b, "\t%s %s, %s\n", StoreFor(ca.Kind), ca.Reg, slot)
 						continue
 					}
 					// Stack-assigned under ABIInternal: the captured

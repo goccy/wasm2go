@@ -406,13 +406,21 @@ func TransformARM64(fn *Fn, opts TransformOptions) (string, error) {
 					fmt.Fprintf(&b, "gcasmdivs%s:\n", site)
 					divSpliced = true
 				}
-				for _, ca := range cargs {
+				for k := 0; k < len(cargs); k++ {
+					ca := cargs[k]
 					if ca.Kind == ArgV128 {
 						fmt.Fprintf(&b, "\tMOVD %d(RSP), R27\n", ca.SeqOf+8+maxOut)
 						fmt.Fprintf(&b, "\tMOVD R27, %d(RSP)\n", ca.StackOf+8)
 						fmt.Fprintf(&b, "\tMOVD %d(RSP), R27\n", ca.SeqOf+8+maxOut+8)
 						fmt.Fprintf(&b, "\tMOVD R27, %d(RSP)\n", ca.StackOf+8+8)
 						continue
+					}
+					if k+1 < len(cargs) {
+						if pair, ok := a64StorePair(ca, cargs[k+1], 8); ok {
+							fmt.Fprintf(&b, "\t%s (%s, %s), %d(RSP)\n", pair, ca.Reg, cargs[k+1].Reg, ca.StackOf+8)
+							k++
+							continue
+						}
 					}
 					if ca.Reg != "" {
 						fmt.Fprintf(&b, "\t%s %s, %d(RSP)\n", storeForARM64(ca.Kind), ca.Reg, ca.StackOf+8)
@@ -646,6 +654,40 @@ func a64RewriteSlots(txt string, local, delta int, args []RegAssignment, opts Tr
 		return fmt.Sprintf("%d(RSP)", off+local+8+delta)
 	})
 	return txt
+}
+
+// a64StorePair returns the store-pair instruction that writes the registers
+// of two arguments, lo and the one after it, into their ABI0 slots at base
+// plus their StackOf: the same bytes as the two single stores, with one
+// instruction. ok is false unless both are in registers of one width class,
+// hi's slot follows lo's, and lo's offset is one the instruction encodes (a
+// multiple of the width, at most 63 of them).
+func a64StorePair(lo, hi RegAssignment, base int) (pair string, ok bool) {
+	if lo.Reg == "" || hi.Reg == "" || lo.Kind == ArgV128 || hi.Kind == ArgV128 {
+		return "", false
+	}
+	store := storeForARM64(lo.Kind)
+	if storeForARM64(hi.Kind) != store {
+		return "", false
+	}
+	size := 8
+	switch store {
+	case "MOVD":
+		pair = "STP"
+	case "MOVW":
+		pair, size = "STPW", 4
+	case "FMOVD":
+		pair = "FSTPD"
+	case "FMOVS":
+		pair, size = "FSTPS", 4
+	default:
+		return "", false
+	}
+	off := base + lo.StackOf
+	if hi.StackOf != lo.StackOf+size || off%size != 0 || off < 0 || off > 63*size {
+		return "", false
+	}
+	return pair, true
 }
 
 // a64DivKind describes an inlineable wasm integer division helper.
