@@ -262,6 +262,7 @@ func (em *ssaEmitter) emitFuncBody(f *ssa.Func) (*ast.BlockStmt, error) {
 	em.scalarizeSimd(body, paramsV128)
 	compactVarDecls(body)
 	flattenElse(body)
+	simplifyJumps(body)
 	return body, nil
 }
 
@@ -476,12 +477,60 @@ func (em *ssaEmitter) emitMultiBlock(f *ssa.Func) (*ast.BlockStmt, error) {
 		emitExpr: emitExpr, labelSet: gotoTargets,
 	}
 
-	for _, blk := range f.Blocks {
+	for _, blk := range layoutBlocks(f) {
 		if err := em.emitBlockInto(blk, &body.List, flatEc); err != nil {
 			return nil, err
 		}
 	}
 	return body, nil
+}
+
+// layoutBlocks orders the blocks of f for the goto form: the entry first,
+// then each block followed, where that block is not placed yet, by the
+// successor it would fall through to: the only one of a Plain block, the
+// else edge of an If (else its then edge), the default of a BrTable. The
+// goto of that edge then goes to the statement after it, and
+// simplifyJumps drops it (or turns `if c { goto T }; goto E; T:` into
+// `if !c { goto E }`). A block no such chain reaches starts a chain of its
+// own, in the order of f.Blocks.
+func layoutBlocks(f *ssa.Func) []*ssa.Block {
+	placed := make(map[ssa.BlockID]bool, len(f.Blocks))
+	order := make([]*ssa.Block, 0, len(f.Blocks))
+	chain := func(b *ssa.Block) {
+		for b != nil && !placed[b.ID] {
+			placed[b.ID] = true
+			order = append(order, b)
+			b = fallthroughSucc(b, placed)
+		}
+	}
+	chain(f.Entry)
+	for _, b := range f.Blocks {
+		chain(b)
+	}
+	return order
+}
+
+// fallthroughSucc returns the successor b is laid out before (see
+// layoutBlocks), or nil.
+func fallthroughSucc(b *ssa.Block, placed map[ssa.BlockID]bool) *ssa.Block {
+	switch b.Kind {
+	case ssa.BlockPlain:
+		if len(b.Succs) == 1 {
+			return b.Succs[0].Block
+		}
+	case ssa.BlockIf:
+		if len(b.Succs) == 2 {
+			if s := b.Succs[1].Block; !placed[s.ID] {
+				return s
+			}
+			return b.Succs[0].Block
+		}
+	case ssa.BlockBrTable:
+		if b.TableDefault < len(b.Succs) {
+			return b.Succs[b.TableDefault].Block
+		}
+	}
+	return nil
 }
 
 // emitCtx carries the shared per-function goto-emitter state, plus (when `tramp`
