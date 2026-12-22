@@ -4542,13 +4542,21 @@ func (t *translator) emitHelpers() ([]ast.Decl, error) {
 	}
 	// memoryOutOfBounds, the value the out-of-bounds traps panic with, is a
 	// type with a method, which the function-only extraction above cannot
-	// see. It stays unexported in both layouts: only base's helpers make it.
+	// see. It stays unexported in both layouts, so that the trap value's
+	// dynamic type is the same; base exports an alias of it,
+	// MemoryOutOfBounds, for the memory64 checks of the other packages
+	// (oobType).
 	if t.helpers["wasm_trap_memory_oob"] {
 		for _, decl := range t.helpersFile.Decls {
 			switch d := decl.(type) {
 			case *ast.GenDecl:
 				if d.Tok == token.TYPE && len(d.Specs) == 1 && d.Specs[0].(*ast.TypeSpec).Name.Name == "memoryOutOfBounds" {
 					out = append(out, d)
+					if t.multiPackage {
+						out = append(out, &ast.GenDecl{Tok: token.TYPE, Specs: []ast.Spec{&ast.TypeSpec{
+							Name: newID("MemoryOutOfBounds"), Assign: 1, Type: newID("memoryOutOfBounds"),
+						}}})
+					}
 				}
 			case *ast.FuncDecl:
 				if d.Recv != nil && len(d.Recv.List) == 1 {

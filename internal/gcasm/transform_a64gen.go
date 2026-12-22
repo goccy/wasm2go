@@ -170,7 +170,7 @@ func TransformARM64(fn *Fn, opts TransformOptions) (string, error) {
 	}
 	// The out-of-bounds traps (memtrap.go): branches to them go to the
 	// function's stub, so their own offsets get no label.
-	oob := findMemTraps(insns, nopARM64, func(txt string) (int, bool) {
+	oob := findMemTraps(insns, memTrapARM64, func(txt string) (int, bool) {
 		m := a64BranchRe.FindStringSubmatch(txt)
 		if m == nil {
 			return 0, false
@@ -187,9 +187,6 @@ func TransformARM64(fn *Fn, opts TransformOptions) (string, error) {
 		if !jtTargets[off] {
 			delete(targets, off)
 		}
-	}
-	for off := range oob.loops {
-		delete(targets, off)
 	}
 	targetList := make([]int, 0, len(targets))
 	for off := range targets {

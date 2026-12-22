@@ -186,8 +186,8 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 			pkgFile.Decls = append(pkgFile.Decls, decl)
 		}
 		if t.mod.Memory64() && len(t.mod.MemorySpace()) > 0 {
-			// Its memory64 checks test the constant (guardedRef).
-			pkgFile.Decls = append(pkgFile.Decls, t.guardedLinearMemoryAlias())
+			// The names its memory64 checks use (memGuardDecls).
+			pkgFile.Decls = append(pkgFile.Decls, t.memGuardDecls()...)
 		}
 		pkgFile.Decls = append(pkgFile.Decls, bodies...)
 

@@ -719,7 +719,7 @@ func Transform(fn *Fn, opts TransformOptions) (string, error) {
 	}
 	// The out-of-bounds traps (memtrap.go): branches to them go to the
 	// function's stub, so their own offsets get no label.
-	oob := findMemTraps(insns, nopAMD64, func(txt string) (int, bool) {
+	oob := findMemTraps(insns, memTrapAMD64, func(txt string) (int, bool) {
 		m := branchNumRe.FindStringSubmatch(txt)
 		if m == nil {
 			return 0, false
@@ -736,9 +736,6 @@ func Transform(fn *Fn, opts TransformOptions) (string, error) {
 		if !jtTargets[off] {
 			delete(targets, off)
 		}
-	}
-	for off := range oob.loops {
-		delete(targets, off)
 	}
 
 	// Emit labels via a sorted pending list: a branch target whose
