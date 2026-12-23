@@ -1415,9 +1415,10 @@ func hostRawSyscall(number uintptr, args [6]uint64, ptrs uint32, mem []byte) (in
 
 // startCommand starts the command path with argv and env in dir (the host
 // process's directory when it is empty), its standard streams those of
-// streams, with syscall.StartProcess: os.StartProcess and os/exec take the
-// descriptor of each file with Fd, which turns a pipe or terminal the
-// runtime polls to blocking mode for good. Each host descriptor is borrowed
+// streams, with syscall.StartProcess, or WASIConfig.StartProcess when it is
+// set: os.StartProcess and os/exec take the descriptor of each file with
+// Fd, which turns a pipe or terminal the runtime polls to blocking mode for
+// good. Each host descriptor is borrowed
 // (withHostDescriptors) until the command has started. For a stream, the
 // command gets (commandSetup.add):
 //   - for a socket, the end of a pipe of the runtime's that it copies the
@@ -1464,7 +1465,12 @@ func (w *WasiStubs) startCommand(op, path string, argv, env []string, dir string
 				if err != nil {
 					return err
 				}
-				pid, _, err = syscall.StartProcess(path, argv, &syscall.ProcAttr{Dir: dir, Env: env, Files: files, Sys: sys})
+				attr := &syscall.ProcAttr{Dir: dir, Env: env, Files: files, Sys: sys}
+				if start := w.cfg.StartProcess; start != nil {
+					pid, err = start(path, argv, attr)
+					return err
+				}
+				pid, _, err = syscall.StartProcess(path, argv, attr)
 				return err
 			})
 		})
