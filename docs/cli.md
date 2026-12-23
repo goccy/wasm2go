@@ -15,7 +15,7 @@ runtime) is derived from the input.
 |---|---|
 | `-i` | Input wasm file (default: stdin). |
 | `-o` | Output Go file (default: stdout). Single-file output only. |
-| `-out-dir` | Output directory. Required when the function bodies exceed 1 MiB. |
+| `-out-dir` | Output directory. Required when the function bodies exceed 1 MiB. Existing files are overwritten but never removed: generate with a new version of wasm2go into an empty directory, since a file it no longer writes would still be built. |
 | `-pkg` | Go package name (default: `wasm2go`). |
 | `-import` | Go import path of the generated package (required). |
 | `-dump` | Print a summary of the module instead of generating code. |

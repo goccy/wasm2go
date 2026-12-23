@@ -35,82 +35,115 @@ func testBranchTarget(txt string) (int, bool) {
 }
 
 // TestFindMemTraps pins which instructions of a listing make an
-// out-of-bounds trap block: the helper's call with the padding before it,
-// and the no-op and the jump after it unless a branch from elsewhere names
-// them.
+// out-of-bounds trap block: the call of gopanic with the loads of its
+// arguments, memoryOutOfBounds's type and runtime.zerobase, the padding
+// before and between them, and the no-op after the call unless a branch
+// names it; and that no other panic makes one.
 func TestFindMemTraps(t *testing.T) {
-	const call = "CALL\tm/pkg.wasm_trap_memory_oob(SB)"
+	const (
+		typ   = "LEAQ\ttype:m/pkg.memoryOutOfBounds(SB), AX"
+		zero  = "LEAQ\truntime.zerobase(SB), BX"
+		call  = "CALL\truntime.gopanic(SB)"
+		typ64 = "MOVD\t$type:m/pkg/base.memoryOutOfBounds(SB), R0"
+		zer64 = "MOVD\t$runtime.zerobase(SB), R1"
+	)
 	for _, tc := range []struct {
 		name   string
+		arch   memTrapArch
 		insns  []Insn
 		tables map[int]bool
 		last   map[int]int
 		starts map[int]bool
-		loops  map[int]bool
 	}{
 		{
 			name: "a trap after a return",
 			insns: listing("0 CMPQ\tAX, BX", "3 JCC\t20", "5 RET",
-				"20 PCDATA\t$1, $1", "20 "+call, "25 "+nopAMD64, "26 JMP\t25", "28 RET"),
-			last: map[int]int{4: 6}, starts: map[int]bool{20: true}, loops: map[int]bool{25: true},
+				"20 "+typ, "27 "+zero, "34 PCDATA\t$1, $1", "34 "+call, "39 "+nopAMD64, "40 RET"),
+			last: map[int]int{3: 7}, starts: map[int]bool{20: true, 27: true, 34: true},
 		},
 		{
-			name:  "padding before the call belongs to the block",
-			insns: listing("0 JCC\t16", "2 RET", "16 NOP", "20 "+call, "25 "+nopAMD64, "26 NOP", "32 JMP\t25"),
-			last:  map[int]int{2: 6}, starts: map[int]bool{16: true, 20: true}, loops: map[int]bool{25: true},
+			name:  "padding before and between the loads belongs to the block",
+			insns: listing("0 JCC\t16", "2 RET", "16 NOP", "20 "+typ, "27 NOP", "28 "+zero, "35 NOP", "40 "+call),
+			last:  map[int]int{2: 7}, starts: map[int]bool{16: true, 20: true, 27: true, 28: true, 35: true, 40: true},
 		},
 		{
-			name:  "padding after the no-op that a branch names keeps the loop",
-			insns: listing("0 JCC\t26", "2 RET", "20 "+call, "25 "+nopAMD64, "26 NOP", "32 JMP\t25"),
-			last:  map[int]int{2: 2}, starts: map[int]bool{20: true}, loops: map[int]bool{},
+			name:  "the loads in the other order",
+			insns: listing("0 "+zero, "7 "+typ, "14 "+call),
+			last:  map[int]int{0: 2}, starts: map[int]bool{0: true, 7: true, 14: true},
 		},
 		{
-			name:  "the base package's exported helper",
-			insns: listing("0 CALL\tm/pkg/base.Wasm_trap_memory_oob(SB)", "5 "+nopAMD64, "6 JMP\t5"),
-			last:  map[int]int{0: 2}, starts: map[int]bool{0: true}, loops: map[int]bool{5: true},
+			name:  "two blocks in a row",
+			insns: listing("0 "+typ, "7 "+zero, "14 "+call, "19 "+typ, "26 "+zero, "33 "+call, "38 "+nopAMD64),
+			last:  map[int]int{0: 2, 3: 6}, starts: map[int]bool{0: true, 7: true, 14: true, 19: true, 26: true, 33: true},
 		},
 		{
-			name:  "another trap's loop is left alone",
-			insns: listing("0 CALL\tm/pkg.wasm_trap_unreachable(SB)", "5 "+nopAMD64, "6 JMP\t5"),
-			last:  map[int]int{}, starts: map[int]bool{}, loops: map[int]bool{},
+			name:  "arm64, with the base package's type",
+			arch:  memTrapARM64,
+			insns: listing("0 "+typ64, "8 "+zer64, "16 "+call, "20 "+nopARM64),
+			last:  map[int]int{0: 3}, starts: map[int]bool{0: true, 8: true, 16: true},
 		},
 		{
-			name:  "code after the call that is no jump stays",
-			insns: listing("0 "+call, "5 "+nopAMD64, "6 MOVQ\tAX, BX", "9 RET"),
-			last:  map[int]int{0: 1}, starts: map[int]bool{0: true}, loops: map[int]bool{},
+			name:  "a panic with another type is left alone",
+			insns: listing("0 LEAQ\ttype:m/pkg.other(SB), AX", "7 "+zero, "14 "+call),
+			last:  map[int]int{}, starts: map[int]bool{},
 		},
 		{
-			name:  "a jump to the loop of another block",
-			insns: listing("0 "+call, "5 JMP\t40", "7 "+call, "12 "+nopAMD64, "13 JMP\t40", "40 "+nopAMD64, "41 JMP\t40"),
-			last:  map[int]int{0: 1, 2: 4}, starts: map[int]bool{0: true, 7: true}, loops: map[int]bool{12: true},
+			name: "a panic with a pointer to the type, or an array of it, is left alone",
+			insns: listing("0 LEAQ\ttype:*m/pkg.memoryOutOfBounds(SB), AX", "7 "+zero, "14 "+call,
+				"19 LEAQ\ttype:[0]m/pkg.memoryOutOfBounds(SB), AX", "26 "+zero, "33 "+call),
+			last: map[int]int{}, starts: map[int]bool{},
 		},
 		{
-			name:  "a no-op that another branch names stays with its jump",
-			insns: listing("0 JCC\t7", "2 "+call, "7 "+nopAMD64, "8 JMP\t7"),
-			last:  map[int]int{1: 1}, starts: map[int]bool{2: true}, loops: map[int]bool{},
+			name:  "a panic with another value is left alone",
+			insns: listing("0 "+typ, "7 MOVQ\tCX, BX", "10 "+call),
+			last:  map[int]int{}, starts: map[int]bool{},
 		},
 		{
-			name:   "a no-op that a jump table names stays with its jump",
-			insns:  listing("0 "+call, "5 "+nopAMD64, "6 JMP\t5"),
-			tables: map[int]bool{5: true},
-			last:   map[int]int{0: 0}, starts: map[int]bool{0: true}, loops: map[int]bool{},
+			name:  "the type in another register is left alone",
+			insns: listing("0 LEAQ\ttype:m/pkg.memoryOutOfBounds(SB), CX", "7 "+zero, "14 "+call),
+			last:  map[int]int{}, starts: map[int]bool{},
 		},
 		{
-			name:  "a jump that another branch names stays",
-			insns: listing("0 JCC\t6", "2 "+call, "5 "+nopAMD64, "6 JMP\t5"),
-			last:  map[int]int{1: 1}, starts: map[int]bool{2: true}, loops: map[int]bool{},
+			name:  "a panic that a branch reaches past its first load is left alone",
+			insns: listing("0 JCC\t12", "2 RET", "5 "+typ, "12 "+zero, "19 "+call),
+			last:  map[int]int{}, starts: map[int]bool{},
 		},
 		{
-			name:   "a call that a jump table names",
-			insns:  listing("0 "+call, "5 "+nopAMD64, "6 JMP\t5"),
+			name:  "another call is left alone",
+			insns: listing("0 "+typ, "7 "+zero, "14 CALL\tm/pkg.f(SB)"),
+			last:  map[int]int{}, starts: map[int]bool{},
+		},
+		{
+			name:  "code after the call stays",
+			insns: listing("0 "+typ, "7 "+zero, "14 "+call, "19 MOVQ\tAX, BX", "22 RET"),
+			last:  map[int]int{0: 2}, starts: map[int]bool{0: true, 7: true, 14: true},
+		},
+		{
+			name:  "a no-op that a branch names stays",
+			insns: listing("0 JCC\t21", "2 RET", "3 "+typ, "10 "+zero, "16 "+call, "21 "+nopAMD64, "22 RET"),
+			last:  map[int]int{2: 4}, starts: map[int]bool{3: true, 10: true, 16: true},
+		},
+		{
+			name:   "a no-op that a jump table names stays",
+			insns:  listing("0 "+typ, "7 "+zero, "14 "+call, "19 "+nopAMD64),
+			tables: map[int]bool{19: true},
+			last:   map[int]int{0: 2}, starts: map[int]bool{0: true, 7: true, 14: true},
+		},
+		{
+			name:   "a block that a jump table names",
+			insns:  listing("0 "+typ, "7 "+zero, "14 "+call, "19 "+nopAMD64),
 			tables: map[int]bool{0: true},
-			last:   map[int]int{0: 2}, starts: map[int]bool{0: true}, loops: map[int]bool{5: true},
+			last:   map[int]int{0: 3}, starts: map[int]bool{0: true, 7: true, 14: true},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := findMemTraps(tc.insns, nopAMD64, testBranchTarget, tc.tables)
-			if !reflect.DeepEqual(got.last, tc.last) || !reflect.DeepEqual(got.starts, tc.starts) || !reflect.DeepEqual(got.loops, tc.loops) {
-				t.Errorf("got last %v starts %v loops %v, want last %v starts %v loops %v", got.last, got.starts, got.loops, tc.last, tc.starts, tc.loops)
+			arch := tc.arch
+			if arch.nop == "" {
+				arch = memTrapAMD64
+			}
+			got := findMemTraps(tc.insns, arch, testBranchTarget, tc.tables)
+			if !reflect.DeepEqual(got.last, tc.last) || !reflect.DeepEqual(got.starts, tc.starts) {
+				t.Errorf("got last %v starts %v, want last %v starts %v", got.last, got.starts, tc.last, tc.starts)
 			}
 		})
 	}

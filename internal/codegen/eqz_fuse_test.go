@@ -12,7 +12,7 @@ import (
 
 // TestEqzBranchFusion pins the emitted shape of the eqz→comparison
 // lowering end to end: a branch on i32.eqz renders as a direct Go
-// comparison (`l0 == int32(0)`), value uses render as
+// comparison (`l0 == 0`), value uses render as
 // `b2i32(x == 0)`, and the i32_eqz / i64_eqz helpers are gone from
 // the output entirely.
 func TestEqzBranchFusion(t *testing.T) {
@@ -36,15 +36,14 @@ func TestEqzBranchFusion(t *testing.T) {
 	if strings.Contains(src, "i32_eqz") || strings.Contains(src, "i64_eqz") {
 		t.Errorf("eqz helper survived in generated output")
 	}
-	if !strings.Contains(src, "l0 == int32(0)") {
-		t.Errorf("expected fused i32 comparison `l0 == int32(0)` in output:\n%s", src)
-	}
-	if !strings.Contains(src, "l0 == int64(0)") {
-		t.Errorf("expected fused i64 comparison `l0 == int64(0)` in output:\n%s", src)
+	// The zero takes the parameter's type, int32 or int64, so it is
+	// written untyped at both widths.
+	if n := strings.Count(src, "b2i32(l0 == 0)"); n != 2 {
+		t.Errorf("expected the fused comparison `b2i32(l0 == 0)` in value32 and value64, found %d:\n%s", n, src)
 	}
 	// Branch position must be a bare `if x == 0`, not `!= 0` on a
 	// materialized 0/1.
-	if !strings.Contains(src, "if l0 == int32(0)") {
-		t.Errorf("expected branch-fused `if l0 == int32(0)` in output:\n%s", src)
+	if !strings.Contains(src, "if l0 == 0") {
+		t.Errorf("expected branch-fused `if l0 == 0` in output:\n%s", src)
 	}
 }

@@ -374,14 +374,16 @@ func assignBlockRegHomes(blk *ssa.Block, f *ssa.Func, plan *funcPlan) {
 	}
 
 	expireAt := func(idx int) {
-		for r, e := range gpActive {
-			if e.lastIdx < idx {
+		// In pool order: the order registers return in decides which
+		// value takes which, so the output must not follow the maps'.
+		for _, r := range gpPool {
+			if e, ok := gpActive[r]; ok && e.lastIdx < idx {
 				delete(gpActive, r)
 				pushFree(&gpFree, r)
 			}
 		}
-		for r, e := range sseActive {
-			if e.lastIdx < idx {
+		for _, r := range ssePool {
+			if e, ok := sseActive[r]; ok && e.lastIdx < idx {
 				delete(sseActive, r)
 				pushFree(&sseFree, r)
 			}

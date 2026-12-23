@@ -3,7 +3,6 @@ package transpile_test
 import (
 	"bytes"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -60,15 +59,11 @@ func main() {
 	fmt.Println(m.Intarith(-123456, 789), m.Widen(-32768, 32767), m.Memv(0), m.Shuf(0x55), m.Cmpmask(-5, 3))
 }
 `))
-	cmd := exec.Command("go", "run", ".")
-	cmd.Dir = dir
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("go run: %v\n%s", err, out)
-	}
-	got := strings.TrimSpace(string(out))
 	// Values verified against the wazero reference in the codegen fixture test.
-	if want := "1646524174 2147451134 437725748 176 131342"; got != want {
-		t.Fatalf("got %q, want %q", got, want)
+	const want = "1646524174 2147451134 437725748 176 131342"
+	for level, out := range goRunAtCPULevels(t, dir) {
+		if got := strings.TrimSpace(out); got != want {
+			t.Errorf("%s: got %q, want %q", level, got, want)
+		}
 	}
 }

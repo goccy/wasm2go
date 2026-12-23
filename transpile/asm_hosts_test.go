@@ -1,0 +1,74 @@
+package transpile_test
+
+import (
+	"os"
+	"os/exec"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/goccy/wasm2go/internal/testfixture"
+	"github.com/goccy/wasm2go/transpile"
+)
+
+// TestAsmHosts pins which hosts build the assembly bodies: every amd64 and
+// arm64 one for a wasm32 module, and for a memory64 module those whose linear
+// memory is a reservation, since the assembly compares an address with the
+// reservation's limit and not with memory.size. Every host builds the package
+// with exactly one of the two bodies.
+func TestAsmHosts(t *testing.T) {
+	const mainSrc = `package main
+
+import "prog/pkg"
+
+func main() { _ = pkg.New() }
+`
+	for _, module := range []struct {
+		fixture string
+		mem64   bool
+	}{{"cg_memops.wasm", false}, {"cg_mem64_exact_bounds.wasm", true}} {
+		for _, multi := range []bool{false, true} {
+			dir, _ := writeProgram(t, testfixture.Wasm(t, module.fixture), transpile.Options{}, multi, mainSrc)
+			for _, host := range []struct {
+				os, arch, level string
+				reserved        bool
+			}{
+				{"linux", "amd64", "v1", true},
+				{"linux", "amd64", "v3", true},
+				{"linux", "arm64", "", true},
+				{"darwin", "amd64", "v1", true},
+				{"darwin", "arm64", "", true},
+				{"windows", "amd64", "v1", false},
+				{"windows", "amd64", "v2", false},
+				{"windows", "arm64", "", false},
+				{"freebsd", "amd64", "v1", false},
+				{"openbsd", "arm64", "", false},
+				{"linux", "386", "", false},
+			} {
+				env := append(os.Environ(), "GOOS="+host.os, "GOARCH="+host.arch, "GOAMD64="+host.level, "CGO_ENABLED=0")
+				list := exec.Command("go", "list", "-f", "{{range .GoFiles}}{{.}} {{end}}{{range .SFiles}}{{.}} {{end}}", "./pkg/...")
+				list.Dir, list.Env = dir, env
+				out, err := list.CombinedOutput()
+				if err != nil {
+					t.Fatalf("%s %v: go list: %v\n%s", module.fixture, host, err, out)
+				}
+				files := strings.Fields(string(out))
+				asm := slices.Contains(files, host.arch+".s")
+				pure := slices.ContainsFunc(files, func(f string) bool {
+					return strings.HasSuffix(f, "_pure.go") && f != "alias_pure.go"
+				})
+				if want := host.arch != "386" && (host.reserved || !module.mem64); asm != want || pure == want {
+					t.Errorf("%s, multi=%v, %v: assembly %v, Go bodies %v; want the assembly: %v", module.fixture, multi, host, asm, pure, want)
+				}
+				if host.os != "windows" && host.level != "v3" {
+					continue
+				}
+				build := exec.Command("go", "build", "-o", os.DevNull, ".")
+				build.Dir, build.Env = dir, env
+				if out, err := build.CombinedOutput(); err != nil {
+					t.Errorf("%s, multi=%v, %v: go build: %v\n%s", module.fixture, multi, host, err, out)
+				}
+			}
+		}
+	}
+}

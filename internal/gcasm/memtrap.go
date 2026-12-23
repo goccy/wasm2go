@@ -8,54 +8,84 @@ import (
 // The out-of-bounds traps of a captured body
 //
 // The generated code ends each failing memory64 bounds check where it
-// fails, with a call of the trap helper and an empty loop (see trapStmt in
-// internal/codegen), and gc compiles each into a block of its own:
+// fails, with a panic of the trap's value, a memoryOutOfBounds (see
+// trapStmt in internal/codegen), and gc compiles each into a block of its
+// own that loads the arguments of runtime.gopanic, the interface's type
+// and data words, and calls it:
 //
-//	<padding (NOP), where gc aligns the call>
-//	CALL <pkg>.wasm_trap_memory_oob(SB)
-//	<a no-op>
-//	JMP <the empty loop: that no-op, or the loop of another such block>
+//	<padding (NOP), where gc aligns the call, around the loads>
+//	LEAQ type:<pkg>.memoryOutOfBounds(SB), AX   (arm64: MOVD $type:..., R0)
+//	LEAQ runtime.zerobase(SB), BX               (arm64: MOVD $runtime.zerobase(SB), R1)
+//	CALL runtime.gopanic(SB)
+//	<a no-op, where something follows the call>
 //
-// The trap takes no value of the function and never returns, so every such
-// block of a function is the same code, and what follows the call runs
-// only if a branch from elsewhere lands on it. The transforms replace the
-// blocks by one stub at the function's end, which calls the package's
-// gcasmTrapMemoryOOB (it calls the same helper): a branch to such a block
-// goes to the stub instead, and the block itself is left out, or is a jump
-// to the stub where the instruction before it can fall into it. The no-op
-// and the jump after a call go with it unless a branch from outside the
-// block names them.
+// The panic takes no value of the function and never returns, so every
+// such block of a function is the same code, and what follows the call
+// runs only if a branch from elsewhere lands on it. The transforms replace
+// the blocks by one stub at the function's end, which calls the package's
+// gcasmTrapMemoryOOB (it panics with the same value, through
+// wasm_trap_memory_oob): a branch to such a block goes to the stub
+// instead, and the block itself is left out, or is a jump to the stub
+// where the instruction before it can fall into it. The no-op after a call
+// goes with it unless a branch names it.
 //
 // The stub is the last code of the function. A conditional branch reaches
 // 1 MiB on arm64: in a function longer than that the assembler turns a
 // branch to the stub into a short branch around a jump.
 
-// memTrapLabel labels the stub.
-const memTrapLabel = "gcasmmemoob"
+// memTrapLabel labels the stub. A label is scoped to its function, and the
+// other labels of a transformed function are all longer than one letter:
+// the names of the targets of the listing's branches, lower case
+// (branchLabelName; the listing's own labels do not survive), and the
+// labels of the splices' code (jtN_M, gcasmfx..., gcasmdiv...,
+// gcasmsimdoob). It names no register on amd64 or arm64, and a label is
+// no symbol, so no symbol clashes with it either.
+const memTrapLabel = "T"
 
-// The no-op gc puts after a call that ends a block, and where an inlined
-// call starts, as each architecture's listing spells it.
+// memTrapArch is how one architecture's listing spells the blocks of
+// panic(memoryOutOfBounds{}): the no-op gc puts after a call that ends a
+// block, and where an inlined call starts; the load of the type
+// descriptor of memoryOutOfBounds into the register of gopanic's first
+// argument word (that type itself: the descriptor of *memoryOutOfBounds or
+// of an array of it is spelled with a '*' or brackets before the package
+// path, which holds none); and the load of runtime.zerobase, the address gc gives
+// every value of no size, into the register of its second.
+type memTrapArch struct {
+	nop      string
+	typeLoad *regexp.Regexp
+	zeroLoad string
+}
+
+// The no-op of each architecture's listing.
 const (
 	nopAMD64 = "XCHGL\tAX, AX"
 	nopARM64 = "HINT\t$0"
 )
 
-// memTrapCallRe matches the call of the out-of-bounds trap helper, which
-// is wasm_trap_memory_oob in a single package and base's
-// Wasm_trap_memory_oob in the multi-package layout.
-var memTrapCallRe = regexp.MustCompile(`^CALL\t[^\s(]*\.[wW]asm_trap_memory_oob\(SB\)$`)
+var (
+	memTrapAMD64 = memTrapArch{
+		nop:      nopAMD64,
+		typeLoad: regexp.MustCompile(`^LEAQ\ttype:[^\s(*[\]]*\.memoryOutOfBounds\(SB\), AX$`),
+		zeroLoad: "LEAQ\truntime.zerobase(SB), BX",
+	}
+	memTrapARM64 = memTrapArch{
+		nop:      nopARM64,
+		typeLoad: regexp.MustCompile(`^MOVD\t\$type:[^\s(*[\]]*\.memoryOutOfBounds\(SB\), R0$`),
+		zeroLoad: "MOVD\t$runtime.zerobase(SB), R1",
+	}
+)
+
+// memTrapCall is the call that ends a trap block.
+const memTrapCall = "CALL\truntime.gopanic(SB)"
 
 // memTraps are the out-of-bounds trap blocks of a body.
 type memTraps struct {
 	// last maps the index of a block's first instruction to the index of
 	// its last.
 	last map[int]int
-	// starts holds the offsets a branch to a block names: those of its
-	// padding and of its call.
+	// starts holds the offsets of a block's instructions up to its call,
+	// the offsets a branch to the block names.
 	starts map[int]bool
-	// loops holds the offsets of the no-ops that go with their blocks, which
-	// nothing but the blocks' own jumps names: they need no label.
-	loops map[int]bool
 }
 
 // isInlineMark reports whether insns[idx] is the no-op, nop, that gc
@@ -83,11 +113,11 @@ func isListingData(txt string) bool {
 	return strings.HasPrefix(txt, "PCDATA") || strings.HasPrefix(txt, "FUNCDATA")
 }
 
-// findMemTraps finds the out-of-bounds trap blocks of insns, whose no-op is
-// nop. target returns the offset a branch instruction names, and tables
+// findMemTraps finds the out-of-bounds trap blocks of insns, a listing of
+// arch. target returns the offset a branch instruction names, and tables
 // holds the offsets the function's jump tables name.
-func findMemTraps(insns []Insn, nop string, target func(txt string) (int, bool), tables map[int]bool) *memTraps {
-	out := &memTraps{last: map[int]int{}, starts: map[int]bool{}, loops: map[int]bool{}}
+func findMemTraps(insns []Insn, arch memTrapArch, target func(txt string) (int, bool), tables map[int]bool) *memTraps {
+	out := &memTraps{last: map[int]int{}, starts: map[int]bool{}}
 	refs := map[int]int{}
 	for off := range tables {
 		refs[off]++
@@ -97,77 +127,59 @@ func findMemTraps(insns []Insn, nop string, target func(txt string) (int, bool),
 			refs[t]++
 		}
 	}
-	// next is the index of the instruction after i, past listing data and
-	// padding, or -1. Padding that a branch names (it has an offset of its
-	// own then, before the instruction after it) is an instruction here,
-	// which ends the block.
-	next := func(i int) int {
-		for j := i + 1; j < len(insns); j++ {
-			if isListingData(insns[j].Text) {
-				continue
-			}
-			if insns[j].Text != "NOP" {
-				return j
-			}
-			if refs[insns[j].Off] > 0 {
-				for k := j + 1; k < len(insns); k++ {
-					if isListingData(insns[k].Text) || insns[k].Text == "NOP" {
-						continue
-					}
-					if insns[k].Off != insns[j].Off {
-						return j
-					}
-					break
-				}
-			}
-		}
-		return -1
-	}
 	for i, in := range insns {
-		if !memTrapCallRe.MatchString(in.Text) {
+		if in.Text != memTrapCall {
 			continue
 		}
-		// What follows the call and dies with it: the no-op and an
-		// unconditional jump, each unless a branch other than that jump
-		// names it.
+		// The block starts at the loads of the call's arguments, with the
+		// padding before and between them. A call of gopanic without both
+		// is some other panic, which the transform does not take; so is
+		// one that a branch reaches past its first load, where the
+		// argument may come from elsewhere.
+		first, load := i, -1
+		typed, zero := false, false
+	scan:
+		for j := i - 1; j >= 0; j-- {
+			txt := insns[j].Text
+			switch {
+			case isListingData(txt):
+				continue
+			case txt == "NOP":
+			case !typed && arch.typeLoad.MatchString(txt):
+				typed, load = true, j
+			case !zero && txt == arch.zeroLoad:
+				zero, load = true, j
+			default:
+				break scan
+			}
+			first = j
+		}
+		if !typed || !zero {
+			continue
+		}
+		entered := false
+		for j := load + 1; j <= i; j++ {
+			if insns[j].Off != insns[load].Off && refs[insns[j].Off] > 0 {
+				entered = true
+			}
+		}
+		if entered {
+			continue
+		}
+		// The no-op after the call goes with it, unless a branch names
+		// it. Padding that a branch names (it has an offset of its own
+		// then, before the instruction after it) ends the block.
 		last := i
-		loop, jmp := -1, -1
-		k := next(i)
-		if k >= 0 && insns[k].Text == nop {
-			loop, k = k, next(k)
-		}
-		jmpTarget := -1
-		if k >= 0 && strings.HasPrefix(insns[k].Text, "JMP\t") {
-			if t, ok := target(insns[k].Text); ok {
-				jmp, jmpTarget = k, t
+		for k := i + 1; k < len(insns); k++ {
+			txt := insns[k].Text
+			if isListingData(txt) {
+				continue
 			}
-		}
-		// named reports whether a branch from outside the block names
-		// the instruction at idx.
-		named := func(idx int) bool {
-			n := refs[insns[idx].Off]
-			if jmp >= 0 && jmpTarget == insns[idx].Off {
-				n--
+			if txt == arch.nop && refs[insns[k].Off] == 0 {
+				last = k
 			}
-			return n > 0
-		}
-		switch {
-		case loop >= 0 && named(loop):
-			// The no-op is reached from elsewhere: it and what follows
-			// stay.
-		case jmp >= 0 && !named(jmp):
-			last = jmp
-			if loop >= 0 {
-				out.loops[insns[loop].Off] = true
-			}
-		case loop >= 0 && jmp < 0:
-			last = loop
-		}
-		// The block starts at the padding before the call.
-		first := i
-		for j := i - 1; j >= 0 && (isListingData(insns[j].Text) || insns[j].Text == "NOP"); j-- {
-			if insns[j].Text == "NOP" {
-				first = j
+			if txt != "NOP" || refs[insns[k].Off] > 0 {
+				break
 			}
 		}
 		for j := first; j <= i; j++ {

@@ -208,7 +208,7 @@ var a64SimdSpliceTab = map[string][]string{
 }
 
 // x64SimdSpliceTab: op → amd64 body lines (native Go asm, SSE,
-// x86-64-v2 baseline — the same guard as the helper bodies).
+// up to SSE4.2: the function runs where HasAVX is true).
 var x64SimdSpliceTab = map[string][]string{
 	"f32x4_abs": {"MOVOU ·simdConstAbs32(SB), X3", "ANDPS X3, X0"},
 	"f32x4_add": {"ADDPS X1, X0"},

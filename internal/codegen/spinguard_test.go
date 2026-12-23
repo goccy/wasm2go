@@ -2,6 +2,7 @@ package codegen_test
 
 import (
 	"bytes"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -40,20 +41,33 @@ func translateSpinguard(t *testing.T) (string, string, codegen.Result) {
 // plain (non-atomic) load, must stay untouched.
 func TestSpinGuardInjection(t *testing.T) {
 	_, all, _ := translateSpinguard(t)
-	if got := strings.Count(all, "__spinGuard++"); got != 4 {
-		t.Errorf("spin guard sites = %d, want 4 (bare_spin, bare_spin64, big_spin, rmw_spin)", got)
+	// The guard: the counter steps, and once in an interval (a mask of
+	// the counter) the loop calls spinRelax. The counter is a local whose
+	// name the emitter picks.
+	guards := regexp.MustCompile(`(\w+)\+\+\n\s*if (\w+)&(\d+) == 0 \{\n\s*spinRelax\(\)`).FindAllStringSubmatch(all, -1)
+	if len(guards) != 4 {
+		t.Errorf("spin guard sites = %d, want 4 (bare_spin, bare_spin64, big_spin, rmw_spin)", len(guards))
+	}
+	masks := map[string]int{}
+	for _, g := range guards {
+		if g[1] != g[2] {
+			t.Errorf("spin guard steps %s but tests %s", g[1], g[2])
+		}
+		masks[g[3]]++
+		// The counter is a uint32 local.
+		decl := regexp.MustCompile(`\bvar (\w+, )*` + regexp.QuoteMeta(g[1]) + `(, \w+)* uint32\n`)
+		if !decl.MatchString(all) {
+			t.Errorf("spin guard counter %s has no uint32 declaration", g[1])
+		}
 	}
 	// The minimal spins get the widest interval; big_spin's body carries
 	// dozens of values, so its derived interval is proportionally
 	// shorter — the guard budget is time, not iterations.
-	if got := strings.Count(all, "if __spinGuard&16383 == 0 {"); got != 3 {
-		t.Errorf("spin guard cold branches at max interval = %d, want 3", got)
+	if masks["16383"] != 3 {
+		t.Errorf("spin guard cold branches at max interval = %d, want 3", masks["16383"])
 	}
-	if got := strings.Count(all, "if __spinGuard&2047 == 0 {"); got != 1 {
-		t.Errorf("spin guard cold branches at derived big-body interval = %d, want 1", got)
-	}
-	if got := strings.Count(all, "var __spinGuard uint32"); got != 4 {
-		t.Errorf("__spinGuard declarations = %d, want 4", got)
+	if masks["2047"] != 1 {
+		t.Errorf("spin guard cold branches at derived big-body interval = %d, want 1", masks["2047"])
 	}
 	if !strings.Contains(all, "func spinRelax(") {
 		t.Error("spinRelax helper source not included")

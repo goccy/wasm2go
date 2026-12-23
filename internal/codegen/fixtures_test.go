@@ -257,6 +257,42 @@ var fixtures = []fixture{
 			{export: "memv", args: []uint64{0}, argTypes: []wasm.ValType{wasm.ValI32}, resType: wasm.ValI32},
 		},
 	},
+	{
+		// Integer constants written without their conversion where the
+		// position gives them their type, and unsigned conversions
+		// without the ui32/ui64 helpers: edge values on both sides.
+		name: "cg_untyped_consts.wasm",
+		calls: func() []call {
+			i32, i64 := wasm.ValI32, wasm.ValI64
+			min64 := uint64(1) << 63
+			var cs []call
+			for _, a := range []uint64{0, 5, u32(-1), u32(-2), u32(-2147483648), 0x7fffffff} {
+				for _, name := range []string{"ltu_m1", "leu_m2_left", "add_min32", "sub_neg", "and_neg", "lts_m1", "shl_33", "shl_m1", "shrs_31", "shru_const_left", "shl_const_left", "ret_m1", "globals"} {
+					cs = append(cs, call{export: name, args: []uint64{a}, argTypes: []wasm.ValType{i32}, resType: i32})
+				}
+			}
+			for _, a := range []uint64{0, 3, ^uint64(0), min64, min64 - 1, min64 + 1} {
+				for _, name := range []string{"ltu64_min", "leu64_m1_left", "eq_min64"} {
+					cs = append(cs, call{export: name, args: []uint64{a}, argTypes: []wasm.ValType{i64}, resType: i32})
+				}
+				for _, name := range []string{"mul_neg64", "add_min64", "shru64_65", "shru64_const_left", "call_consts"} {
+					cs = append(cs, call{export: name, args: []uint64{a}, argTypes: []wasm.ValType{i64}, resType: i64})
+				}
+			}
+			for i := range cs {
+				if cs[i].export == "globals" {
+					cs[i].resType = i64
+				}
+			}
+			cs = append(cs,
+				call{export: "ret_min64", resType: i64},
+				call{export: "stores", args: []uint64{64}, argTypes: []wasm.ValType{i32}, resType: i64},
+				call{export: "loop_sum", args: []uint64{u32(-5)}, argTypes: []wasm.ValType{i32}, resType: i64},
+				call{export: "loop_sum", args: []uint64{4}, argTypes: []wasm.ValType{i32}, resType: i64},
+			)
+			return cs
+		}(),
+	},
 }
 
 func TestFixtures(t *testing.T) {

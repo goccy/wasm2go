@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -79,20 +78,9 @@ func runOOBPrograms(t *testing.T, fixture, mainSrc string, fns []int, direct boo
 				if !pure {
 					requireAsmBodies(t, dir, names, direct)
 				}
-				envs := [][]string{nil}
-				if !pure && runtime.GOARCH == "amd64" {
-					envs = [][]string{{"GOAMD64=v2"}, {"GOAMD64=v1"}}
-				}
-				for _, env := range envs {
-					cmd := exec.Command("go", "run", ".")
-					cmd.Dir = dir
-					cmd.Env = append(os.Environ(), env...)
-					out, err := cmd.CombinedOutput()
-					if err != nil {
-						t.Fatalf("go run %v: %v\n%s", env, err, out)
-					}
-					if got := strings.TrimSpace(string(out)); got != want {
-						t.Errorf("env %v: got\n%s\nwant\n%s", env, got, want)
+				for level, out := range goRunAtCPULevels(t, dir) {
+					if got := strings.TrimSpace(out); got != want {
+						t.Errorf("%s: got\n%s\nwant\n%s", level, got, want)
 					}
 				}
 			})

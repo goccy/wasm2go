@@ -78,6 +78,17 @@ type ssaEmitter struct {
 	// curFn is the function whose body is being emitted; the fusion
 	// pass keys direct-asm window retention off its name.
 	curFn *ssa.Func
+
+	// untypedInts (per function) lets the emitter write integer
+	// constants without their conversion where the position gives them
+	// their type, and convert to unsigned without the ui32/ui64 helpers
+	// where the operand is never constant (see untypedInt). emitFuncBody
+	// sets it from the function's SSA: false when the function has SIMD
+	// values, whose passes read those spellings from the AST. It is a
+	// field because the emitters decide per operand and the answer is a
+	// property of the whole function; the zero value keeps the typed
+	// spellings for emitOp calls outside emitFuncBody.
+	untypedInts bool
 }
 
 // simdCallMark records, for one emitted SIMD helper call, which
@@ -134,6 +145,7 @@ func (em *ssaEmitter) emitFuncBody(f *ssa.Func) (*ast.BlockStmt, error) {
 	em.simdCalls = nil
 	em.simdConsts = nil
 	em.curFn = f
+	em.untypedInts = !funcHasSimd(f)
 	em.spinHeaders = spinGuardHeaders(f)
 	em.spinGuardEmitted = false
 	em.planSteps(f)
@@ -250,6 +262,7 @@ func (em *ssaEmitter) emitFuncBody(f *ssa.Func) (*ast.BlockStmt, error) {
 	em.scalarizeSimd(body, paramsV128)
 	compactVarDecls(body)
 	flattenElse(body)
+	simplifyJumps(body)
 	return body, nil
 }
 
@@ -464,12 +477,60 @@ func (em *ssaEmitter) emitMultiBlock(f *ssa.Func) (*ast.BlockStmt, error) {
 		emitExpr: emitExpr, labelSet: gotoTargets,
 	}
 
-	for _, blk := range f.Blocks {
+	for _, blk := range layoutBlocks(f) {
 		if err := em.emitBlockInto(blk, &body.List, flatEc); err != nil {
 			return nil, err
 		}
 	}
 	return body, nil
+}
+
+// layoutBlocks orders the blocks of f for the goto form: the entry first,
+// then each block followed, where that block is not placed yet, by the
+// successor it would fall through to: the only one of a Plain block, the
+// else edge of an If (else its then edge), the default of a BrTable. The
+// goto of that edge then goes to the statement after it, and
+// simplifyJumps drops it (or turns `if c { goto T }; goto E; T:` into
+// `if !c { goto E }`). A block no such chain reaches starts a chain of its
+// own, in the order of f.Blocks.
+func layoutBlocks(f *ssa.Func) []*ssa.Block {
+	placed := make(map[ssa.BlockID]bool, len(f.Blocks))
+	order := make([]*ssa.Block, 0, len(f.Blocks))
+	chain := func(b *ssa.Block) {
+		for b != nil && !placed[b.ID] {
+			placed[b.ID] = true
+			order = append(order, b)
+			b = fallthroughSucc(b, placed)
+		}
+	}
+	chain(f.Entry)
+	for _, b := range f.Blocks {
+		chain(b)
+	}
+	return order
+}
+
+// fallthroughSucc returns the successor b is laid out before (see
+// layoutBlocks), or nil.
+func fallthroughSucc(b *ssa.Block, placed map[ssa.BlockID]bool) *ssa.Block {
+	switch b.Kind {
+	case ssa.BlockPlain:
+		if len(b.Succs) == 1 {
+			return b.Succs[0].Block
+		}
+	case ssa.BlockIf:
+		if len(b.Succs) == 2 {
+			if s := b.Succs[1].Block; !placed[s.ID] {
+				return s
+			}
+			return b.Succs[0].Block
+		}
+	case ssa.BlockBrTable:
+		if b.TableDefault < len(b.Succs) {
+			return b.Succs[b.TableDefault].Block
+		}
+	}
+	return nil
 }
 
 // emitCtx carries the shared per-function goto-emitter state, plus (when `tramp`
@@ -509,7 +570,7 @@ func (em *ssaEmitter) edge(ec *emitCtx, pred, succ *ssa.Block, predIdx int) ([]a
 	if err != nil {
 		return nil, err
 	}
-	s, err := ec.edge(pred, succ, predIdx)
+	s, err := ec.edge(em, pred, succ, predIdx)
 	if err != nil {
 		return nil, err
 	}
@@ -518,9 +579,9 @@ func (em *ssaEmitter) edge(ec *emitCtx, pred, succ *ssa.Block, predIdx int) ([]a
 
 // edge emits the pred→succ transition: phi edge-copies, the __inTryN clears
 // for every try body this edge leaves (trampoline), then the goto.
-func (ec *emitCtx) edge(pred, succ *ssa.Block, predIdx int) ([]ast.Stmt, error) {
+func (ec *emitCtx) edge(em *ssaEmitter, pred, succ *ssa.Block, predIdx int) ([]ast.Stmt, error) {
 	tmp := &ast.BlockStmt{}
-	if err := emitPhiAssignsFor(tmp, pred, succ, predIdx, ec.emitExpr, ec.stagedPhi); err != nil {
+	if err := em.emitPhiAssignsFor(tmp, pred, succ, predIdx, ec.emitExpr, ec.stagedPhi); err != nil {
 		return nil, err
 	}
 	out := tmp.List
@@ -536,11 +597,12 @@ func (ec *emitCtx) edge(pred, succ *ssa.Block, predIdx int) ([]ast.Stmt, error) 
 // ret emits a BlockRet terminator: a plain `return <vals>` at function level, or
 // — in the trampoline — a flag-set + `return nil` so the return escapes the
 // closure and is re-issued by the trampoline loop.
-func (ec *emitCtx) ret(blk *ssa.Block) ([]ast.Stmt, error) {
+func (ec *emitCtx) ret(em *ssaEmitter, blk *ssa.Block) ([]ast.Stmt, error) {
 	nRes := len(ec.f.Sig.Results)
 	results := make([]ast.Expr, nRes)
+	var retVals []*ssa.Value
 	if nRes > 0 {
-		retVals := blk.Values[len(blk.Values)-nRes:]
+		retVals = blk.Values[len(blk.Values)-nRes:]
 		for i, rv := range retVals {
 			if rv.Op != ssa.OpCopy {
 				return nil, fmt.Errorf("ssa emit: expected OpCopy at Ret tail, got %v", rv.Op)
@@ -553,6 +615,9 @@ func (ec *emitCtx) ret(blk *ssa.Block) ([]ast.Stmt, error) {
 		}
 	}
 	if ec.tramp == nil {
+		for i, rv := range retVals {
+			results[i] = em.untypedInt(rv.Args[0], results[i])
+		}
 		return []ast.Stmt{&ast.ReturnStmt{Results: results}}, nil
 	}
 	out := []ast.Stmt{assignBool(ec.tramp.retVar, true)}
@@ -622,7 +687,7 @@ func (em *ssaEmitter) emitBlockInto(blk *ssa.Block, out *[]ast.Stmt, ec *emitCtx
 			*out = append(*out, &ast.AssignStmt{
 				Tok: token.ASSIGN,
 				Lhs: []ast.Expr{newID(varNameForValue(v))},
-				Rhs: []ast.Expr{rhs},
+				Rhs: []ast.Expr{em.untypedInt(v, rhs)},
 			})
 		} else if v.HasSideEffect() {
 			stmt, err := em.emitSideEffectStmt(v, ec.emitExpr)
@@ -691,7 +756,7 @@ func (em *ssaEmitter) emitBlockInto(blk *ssa.Block, out *[]ast.Stmt, ec *emitCtx
 		}
 		*out = append(*out, &ast.SwitchStmt{Tag: selExpr, Body: swBody})
 	case ssa.BlockRet:
-		s, err := ec.ret(blk)
+		s, err := ec.ret(em, blk)
 		if err != nil {
 			return err
 		}
@@ -732,7 +797,7 @@ func (em *ssaEmitter) emitBlockInto(blk *ssa.Block, out *[]ast.Stmt, ec *emitCtx
 // `__phiN` temp first and the phi vars assigned from the temps. Phis
 // not in stagedPhi (the common if/else merge) get a plain, direct
 // `vN = rhs` copy — so the emitted Go mirrors the SSA without noise.
-func emitPhiAssignsFor(dst *ast.BlockStmt, pred, succ *ssa.Block, predIdx int, emitExpr func(*ssa.Value) (ast.Expr, error), stagedPhi map[ssa.ValueID]bool) error {
+func (em *ssaEmitter) emitPhiAssignsFor(dst *ast.BlockStmt, pred, succ *ssa.Block, predIdx int, emitExpr func(*ssa.Value) (ast.Expr, error), stagedPhi map[ssa.ValueID]bool) error {
 	type copyPair struct {
 		phi    *ssa.Value
 		rhs    ast.Expr
@@ -756,7 +821,9 @@ func emitPhiAssignsFor(dst *ast.BlockStmt, pred, succ *ssa.Block, predIdx int, e
 		if err != nil {
 			return err
 		}
-		copies = append(copies, copyPair{phi: v, rhs: rhs, staged: stagedPhi[v.ID]})
+		// The phi variable and its staging temp are declared with the
+		// phi's type, which is src's.
+		copies = append(copies, copyPair{phi: v, rhs: em.untypedInt(src, rhs), staged: stagedPhi[v.ID]})
 	}
 	if len(copies) == 0 {
 		return nil
@@ -810,19 +877,11 @@ func (em *ssaEmitter) emitBoolCond(v *ssa.Value, emitExpr func(*ssa.Value) (ast.
 		if !ok {
 			return nil, fmt.Errorf("emitBoolCond: no token for %v", v.Op)
 		}
-		// Unsigned compares route the operands through ui32 / ui64
-		// helpers (function-call boundary) so the type-checker
-		// doesn't reject constant operands.
 		switch v.Op {
-		case ssa.OpLtU32, ssa.OpLeU32:
-			em.useHelper("ui32")
-			lhs = &ast.CallExpr{Fun: em.helperRef("ui32"), Args: []ast.Expr{lhs}}
-			rhs = &ast.CallExpr{Fun: em.helperRef("ui32"), Args: []ast.Expr{rhs}}
-		case ssa.OpLtU64, ssa.OpLeU64:
-			em.useHelper("ui64")
-			lhs = &ast.CallExpr{Fun: em.helperRef("ui64"), Args: []ast.Expr{lhs}}
-			rhs = &ast.CallExpr{Fun: em.helperRef("ui64"), Args: []ast.Expr{rhs}}
+		case ssa.OpLtU32, ssa.OpLeU32, ssa.OpLtU64, ssa.OpLeU64:
+			return em.unsignedCompare(v.Args[0], v.Args[1], lhs, rhs, tok), nil
 		}
+		lhs, rhs = em.untypedOperands(v.Args[0], v.Args[1], lhs, rhs)
 		return &ast.BinaryExpr{X: lhs, Op: tok, Y: rhs}, nil
 	}
 	// Fallback: compare value's i32 form to 0.
@@ -1169,13 +1228,8 @@ func (em *ssaEmitter) emitOp(v *ssa.Value, emit func(*ssa.Value) (ast.Expr, erro
 		if err != nil {
 			return nil, err
 		}
-		if mode&(1<<4) != 0 { // unsigned compare; register the helper.
-			helper := "ui32"
-			if v.Args[0].Type == ssa.TypeI64 {
-				helper = "ui64"
-			}
-			em.useHelper(helper)
-			return em.wrapBinaryUnsignedCmp(lhs, rhs, tok, v, helper), nil
+		if mode&(1<<4) != 0 { // unsigned compare
+			return em.boolToI32(em.unsignedCompare(v.Args[0], v.Args[1], lhs, rhs, tok)), nil
 		}
 		if v.Op == ssa.OpShrU32 || v.Op == ssa.OpShrU64 {
 			return em.emitShrU(lhs, rhs, v), nil
@@ -1205,7 +1259,7 @@ func (em *ssaEmitter) emitSideEffectStmt(v *ssa.Value, emit func(*ssa.Value) (as
 		return &ast.AssignStmt{
 			Tok: token.ASSIGN,
 			Lhs: []ast.Expr{newID(fmt.Sprintf("l%d", v.AuxInt))},
-			Rhs: []ast.Expr{rhs},
+			Rhs: []ast.Expr{em.untypedInt(v.Args[0], rhs)},
 		}, nil
 	case ssa.OpGlobalSet:
 		return em.emitGlobalSetStmt(v, emit)
@@ -1361,7 +1415,7 @@ func (em *ssaEmitter) emitGlobalSetStmt(v *ssa.Value, emit func(*ssa.Value) (ast
 	return &ast.AssignStmt{
 		Tok: token.ASSIGN,
 		Lhs: []ast.Expr{em.fieldRef(fmt.Sprintf("g%d", v.AuxInt))},
-		Rhs: []ast.Expr{val},
+		Rhs: []ast.Expr{em.untypedInt(v.Args[0], val)},
 	}, nil
 }
 
@@ -1391,7 +1445,8 @@ func (em *ssaEmitter) emitCallDirect(v *ssa.Value, emit func(*ssa.Value) (ast.Ex
 		if err != nil {
 			return nil, err
 		}
-		args = append(args, ae)
+		// A translated function's parameter has its wasm type's Go type.
+		args = append(args, em.untypedInt(a, ae))
 	}
 	var fun ast.Expr
 	if synthName != "" {
@@ -1500,7 +1555,7 @@ func (em *ssaEmitter) emitCallIndirect(v *ssa.Value, emit func(*ssa.Value) (ast.
 		if err != nil {
 			return nil, err
 		}
-		args = append(args, ae)
+		args = append(args, em.untypedInt(a, ae))
 	}
 	return &ast.CallExpr{Fun: asserted, Args: args}, nil
 }
@@ -1555,6 +1610,206 @@ func goConstI64(n int64) ast.Expr {
 		Fun:  newID("int64"),
 		Args: []ast.Expr{intLitSigned(n)},
 	}
+}
+
+// Untyped integer constants.
+//
+// goConstI32 / goConstI64 write an integer constant with its type,
+// `int32(8)`, so that it means the same in every position. Most
+// positions already give a constant that type, and there the emitter
+// writes the bare constant, `8`: Go converts an untyped constant to
+// the type its position requires, so the program and the code gc makes
+// of it stay the same. The positions are chosen at emission from the
+// SSA operands:
+//
+//   - untypedInt: a position whose type is the operand's own Go type
+//     (int32 for i32, int64 for i64) and never an interface or a type
+//     parameter: the assignment to a variable, field or memory cell
+//     declared with that type, a function result, the argument of a
+//     translated wasm function. The typed constant compiled there, so
+//     the position has exactly its type.
+//   - untypedOperands: one operand of an arithmetic or comparison
+//     operator whose other operand is not constant. Go converts the
+//     constant to the other operand's type, which is the same type.
+//     When both are constant, both keep their type, so the expression
+//     stays a typed constant expression.
+//   - shiftCount: a constant shift count is written as the count wasm
+//     uses, the value modulo the width.
+//
+// The left operand of a shift always keeps its type (an untyped one
+// would give the shift with a constant count another type), and so
+// does math.MinInt64, which intLitSigned writes as an expression.
+// Functions with SIMD values keep every typed spelling: the
+// scalarization and fusion passes (simd_scalarize.go, simd_fuse*.go)
+// read constants, their width and the ui32/ui64 helpers from the AST.
+
+// funcHasSimd reports whether f has a SIMD value, which makes
+// emitFuncBody run the scalarization pass on its body.
+func funcHasSimd(f *ssa.Func) bool {
+	for _, blk := range f.Blocks {
+		for _, v := range blk.Values {
+			switch v.Op {
+			case ssa.OpSimdConst, ssa.OpSimdCall, ssa.OpSimdMemCall:
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// inlineIntConst returns the value of v and its width in bits when e,
+// the expression emitted for v, is an integer constant written in line
+// by goConstI32 / goConstI64: v is an OpConst32 or OpConst64, possibly
+// through copies, that was not hoisted into a variable (a hoisted value
+// is emitted as its variable's name).
+func inlineIntConst(v *ssa.Value, e ast.Expr) (c int64, bits int, ok bool) {
+	if _, isVar := e.(*ast.Ident); isVar {
+		return 0, 0, false
+	}
+	for v.Op == ssa.OpCopy && len(v.Args) == 1 {
+		v = v.Args[0]
+	}
+	switch v.Op {
+	case ssa.OpConst32:
+		return int64(int32(v.AuxInt)), 32, true
+	case ssa.OpConst64:
+		return v.AuxInt, 64, true
+	}
+	return 0, 0, false
+}
+
+// untypedInt returns the bare constant for e, the expression emitted
+// for v, when it is an integer constant written in line, and e
+// otherwise. Callers use it only in positions whose type is v's own Go
+// type (see "Untyped integer constants").
+func (em *ssaEmitter) untypedInt(v *ssa.Value, e ast.Expr) ast.Expr {
+	if !em.untypedInts {
+		return e
+	}
+	c, _, ok := inlineIntConst(v, e)
+	if !ok || c == math.MinInt64 {
+		return e
+	}
+	return intLitSigned(c)
+}
+
+// untypedOperands applies untypedInt to the operands of a binary
+// operator whose operands have one type, when exactly one of them is a
+// constant written in line.
+func (em *ssaEmitter) untypedOperands(x, y *ssa.Value, ex, ey ast.Expr) (ast.Expr, ast.Expr) {
+	_, _, xConst := inlineIntConst(x, ex)
+	_, _, yConst := inlineIntConst(y, ey)
+	if xConst == yConst {
+		return ex, ey
+	}
+	return em.untypedInt(x, ex), em.untypedInt(y, ey)
+}
+
+// shiftCount renders the count of a shift by e, the expression emitted
+// for v, in a width-bit operation: `uint(e) % width`, as wasm takes the
+// count modulo the width, or that count as a literal when e is a
+// constant written in line.
+func (em *ssaEmitter) shiftCount(v *ssa.Value, e ast.Expr, width int64) ast.Expr {
+	if em.untypedInts {
+		if c, _, ok := inlineIntConst(v, e); ok {
+			return uintLit(uint64(c) & uint64(width-1))
+		}
+	}
+	return &ast.BinaryExpr{
+		X:  &ast.CallExpr{Fun: newID("uint"), Args: []ast.Expr{e}},
+		Op: token.REM,
+		Y:  &ast.BasicLit{Kind: token.INT, Value: strconv.FormatInt(width, 10)},
+	}
+}
+
+// unsignedInt converts e, the expression emitted for the i32 or i64
+// value v, to uint32 or uint64. The conversion `uint32(e)` is the plain
+// form, but when e is a constant expression it is a constant conversion,
+// and one of a negative value does not compile (`uint32(int32(-1))`).
+// The ui32 / ui64 helpers convert at run time whatever e is, since a
+// call is never constant. So the plain conversion is used where e is
+// never a constant expression (runtimeExpr), the helper elsewhere; both
+// give the same bits.
+func (em *ssaEmitter) unsignedInt(v *ssa.Value, e ast.Expr) ast.Expr {
+	conv, helper := "uint32", "ui32"
+	if v.Type == ssa.TypeI64 {
+		conv, helper = "uint64", "ui64"
+	}
+	if em.untypedInts && runtimeExpr(v, e) {
+		return &ast.CallExpr{Fun: newID(conv), Args: []ast.Expr{e}}
+	}
+	em.useHelper(helper)
+	return &ast.CallExpr{Fun: em.helperRef(helper), Args: []ast.Expr{e}}
+}
+
+// unsignedCompare renders `x <tok> y` on the unsigned values of the
+// i32 or i64 operands x and y, emitted as ex and ey. When exactly one
+// of them is a constant written in line, that one is written as its
+// unsigned value, untyped: the other side is a uint32 / uint64 that is
+// not constant, so Go gives the constant that type.
+func (em *ssaEmitter) unsignedCompare(x, y *ssa.Value, ex, ey ast.Expr, tok token.Token) ast.Expr {
+	cx, xBits, xConst := inlineIntConst(x, ex)
+	cy, yBits, yConst := inlineIntConst(y, ey)
+	operand := func(v *ssa.Value, e ast.Expr, c int64, bits int, isConst bool) ast.Expr {
+		if em.untypedInts && isConst && xConst != yConst {
+			if bits == 32 {
+				return uintLit(uint64(uint32(c)))
+			}
+			return uintLit(uint64(c))
+		}
+		return em.unsignedInt(v, e)
+	}
+	return &ast.BinaryExpr{
+		X:  operand(x, ex, cx, xBits, xConst),
+		Op: tok,
+		Y:  operand(y, ey, cy, yBits, yConst),
+	}
+}
+
+// runtimeExpr reports whether e, the expression emitted for the integer
+// value v, is never a Go constant expression: e is a variable, or v's
+// operation is emitted as a call, a memory or field read, or an
+// operator applied to such a value. It errs on the side of false: the
+// operands of an operator are judged by their operations, even those
+// hoisted into variables.
+func runtimeExpr(v *ssa.Value, e ast.Expr) bool {
+	if _, isVar := e.(*ast.Ident); isVar {
+		return true
+	}
+	return runtimeValue(v)
+}
+
+// runtimeValue is runtimeExpr judged on the SSA value alone. The walk
+// through operators ends at the first operand that is not constant; as
+// ConstProp folds the operators whose operands are all constant, it
+// takes one path down the expression.
+func runtimeValue(v *ssa.Value) bool {
+	if _, ok := loadSpec(v); ok {
+		return true
+	}
+	switch v.Op {
+	case ssa.OpParam, ssa.OpPhi, ssa.OpLocalGet, ssa.OpGlobalGet,
+		ssa.OpCallDirect, ssa.OpCallImport, ssa.OpCallIndirect,
+		ssa.OpHelperCall, ssa.OpAtomicCall, ssa.OpMemSize, ssa.OpMemGrow,
+		// Comparisons are emitted as b2i32 calls, and the unsigned
+		// right shift converts a constant operand with a helper call.
+		ssa.OpEq32, ssa.OpEq64, ssa.OpNe32, ssa.OpNe64,
+		ssa.OpLtS32, ssa.OpLtS64, ssa.OpLeS32, ssa.OpLeS64,
+		ssa.OpLtU32, ssa.OpLtU64, ssa.OpLeU32, ssa.OpLeU64,
+		ssa.OpShrU32, ssa.OpShrU64:
+		return true
+	case ssa.OpCopy, ssa.OpTrunc64To32, ssa.OpExtend32To64U,
+		ssa.OpAdd32, ssa.OpAdd64, ssa.OpSub32, ssa.OpSub64,
+		ssa.OpMul32, ssa.OpMul64, ssa.OpAnd32, ssa.OpAnd64,
+		ssa.OpOr32, ssa.OpOr64, ssa.OpXor32, ssa.OpXor64,
+		ssa.OpShl32, ssa.OpShl64, ssa.OpShrS32, ssa.OpShrS64:
+		for _, a := range v.Args {
+			if runtimeValue(a) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // goConstF32 renders an f32 constant. Finite values are emitted as
@@ -1693,26 +1948,17 @@ func binarySSAOp(op ssa.Op) (token.Token, binaryMode, bool) {
 }
 
 // emitShrU renders an unsigned shift-right (i32.shr_u / i64.shr_u) as
-// `int32(ui32(lhs) >> (uint(rhs) % width))` (or the i64 analogue). The
-// `ui32`/`ui64` helper boundary is required to avoid Go's "typed
-// constant overflows" check on negative i32 literals — the bare
-// `uint32(int32(-1))` form is rejected by the type-checker.
+// `int32(uint32(lhs) >> (uint(rhs) % width))` (or the i64 analogue).
+// unsignedInt converts lhs; a constant lhs goes through the ui32 / ui64
+// helper, as `uint32(int32(-1))` does not compile.
 func (em *ssaEmitter) emitShrU(lhs, rhs ast.Expr, v *ssa.Value) ast.Expr {
 	width := int64(32)
-	helper := "ui32"
 	castOut := "int32"
 	if v.Type == ssa.TypeI64 {
 		width = 64
-		helper, castOut = "ui64", "int64"
+		castOut = "int64"
 	}
-	em.useHelper(helper)
-	amt := &ast.BinaryExpr{
-		X:  &ast.CallExpr{Fun: newID("uint"), Args: []ast.Expr{rhs}},
-		Op: token.REM,
-		Y:  &ast.BasicLit{Kind: token.INT, Value: strconv.FormatInt(width, 10)},
-	}
-	ul := &ast.CallExpr{Fun: em.helperRef(helper), Args: []ast.Expr{lhs}}
-	shifted := &ast.BinaryExpr{X: ul, Op: token.SHR, Y: amt}
+	shifted := &ast.BinaryExpr{X: em.unsignedInt(v.Args[0], lhs), Op: token.SHR, Y: em.shiftCount(v.Args[1], rhs, width)}
 	return &ast.CallExpr{Fun: newID(castOut), Args: []ast.Expr{shifted}}
 }
 
@@ -1756,10 +2002,11 @@ func hasVariableShl32Operand(v *ssa.Value) bool {
 	return false
 }
 
+// wrapBinary renders a binary operation other than an unsigned
+// comparison or right shift (emitOp routes those to unsignedCompare and
+// emitShrU).
 func (em *ssaEmitter) wrapBinary(mode binaryMode, lhs, rhs ast.Expr, tok token.Token, v *ssa.Value) ast.Expr {
-	isUnsigned := mode&(1<<4) != 0
-	pureMode := mode &^ binaryMode(1<<4)
-	switch pureMode {
+	switch mode {
 	case binaryDirect:
 		if hasVariableShl32Operand(v) {
 			wide := &ast.BinaryExpr{
@@ -1769,56 +2016,19 @@ func (em *ssaEmitter) wrapBinary(mode binaryMode, lhs, rhs ast.Expr, tok token.T
 			}
 			return &ast.CallExpr{Fun: newID("int32"), Args: []ast.Expr{wide}}
 		}
+		lhs, rhs = em.untypedOperands(v.Args[0], v.Args[1], lhs, rhs)
 		return &ast.BinaryExpr{X: lhs, Op: tok, Y: rhs}
 	case binaryShift:
 		var width int64 = 32
 		if v.Type == ssa.TypeI64 {
 			width = 64
 		}
-		amt := &ast.BinaryExpr{
-			X:  &ast.CallExpr{Fun: newID("uint"), Args: []ast.Expr{rhs}},
-			Op: token.REM,
-			Y:  &ast.BasicLit{Kind: token.INT, Value: strconv.FormatInt(width, 10)},
-		}
-		return &ast.BinaryExpr{X: lhs, Op: tok, Y: amt}
+		return &ast.BinaryExpr{X: lhs, Op: tok, Y: em.shiftCount(v.Args[1], rhs, width)}
 	case binaryBoolCmp:
-		var compared ast.Expr
-		if isUnsigned {
-			// Use the helper functions ui32 / ui64 (function-call
-			// boundary) rather than the bare uint32 / uint64 type
-			// conversion, so Go's constant-folding doesn't reject
-			// constants like int32(-N) that don't fit uint32 as a
-			// typed-constant conversion.
-			helper := "ui32"
-			if v.Args[0].Type == ssa.TypeI64 {
-				helper = "ui64"
-			}
-			compared = &ast.BinaryExpr{
-				X:  &ast.CallExpr{Fun: newID(helper), Args: []ast.Expr{lhs}},
-				Op: tok,
-				Y:  &ast.CallExpr{Fun: newID(helper), Args: []ast.Expr{rhs}},
-			}
-		} else {
-			compared = &ast.BinaryExpr{X: lhs, Op: tok, Y: rhs}
-		}
-		return em.boolToI32(compared)
+		lhs, rhs = em.untypedOperands(v.Args[0], v.Args[1], lhs, rhs)
+		return em.boolToI32(&ast.BinaryExpr{X: lhs, Op: tok, Y: rhs})
 	}
 	return &ast.BinaryExpr{X: lhs, Op: tok, Y: rhs}
-}
-
-// wrapBinaryUnsignedCmp builds an unsigned-compare binary expression
-// using the named helper (ui32 or ui64) for the operand casts. The
-// helper goes through em.helperRef so it qualifies correctly in
-// multi-package mode (base.Ui32).
-func (em *ssaEmitter) wrapBinaryUnsignedCmp(lhs, rhs ast.Expr, tok token.Token, v *ssa.Value, helper string) ast.Expr {
-	hl := em.helperRef(helper)
-	hr := em.helperRef(helper)
-	compared := &ast.BinaryExpr{
-		X:  &ast.CallExpr{Fun: hl, Args: []ast.Expr{lhs}},
-		Op: tok,
-		Y:  &ast.CallExpr{Fun: hr, Args: []ast.Expr{rhs}},
-	}
-	return em.boolToI32(compared)
 }
 
 // boolToI32 turns a Go bool expression into the wasm i32 (0 or 1) a comparison

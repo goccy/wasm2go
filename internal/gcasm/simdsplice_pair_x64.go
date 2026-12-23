@@ -5,8 +5,9 @@ package gcasm
 // simd_p_<op> calls arrive with everything in registers (uint64 halves
 // and int scalars in AX, BX, CX, DI, SI, R8...; float scalars in X0),
 // results in (AX, BX) or a scalar register, and the tables carry the
-// complete inline body. The splice fires before callee resolution
-// because a surviving two-result call has no marshalling.
+// complete inline body. The splice fires before callee resolution,
+// which knows no two-result callee; the body for a CPU without AVX keeps
+// the calls instead (TransformOptions.SimdCall).
 
 import (
 	"fmt"

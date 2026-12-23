@@ -3,7 +3,7 @@
 package gcasm
 
 // x64SimdPairSpliceTab: pair-form op -> complete amd64 inline
-// body (native Go asm, SSE, x86-64-v2). Args ride the register
+// body (native Go asm, up to SSE4.2). Args ride the register
 // ABI (AX, BX, CX, DI, SI, R8, ...; float scalars in X0);
 // results in (AX, BX) or the scalar register.
 var x64SimdPairSpliceTab = map[string][]string{

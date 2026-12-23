@@ -116,7 +116,8 @@ func (em *ssaEmitter) emitMemStoreStmt(v *ssa.Value, emitExpr func(*ssa.Value) (
 		return nil, err
 	}
 	dst := em.unsafeDerefExpr(spec, baseExpr, uint64(v.AuxInt), v.Args[0])
-	rhs := valExpr
+	// A full-width store writes a cell of the value's own type.
+	rhs := em.untypedInt(v.Args[1], valExpr)
 	if spec.elemType != spec.valSrcType {
 		rhs = &ast.CallExpr{Fun: newID(spec.elemType), Args: []ast.Expr{valExpr}}
 	}

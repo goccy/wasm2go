@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/goccy/wasm2go/internal/asmhost"
 	"github.com/goccy/wasm2go/internal/codegen/sharedimage"
 	"github.com/goccy/wasm2go/internal/lower"
 	"github.com/goccy/wasm2go/internal/simdfuse"
@@ -180,8 +181,8 @@ type Options struct {
 	// classification) to this path.
 	PromotionReportPath string
 	// PureOnly emits the pure-Go backend only: function bodies are
-	// written without the `!amd64 && !arm64` build gate (so they compile
-	// on every GOARCH) and the caller (transpile.Translate) skips the
+	// written without a build constraint (so they compile on every
+	// host) and the caller (transpile.Translate) skips the
 	// gcasm asm bundle entirely. The result is ABIInternal everywhere —
 	// slower to compile / heavier on tooling for large modules, but the
 	// reference backend for benchmarking codegen quality without the
@@ -657,8 +658,8 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 
 	// Render the Go source into a buffer first so the asm-bundle
 	// post-process can split it into a shared file (written to w)
-	// and a fallback `<pkg>_pure.go` file (in Result.Files, gated
-	// !amd64 && !arm64).
+	// and a fallback `<pkg>_pure.go` file (in Result.Files, under
+	// pureFallbackTag).
 	var goBuf bytes.Buffer
 	if err := format.Node(&goBuf, t.fset, out); err != nil {
 		return Result{}, err
@@ -881,11 +882,11 @@ func (t *translator) emitSharedImage(pkg string) (map[string][]byte, error) {
 // Translate. It splits the Go source produced by the translator into
 // a shared file (Module struct, helpers, exports, ...) — written to
 // the caller's w — and a `<pkg>_pure.go` file holding the function
-// bodies under `//go:build !amd64 && !arm64`. The asm bundle goes
+// bodies for the hosts that build no assembly. The asm bundle goes
 // into Result.Files. On asm-target GOARCHs the pure file is dormant
 // and the asm bodies in `<pkg>/amd64.s` (and arm64.s) take over.
 func finalizeSinglePkgWithAsm(m *wasm.Module, opts Options, w io.Writer, goSrc []byte, sidecars map[string][]byte, auxFiles map[string][]byte) (Result, error) {
-	shared, fallbacks, err := splitForAsm(goSrc, opts.Package, pureFallbackTag(opts))
+	shared, fallbacks, err := splitForAsm(goSrc, opts.Package, pureFallbackTag(m, opts))
 	if err != nil {
 		return Result{}, fmt.Errorf("asm-bundle split: %w", err)
 	}
@@ -909,13 +910,11 @@ func finalizeSinglePkgWithAsm(m *wasm.Module, opts Options, w io.Writer, goSrc [
 // pureFallbackTag returns the `//go:build` directive for the pure
 // function-body files: the asm-dormancy gate normally, empty (compile
 // everywhere) in PureOnly mode where no asm bundle will exist.
-func pureFallbackTag(opts Options) string {
+func pureFallbackTag(m *wasm.Module, opts Options) string {
 	if opts.PureOnly {
 		return ""
 	}
-	// The asm bundle covers arm64 and amd64/v2 (its SIMD splices are
-	// SSE4.1); every other target — including GOAMD64=v1 — runs pure.
-	return "//go:build !arm64 && (!amd64 || !amd64.v2)"
+	return "//go:build " + asmhost.GoConstraint(m)
 }
 
 // emitSidecarDecls returns //go:embed var decls for each registered sidecar.
@@ -1559,12 +1558,14 @@ func (t *translator) emitWasmFnForwards(callerChunk int, kind linknameForwardKin
 		ft := t.mod.FuncTypeOf(funcIdx)
 
 		if kind == linknameForwardBare {
+			// Nothing names the parameters of a bodiless alias, and a
+			// large module declares tens of thousands of them.
 			decls = append(decls, &ast.FuncDecl{
 				Doc: &ast.CommentGroup{List: []*ast.Comment{
 					{Text: fmt.Sprintf("//go:linkname %s %s", fnName, linknameTarget)},
 				}},
 				Name: newID(fnName),
-				Type: t.funcSignature(ft, true /*withModuleParam*/),
+				Type: t.funcSignatureUnnamed(ft, true /*withModuleParam*/),
 			})
 			continue
 		}
@@ -2537,17 +2538,29 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 				// __memcap is reserveBytes clamped up to minBytes; for a
 				// shared memory it IS the ceiling, so a caller passing 0
 				// falls back to the declared maximum rather than to a
-				// headroom that could not grow later.
+				// headroom that could not grow later. __memcap is an int,
+				// and the ceiling can be more than an int holds where int
+				// is 32 bits: it is compared as a uint64, and what is
+				// assigned is the ceiling clamped to the largest int,
+				// min(ceiling, uint64(^uint(0)>>1)), a constant that fits
+				// int on every architecture.
+				maxInt := &ast.CallExpr{Fun: newID("uint64"), Args: []ast.Expr{&ast.BinaryExpr{
+					X:  &ast.UnaryExpr{Op: token.XOR, X: &ast.CallExpr{Fun: newID("uint"), Args: []ast.Expr{intLit(0)}}},
+					Op: token.SHR,
+					Y:  intLit(1),
+				}}}
 				body.List = append(body.List, &ast.IfStmt{
 					Cond: &ast.BinaryExpr{
-						X:  newID("__memcap"),
+						X:  &ast.CallExpr{Fun: newID("uint64"), Args: []ast.Expr{newID("__memcap")}},
 						Op: token.LSS,
 						Y:  ceiling,
 					},
 					Body: &ast.BlockStmt{List: []ast.Stmt{&ast.AssignStmt{
 						Tok: token.ASSIGN,
 						Lhs: []ast.Expr{newID("__memcap")},
-						Rhs: []ast.Expr{ceiling},
+						Rhs: []ast.Expr{&ast.CallExpr{Fun: newID("int"), Args: []ast.Expr{
+							&ast.CallExpr{Fun: newID("min"), Args: []ast.Expr{ceiling, maxInt}},
+						}}},
 					}}},
 				})
 				lenArg = newID("__memcap")
@@ -3395,11 +3408,13 @@ func (t *translator) emitOneDefinedFunction(funcIdx uint32) ([]ast.Decl, error) 
 	// the splitter does not yet recognise, so this is a no-op until
 	// that gap is closed (either by emitting a Go switch from the
 	// chain or by introducing a BlockSwitch SSA op).
-	out := []ast.Decl{&ast.FuncDecl{
+	fd := &ast.FuncDecl{
 		Name: newID(fnName),
 		Type: t.funcSignature(ft, true /*withModuleParam*/),
 		Body: body,
-	}}
+	}
+	shortenNames(fd)
+	out := []ast.Decl{fd}
 	outlined, err := t.emitOutlinedDecls()
 	if err != nil {
 		return nil, fmt.Errorf("ssa: function %d (%s): %w", funcIdx, fnName, err)
@@ -4542,13 +4557,21 @@ func (t *translator) emitHelpers() ([]ast.Decl, error) {
 	}
 	// memoryOutOfBounds, the value the out-of-bounds traps panic with, is a
 	// type with a method, which the function-only extraction above cannot
-	// see. It stays unexported in both layouts: only base's helpers make it.
+	// see. It stays unexported in both layouts, so that the trap value's
+	// dynamic type is the same; base exports an alias of it,
+	// MemoryOutOfBounds, for the memory64 checks of the other packages
+	// (oobType).
 	if t.helpers["wasm_trap_memory_oob"] {
 		for _, decl := range t.helpersFile.Decls {
 			switch d := decl.(type) {
 			case *ast.GenDecl:
 				if d.Tok == token.TYPE && len(d.Specs) == 1 && d.Specs[0].(*ast.TypeSpec).Name.Name == "memoryOutOfBounds" {
 					out = append(out, d)
+					if t.multiPackage {
+						out = append(out, &ast.GenDecl{Tok: token.TYPE, Specs: []ast.Spec{&ast.TypeSpec{
+							Name: newID("MemoryOutOfBounds"), Assign: 1, Type: newID("memoryOutOfBounds"),
+						}}})
+					}
 				}
 			case *ast.FuncDecl:
 				if d.Recv != nil && len(d.Recv.List) == 1 {

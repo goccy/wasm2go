@@ -116,6 +116,60 @@ func AssignABIInternal(params []ArgKind, hasResult bool, result ArgKind) (args [
 	return args, res, nil
 }
 
+// assignSimdCall maps the signature of a pair-form SIMD helper, which may
+// have any number of integer and float results (a v128 is two uint64), to
+// both ABIs: args and results as AssignABIInternal's, and size, the bytes
+// of the ABI0 argument and result area.
+func assignSimdCall(params, results []ArgKind) (args, res []RegAssignment, size int, err error) {
+	args, _, err = AssignABIInternal(params, false, 0)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	width := func(k ArgKind) int {
+		switch k {
+		case ArgI32, ArgU32, ArgF32:
+			return 4
+		case ArgV128:
+			return 16
+		}
+		return 8
+	}
+	align := func(n, a int) int { return (n + a - 1) &^ (a - 1) }
+	stackOff, seqOff := 0, 0
+	for _, a := range args {
+		stackOff = a.StackOf + width(a.Kind)
+		if a.Reg == "" {
+			seqOff = a.SeqOf + width(a.Kind)
+		}
+	}
+	// Both ABIs start the results on the stack at a pointer-aligned
+	// offset after the arguments there.
+	stackOff, seqOff = align(stackOff, 8), align(seqOff, 8)
+	intN, fltN := 0, 0
+	for _, k := range results {
+		r := RegAssignment{Kind: k}
+		w := width(k)
+		stackOff = align(stackOff, min(w, 8))
+		r.StackOf = stackOff
+		stackOff += w
+		isFloat := k == ArgF32 || k == ArgF64
+		switch {
+		case isFloat && fltN < len(amd64FloatArgRegs):
+			r.Reg = amd64FloatArgRegs[fltN]
+			fltN++
+		case !isFloat && k != ArgV128 && intN < len(amd64IntArgRegs):
+			r.Reg = amd64IntArgRegs[intN]
+			intN++
+		default:
+			seqOff = align(seqOff, min(w, 8))
+			r.SeqOf = seqOff
+			seqOff += w
+		}
+		res = append(res, r)
+	}
+	return args, res, stackOff, nil
+}
+
 // StoreFor returns the Plan9 mnemonic for a register→memory move of
 // a value class (width only — stores never extend).
 func StoreFor(k ArgKind) string {

@@ -10,6 +10,7 @@ import (
 	"strconv"
 
 	"github.com/goccy/wasm2go/internal/asmgen"
+	"github.com/goccy/wasm2go/internal/asmhost"
 	"github.com/goccy/wasm2go/internal/wasm"
 )
 
@@ -186,8 +187,8 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 			pkgFile.Decls = append(pkgFile.Decls, decl)
 		}
 		if t.mod.Memory64() && len(t.mod.MemorySpace()) > 0 {
-			// Its memory64 checks test the constant (guardedRef).
-			pkgFile.Decls = append(pkgFile.Decls, t.guardedLinearMemoryAlias())
+			// The names its memory64 checks use (memGuardDecls).
+			pkgFile.Decls = append(pkgFile.Decls, t.memGuardDecls()...)
 		}
 		pkgFile.Decls = append(pkgFile.Decls, bodies...)
 
@@ -318,8 +319,8 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 
 	// Asm-always-on tail: emit per-chunk asm + decls, split each
 	// chunk's pN.go into pN.go (shared imports/decls/wrappers, always
-	// compiled) and pN_pure.go (the function bodies, gated
-	// `!amd64 && !arm64`). The gcasm backend (see transpile.Translate)
+	// compiled) and pN_pure.go (the function bodies, for the hosts
+	// that build no assembly; see internal/asmhost). The gcasm backend (see transpile.Translate)
 	// captures the pure bodies and emits the per-arch asm that replaces
 	// them; codegen itself no longer produces any assembly.
 	for chunkIdx := range plan.Chunks {
@@ -328,7 +329,7 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 		if !ok {
 			return Result{}, fmt.Errorf("missing %s after chunk serialization", origPath)
 		}
-		shared, fallbacks, err := splitForAsm(orig, fmt.Sprintf("p%d", chunkIdx), pureFallbackTag(t.opts))
+		shared, fallbacks, err := splitForAsm(orig, fmt.Sprintf("p%d", chunkIdx), pureFallbackTag(t.mod, t.opts))
 		if err != nil {
 			return Result{}, fmt.Errorf("split %s: %w", origPath, err)
 		}
@@ -407,10 +408,10 @@ func (t *translator) formatAliasFile(pkgName string, buildTag string, forwards [
 // trampoline frame) is used on pure-Go where there is no asm caller
 // to satisfy.
 //
-//	pN/alias.go        ← //go:build amd64 || arm64
+//	pN/alias.go        ← asmhost.AsmConstraint of amd64 and of arm64
 //	                     wrapper pair (`_xFnN` linkname + `FnN`
 //	                     Go body) + named-symbol bare aliases
-//	pN/alias_pure.go   ← //go:build !amd64 && !arm64
+//	pN/alias_pure.go   ← asmhost.GoConstraint
 //	                     wasm-fn bare aliases + named-symbol bare
 //	                     aliases (the named symbols also satisfy
 //	                     pure-Go fallback callers in pN_pure.go)
@@ -456,7 +457,7 @@ func (t *translator) emitChunkAliasFiles(pkgName string, callerChunk int, dir st
 	asmForwards := t.emitWasmFnForwards(callerChunk, asmKind)
 	asmDecls := append([]ast.Decl{}, asmForwards...)
 	asmDecls = append(asmDecls, named...)
-	asmFile, err := t.formatAliasFile(pkgName, "amd64 || arm64", asmDecls)
+	asmFile, err := t.formatAliasFile(pkgName, asmhost.AsmConstraint(t.mod, "amd64")+" || "+asmhost.AsmConstraint(t.mod, "arm64"), asmDecls)
 	if err != nil {
 		return nil, err
 	}
@@ -467,7 +468,7 @@ func (t *translator) emitChunkAliasFiles(pkgName string, callerChunk int, dir st
 	bareWasm := t.emitWasmFnForwards(callerChunk, linknameForwardBare)
 	pureDecls := append([]ast.Decl{}, bareWasm...)
 	pureDecls = append(pureDecls, named...)
-	pureFile, err := t.formatAliasFile(pkgName, "!arm64 && (!amd64 || !amd64.v2)", pureDecls)
+	pureFile, err := t.formatAliasFile(pkgName, asmhost.GoConstraint(t.mod), pureDecls)
 	if err != nil {
 		return nil, err
 	}

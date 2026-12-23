@@ -191,8 +191,7 @@ func TestMem64LoopEntryBoundsPlacement(t *testing.T) {
 			src += "\n" + string(data)
 		}
 	}
-	loopStart := regexp.MustCompile(`(?m)^\s*(for \{|L\d+:)`)
-	trapLoop := regexp.MustCompile(`(?m)^\s*wasm_trap_memory_oob\(\)\n\s*for \{\n\s*\}\n`)
+	loopStart := regexp.MustCompile(`(?m)^\s*(for \{|\w+:$)`)
 	for i, tc := range []struct {
 		name  string
 		entry bool // the loop's entry edges check the accesses
@@ -218,10 +217,13 @@ func TestMem64LoopEntryBoundsPlacement(t *testing.T) {
 		}
 		body := src[start+1:]
 		body = body[:strings.Index(body, "\n}\n")]
-		// A check that fails calls the trap and then loops forever; that
-		// loop is no loop of the function's.
-		body = trapLoop.ReplaceAllString(body, "")
-		starts := loopStart.FindAllStringIndex(body, -1)
+		var starts [][]int
+		for _, s := range loopStart.FindAllStringSubmatchIndex(body, -1) {
+			// A label, not a switch's default clause.
+			if body[s[2]:s[3]] != "default:" {
+				starts = append(starts, s)
+			}
+		}
 		if len(starts) == 0 {
 			t.Fatalf("%s: no loop in fn%d", tc.name, i)
 		}

@@ -170,7 +170,7 @@ func TransformARM64(fn *Fn, opts TransformOptions) (string, error) {
 	}
 	// The out-of-bounds traps (memtrap.go): branches to them go to the
 	// function's stub, so their own offsets get no label.
-	oob := findMemTraps(insns, nopARM64, func(txt string) (int, bool) {
+	oob := findMemTraps(insns, memTrapARM64, func(txt string) (int, bool) {
 		m := a64BranchRe.FindStringSubmatch(txt)
 		if m == nil {
 			return 0, false
@@ -188,26 +188,28 @@ func TransformARM64(fn *Fn, opts TransformOptions) (string, error) {
 			delete(targets, off)
 		}
 	}
-	for off := range oob.loops {
-		delete(targets, off)
-	}
 	targetList := make([]int, 0, len(targets))
 	for off := range targets {
 		targetList = append(targetList, off)
 	}
 	sort.Ints(targetList)
+	labels := newBranchLabels(targetList)
 	tptr := 0
 	// emitPending reports whether it wrote a label: the instruction after
 	// one is reached whatever came before it.
 	emitPending := func(upTo int) bool {
 		wrote := false
 		for tptr < len(targetList) && targetList[tptr] <= upTo {
-			fmt.Fprintf(&b, "pc%d:\n", targetList[tptr])
+			fmt.Fprintf(&b, "%s:\n", labels[targetList[tptr]])
 			tptr++
 			wrote = true
 		}
 		return wrote
 	}
+	// entry: no instruction other than an argument's store into its own
+	// slot has been written yet, and no label (see argSpills).
+	entry := true
+	spills := argSpills(args, opts, storeForARM64)
 
 	// trapCallee, once set, marks that at least one memory splice
 	// branched to the shared out-of-bounds stub, emitted after the body.
@@ -219,12 +221,14 @@ func TransformARM64(fn *Fn, opts TransformOptions) (string, error) {
 		in := insns[idx]
 		if emitPending(in.Off) {
 			ends = false
+			entry = false
 		}
 		fell := !ends
 		if !isListingData(in.Text) {
 			ends = false
 		}
 		if last, ok := oob.last[idx]; ok {
+			entry = false
 			// A label inside the block (a jump table names the call past
 			// its padding) stands before the jump to the stub.
 			if emitPending(insns[last].Off) {
@@ -239,15 +243,17 @@ func TransformARM64(fn *Fn, opts TransformOptions) (string, error) {
 			continue
 		}
 		if site, ok := jtSites[idx]; ok {
+			entry = false
 			if opts.JT != nil {
-				a64EmitJumpPad(&b, opts.JT, opts.SymName, site, in.Off)
+				a64EmitJumpPad(&b, opts.JT, opts.SymName, site, in.Off, labels)
 			} else {
-				a64EmitJumpTree(&b, site, in.Off)
+				a64EmitJumpTree(&b, site, in.Off, labels)
 			}
 			idx = site.jmpIdx
 			continue
 		}
-		if isInlineMark(insns, idx, nopARM64) {
+		if isInlineMark(insns, idx, nopARM64) || in.Text == "NOP" {
+			// gc's NOP assembles to no bytes.
 			ends = !fell
 			continue
 		}
@@ -261,11 +267,19 @@ func TransformARM64(fn *Fn, opts TransformOptions) (string, error) {
 			if _, err := fmt.Sscanf(m[3], "%d", &t); err == nil && oob.starts[t] {
 				txt = m[1] + "\t" + m[2] + memTrapLabel
 				memTrap = true
+			} else if lbl, ok := labels[t]; err == nil && ok {
+				txt = m[1] + "\t" + m[2] + lbl
 			} else {
-				txt = m[1] + "\t" + m[2] + "pc" + m[3]
+				return "", fmt.Errorf("%s: branch %q at +%d names no label", fn.Name, txt, in.Off)
 			}
 		}
 		txt = a64RewriteSlots(txt, local, maxOut, args, opts)
+		if entry && spills[txt] {
+			continue
+		}
+		if !isListingData(txt) {
+			entry = false
+		}
 		if m := a64CallRe.FindStringSubmatch(txt); m != nil {
 			// Pair-form SIMD calls splice BEFORE callee resolution:
 			// their two-result signatures have no marshalling, by the
@@ -392,13 +406,21 @@ func TransformARM64(fn *Fn, opts TransformOptions) (string, error) {
 					fmt.Fprintf(&b, "gcasmdivs%s:\n", site)
 					divSpliced = true
 				}
-				for _, ca := range cargs {
+				for k := 0; k < len(cargs); k++ {
+					ca := cargs[k]
 					if ca.Kind == ArgV128 {
 						fmt.Fprintf(&b, "\tMOVD %d(RSP), R27\n", ca.SeqOf+8+maxOut)
 						fmt.Fprintf(&b, "\tMOVD R27, %d(RSP)\n", ca.StackOf+8)
 						fmt.Fprintf(&b, "\tMOVD %d(RSP), R27\n", ca.SeqOf+8+maxOut+8)
 						fmt.Fprintf(&b, "\tMOVD R27, %d(RSP)\n", ca.StackOf+8+8)
 						continue
+					}
+					if k+1 < len(cargs) {
+						if pair, ok := a64StorePair(ca, cargs[k+1], 8); ok {
+							fmt.Fprintf(&b, "\t%s (%s, %s), %d(RSP)\n", pair, ca.Reg, cargs[k+1].Reg, ca.StackOf+8)
+							k++
+							continue
+						}
 					}
 					if ca.Reg != "" {
 						fmt.Fprintf(&b, "\t%s %s, %d(RSP)\n", storeForARM64(ca.Kind), ca.Reg, ca.StackOf+8)
@@ -428,8 +450,8 @@ func TransformARM64(fn *Fn, opts TransformOptions) (string, error) {
 				continue
 			}
 			if strings.HasPrefix(m[1], "runtime.") {
-				if repl, ok := runtimeCallRewrites[m[1]]; ok {
-					txt = "CALL\t" + repl + "(SB)"
+				if trap, ok := runtimeCallRewrites[m[1]]; ok {
+					txt = "CALL\t" + trap.callName(opts.Macros) + "(SB)"
 				} else if runtimeAsmCallees[m[1]] {
 					txt = a64RuntimeRe.ReplaceAllString(txt, "runtime·$1(SB)")
 				} else {
@@ -455,7 +477,7 @@ func TransformARM64(fn *Fn, opts TransformOptions) (string, error) {
 			if opts.Types == nil {
 				return "", fmt.Errorf("type reference %q at +%d with no TypeTable", m[1], in.Off)
 			}
-			txt = fmt.Sprintf("MOVD\t·gcasmType%d(SB), %s", opts.Types.add(m[1]), m[2])
+			txt = fmt.Sprintf("MOVD\t%s(SB), %s", opts.typeVarName(m[1]), m[2])
 		}
 		// Float constants.
 		txt = a64FconstRe.ReplaceAllStringFunc(txt, func(m string) string {
@@ -463,7 +485,9 @@ func TransformARM64(fn *Fn, opts TransformOptions) (string, error) {
 			return "·" + pool.add(sub[1], sub[2]) + "(SB)"
 		})
 		// runtime data operands.
-		txt = a64RuntimeRe.ReplaceAllString(txt, "runtime·$1(SB)")
+		txt = a64RuntimeRe.ReplaceAllStringFunc(txt, func(s string) string {
+			return runtimeDataName(opts.Macros, a64RuntimeRe.FindStringSubmatch(s)[1]) + "(SB)"
+		})
 		// In-package symbol operands.
 		txt = pkgSymRe.ReplaceAllString(txt, "·$1$2")
 		if strings.HasPrefix(txt, "RET") && opts.HasResult {
@@ -483,7 +507,7 @@ func TransformARM64(fn *Fn, opts TransformOptions) (string, error) {
 	}
 	if memTrap {
 		// The stub of the out-of-bounds traps (memtrap.go), likewise.
-		fmt.Fprintf(&b, "%s:\n\tCALL ·gcasmTrapMemoryOOB(SB)\n\tRET\n", memTrapLabel)
+		fmt.Fprintf(&b, "%s:\n\tCALL %s(SB)\n\tRET\n", memTrapLabel, trapMemoryOOB.callName(opts.Macros))
 	}
 	if ownPool && len(pool.names) > 0 {
 		b.WriteString("\n")
@@ -632,6 +656,40 @@ func a64RewriteSlots(txt string, local, delta int, args []RegAssignment, opts Tr
 		return fmt.Sprintf("%d(RSP)", off+local+8+delta)
 	})
 	return txt
+}
+
+// a64StorePair returns the store-pair instruction that writes the registers
+// of two arguments, lo and the one after it, into their ABI0 slots at base
+// plus their StackOf: the same bytes as the two single stores, with one
+// instruction. ok is false unless both are in registers of one width class,
+// hi's slot follows lo's, and lo's offset is one the instruction encodes (a
+// multiple of the width, at most 63 of them).
+func a64StorePair(lo, hi RegAssignment, base int) (pair string, ok bool) {
+	if lo.Reg == "" || hi.Reg == "" || lo.Kind == ArgV128 || hi.Kind == ArgV128 {
+		return "", false
+	}
+	store := storeForARM64(lo.Kind)
+	if storeForARM64(hi.Kind) != store {
+		return "", false
+	}
+	size := 8
+	switch store {
+	case "MOVD":
+		pair = "STP"
+	case "MOVW":
+		pair, size = "STPW", 4
+	case "FMOVD":
+		pair = "FSTPD"
+	case "FMOVS":
+		pair, size = "FSTPS", 4
+	default:
+		return "", false
+	}
+	off := base + lo.StackOf
+	if hi.StackOf != lo.StackOf+size || off%size != 0 || off < 0 || off > 63*size {
+		return "", false
+	}
+	return pair, true
 }
 
 // a64DivKind describes an inlineable wasm integer division helper.

@@ -39,7 +39,8 @@ func unindent(s string) string {
 
 // TestCompactVarDecls pins the rewrite of the emitters' declarations: one
 // declaration per type for each run, and a blank use only of the variables
-// that nothing reads.
+// that nothing reads; a blank use out of a run goes when its variable is
+// read (s), and stays when it is not (mBase).
 func TestCompactVarDecls(t *testing.T) {
 	got := rewrittenBody(t, unindent(`
 		mBase := m.M
@@ -55,8 +56,10 @@ func TestCompactVarDecls(t *testing.T) {
 		var v5 [2]uint64
 		_ = v5
 		var v6 int64 = 7
+		s := m.S
+		_ = s
 		v1 = 1
-		v3 = v1 + m.v4
+		v3 = v1 + m.v4 + s
 		v2++
 		v4 += 2
 		v5 = [2]uint64{}
@@ -76,8 +79,9 @@ func TestCompactVarDecls(t *testing.T) {
 			var v5 [2]uint64
 			_, _, _ = v4, v2, v5
 			var v6 int64 = 7
+			s := m.S
 			v1 = 1
-			v3 = v1 + m.v4
+			v3 = v1 + m.v4 + s
 			v2++
 			v4 += 2
 			v5 = [2]uint64{}

@@ -91,10 +91,12 @@ func i64(x int64) int64 { return x }
 
 // ui32 / ui64 reinterpret a signed integer as its unsigned bit
 // equivalent at runtime. Used for the operands of wasm unsigned
-// comparisons (i32.lt_u etc.) — emitting `uint32(int32(-N))` directly
-// fails Go's compile-time constant rule because the negative typed
-// constant isn't representable in uint32; routing through these
-// function-call boundaries forces runtime conversion.
+// comparisons and shifts (i32.lt_u, i32.shr_u etc.) that may be
+// constant expressions — emitting `uint32(int32(-N))` directly fails
+// Go's compile-time constant rule because the negative typed constant
+// isn't representable in uint32; routing through these function-call
+// boundaries forces runtime conversion. An operand that is never
+// constant is converted with plain uint32 / uint64 instead.
 func ui32(x int32) uint32 { return uint32(x) }
 
 func ui64(x int64) uint64 { return uint64(x) }

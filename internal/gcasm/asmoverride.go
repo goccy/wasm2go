@@ -76,18 +76,20 @@ type AsmOverrideBody struct {
 
 // overrideFeatureLevels lists, per architecture, the feature names a body
 // may declare, most specific first. The first entry of each list that
-// the running CPU supports wins; the baseline entry (last) needs no
-// check. The mirror names are the base package's CPU feature vars.
+// the running CPU supports wins; the last entry is the level of the
+// architecture's SIMD splices (see archSpec.simdVar), whose body
+// replaces the lowered one there. The mirror names are the base
+// package's CPU feature vars.
 // The arm64 levels are independent features (FEAT_FHM, FEAT_I8MM,
 // FEAT_DotProd), not a ladder: a body is only chosen when its own
 // feature is present, the order just decides which of several present
 // bodies runs.
 var overrideFeatureLevels = map[string][]struct {
 	name       string
-	featureVar string // "" for the architecture baseline
+	featureVar string // "" for what every CPU of the architecture has
 }{
 	"arm64": {{"fhm", "CPUFHM"}, {"i8mm", "CPUI8MM"}, {"dotprod", "CPUDotProd"}, {"neon", ""}},
-	"amd64": {{"avx512vnni", "HasAVX512VNNI"}, {"avx2", "HasAVX2"}, {"sse4", ""}},
+	"amd64": {{"avx512vnni", "HasAVX512VNNI"}, {"avx2", "HasAVX2"}, {"sse4", "HasAVX"}},
 }
 
 // overrideFeatureRank maps arch/feature to its position in
@@ -397,11 +399,12 @@ func asmOverrideText(arch, sym, trapSym string, offs *ModuleOffsets, body AsmOve
 	return b.String()
 }
 
-// overrideDispatchStub is the frameless entry under the function's own
-// name: one predicted branch per feature level, most specific first,
-// then the baseline target. levels pairs each mirror var with the
-// body symbol it selects.
-func overrideDispatchStub(arch, sym string, levels [][2]string, baseSym, argBytes string) string {
+// dispatchStub is the frameless entry, under the function's own name, of a
+// function with a body per CPU level: one predicted branch per level, most
+// specific first, then the baseline target. levels pairs each mirror var
+// with the body symbol it selects. It touches no argument and keeps the
+// caller's frame, so a body sees the original call.
+func dispatchStub(arch, sym string, levels [][2]string, baseSym, argBytes string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "TEXT ·%s(SB), NOSPLIT, $0-%s\n", sym, argBytes)
 	for _, l := range levels {

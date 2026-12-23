@@ -86,17 +86,16 @@ func TestEmitSSAComparison(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := buf.String()
-	// Unsigned comparison routes through the ui32 helper (function-call
-	// boundary) so Go's constant rules don't reject negative i32 const
-	// operands cast to uint32 directly.
-	if !strings.Contains(got, "ui32(l0) < ui32(l1)") {
-		t.Errorf("lt_u missing ui32 helper cast:\n%s", got)
+	// Operands that are never constant (here parameters) convert to
+	// uint32 directly; only a constant expression needs the ui32 helper.
+	if !strings.Contains(got, "uint32(l0) < uint32(l1)") {
+		t.Errorf("lt_u missing uint32 conversions:\n%s", got)
 	}
 	// The bool→i32 conversion goes through the named b2i32 helper. It must NOT
 	// be an inline `func() int32 { ... }()`: the Go inliner drops a func literal
 	// once the enclosing function outgrows its budget, and the resulting closure
 	// symbol is a direct call the gcasm backend cannot marshal.
-	if !strings.Contains(got, "b2i32(ui32(l0) < ui32(l1))") {
+	if !strings.Contains(got, "b2i32(uint32(l0) < uint32(l1))") {
 		t.Errorf("lt_u missing b2i32 bool→i32 wrapping:\n%s", got)
 	}
 	if strings.Contains(got, "func()") {

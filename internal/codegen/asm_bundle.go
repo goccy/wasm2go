@@ -65,8 +65,8 @@ func isLinknameTrampolineBody(body *ast.BlockStmt) bool {
 // re-emits each half as a self-contained Go file with the right
 // build tag and minimum-required imports. fallbackTag is the
 // `//go:build` directive for the body file: normally
-// `//go:build !amd64 && !arm64` so it is dormant on the asm-target
-// GOARCHs (where the asm files supply the bodies); in PureOnly mode
+// asmhost.GoConstraint, so it is dormant on the hosts whose bodies the
+// asm files supply; in PureOnly mode
 // the empty string, so the pure bodies compile everywhere.
 func splitForAsm(src []byte, pkg string, fallbackTag string) (shared []byte, fallbacks [][]byte, err error) {
 	fset := token.NewFileSet()

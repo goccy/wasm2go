@@ -207,7 +207,9 @@ func TestStepBudgetOffEmitsNothing(t *testing.T) {
 	for name, data := range res.AuxFiles {
 		all += name + string(data)
 	}
-	for _, word := range []string{"__steps", "stepsOut", "steps.go", "stepBudget"} {
+	// The functions keep their count in a local the emitter names; the
+	// count lives in the instance's stepsLeft field.
+	for _, word := range []string{"stepsLeft", "stepsOut", "steps.go", "stepBudget"} {
 		if strings.Contains(all, word) {
 			t.Errorf("the output without the option has %q", word)
 		}

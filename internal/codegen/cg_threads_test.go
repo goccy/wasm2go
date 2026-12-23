@@ -218,7 +218,7 @@ func writeGoSnippet(t *testing.T, generated, mainSrc string, sidecars map[string
 			if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(p, stripPureGuard(data), 0644); err != nil {
+			if err := os.WriteFile(p, stripPureGuard(p, data), 0644); err != nil {
 				t.Fatal(err)
 			}
 		}

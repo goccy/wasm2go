@@ -14,6 +14,10 @@ override should be paired with the wasm2go issue that would make it
 unnecessary. When wasm2go can lower the function well from the wasm,
 delete the override.
 
+An override is used on the hosts that build the lowered assembly
+([which ones](large-modules.md#assembly-bodies)); every other host runs
+the lowered function's Go code.
+
 ## What a body may do
 
 The contract keeps a body inside the wasm execution model:
@@ -65,11 +69,13 @@ The contract keeps a body inside the wasm execution model:
   when there is none). Value types: `i32`, `i64`, `f32`, `f64`.
 - `arch` is `arm64` or `amd64`. `feature` is one of, most specific
   first: arm64 `i8mm`, `dotprod`, `neon`; amd64 `avx512vnni`, `avx2`,
-  `sse4`. `neon` and `sse4` are the architecture baselines (the same
-  baselines the lowered asm assumes: NEON, x86-64-v2). A body listed
-  for a feature runs only when the CPU reports it; the baseline body,
-  when given, replaces the portable twin entirely; otherwise the
-  lowered body remains the fallback.
+  `sse4`. `neon` and `sse4` are the levels the lowered SIMD asm
+  assumes: NEON, which every arm64 CPU has, and on amd64 a CPU with
+  AVX, so an `sse4` body may use up to SSE4.2 and POPCNT. A body listed
+  for a feature runs only when the CPU reports it; the `neon` or `sse4`
+  body, when given, replaces the lowered body of that level; otherwise
+  the lowered body remains. An amd64 CPU without AVX runs a lowered
+  body that calls the SIMD helpers' Go code.
 - `frame` is the body's stack frame in bytes (a multiple of 8).
 - `file` is the body, resolved relative to the manifest.
 

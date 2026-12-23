@@ -35,10 +35,10 @@ jobs:
       - name: Test with coverage
         run: make test-cover
 
-  # The default job (amd64 at GOAMD64=v1) executes only the PURE
-  # fallback: the amd64 splices compile into v2+ binaries and the
-  # arm64 splices need arm64 hardware. These jobs run the
-  # execution-heavy suites on each spliced backend — the gates that
+  # The default job runs the amd64 assembly in programs built at
+  # GOAMD64=v1. These jobs run the execution-heavy suites with programs
+  # built at v2, where gc compiles the Go code around the assembly
+  # differently, and on arm64 hardware — the gates that
   # would have caught the const-shuffle scratch clobber before
   # release. internal/codegen is deliberately absent from both: its
   # runtime tests build codegen.Translate output, which by design
@@ -61,7 +61,7 @@ jobs:
       - name: Install wat2wasm
         run: make install/wat2wasm
 
-      - name: Test with the amd64 splices enabled
+      - name: Test programs built at GOAMD64=v2
         run: go test -count=1 ./transpile/... ./internal/gcasm/...
 
   test-arm64:
@@ -78,7 +78,7 @@ jobs:
       - name: Install wat2wasm
         run: make install/wat2wasm
 
-      - name: Test with the arm64 splices enabled
+      - name: Test on arm64 hardware
         run: go test -count=1 ./transpile/... ./internal/gcasm/...
 
   # A 32-bit host has no guarded reservation for linear memory, so its
@@ -104,7 +104,7 @@ jobs:
       # out-of-bounds trap tests and TestMem64BeyondFourGiB assume one, or
       # a 64-bit int.
       - name: Test the memory64 bounds on a 32-bit host
-        run: go test -count=1 -run '^(TestMem64ExactBounds|TestMem64Semantics|TestMem64LoopEntryBounds|TestMem64GrowPastHostInt)$' ./transpile/
+        run: go test -count=1 -run '^(TestMem64ExactBounds|TestMem64Semantics|TestMem64LoopEntryBounds|TestMem64GrowPastHostInt|TestSharedMem64AboveHostInt)$' ./transpile/
 
   lint:
     runs-on: ubuntu-latest

@@ -3,7 +3,6 @@ package transpile_test
 import (
 	"bytes"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -82,14 +81,10 @@ func main() {
 				}
 			}
 			w("main.go", []byte(mainSrc))
-			cmd := exec.Command("go", "run", ".")
-			cmd.Dir = dir
-			out, err := cmd.CombinedOutput()
-			if err != nil {
-				t.Fatalf("go run: %v\n%s", err, out)
-			}
-			if want := "420\n840\n1260\n1680\n"; string(out) != want {
-				t.Errorf("lanes %q, want %q", out, want)
+			for level, out := range goRunAtCPULevels(t, dir) {
+				if want := "420\n840\n1260\n1680\n"; out != want {
+					t.Errorf("%s: lanes %q, want %q", level, out, want)
+				}
 			}
 		})
 	}

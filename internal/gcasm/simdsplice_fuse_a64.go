@@ -260,22 +260,6 @@ func a64SpliceFusedCorePtr(b *strings.Builder, tree *simdfuse.Tree, pool *ConstP
 	}
 	needsTrap := false
 
-	// TBL permutation register for SDOT selection: loop callers hoist
-	// it (sdotIdx >= 0); straight-line regions materialize it lazily
-	// at the first SDOT node, from the pool, and never free it.
-	ensureSdotIdx := func() (int, error) {
-		if sdotIdx >= 0 {
-			return sdotIdx, nil
-		}
-		if len(freePool) == 0 {
-			return 0, fmt.Errorf("fused splice %s: %w: vector pool exhausted", tree.Name, errFusedCapacity)
-		}
-		sdotIdx = freePool[len(freePool)-1]
-		freePool = freePool[:len(freePool)-1]
-		a64EmitSdotIdx(b, sdotIdx)
-		return sdotIdx, nil
-	}
-
 	chains := newA64ScalarChain(b, tree, scalarReg, uses)
 
 	// memAddrReg consumes a chain-computed ADDRESS operand (Args[0]
@@ -306,6 +290,19 @@ func a64SpliceFusedCorePtr(b *strings.Builder, tree *simdfuse.Tree, pool *ConstP
 			}
 			loc[i] = fusedLoc{chained: true} // never freed into the pool
 			continue
+		}
+		// The TBL permutation register of a permuted SDOT: loop callers
+		// hoist it (sdotIdx >= 0); a straight-line region materializes it
+		// at the first such node, from the pool, and never frees it. It is
+		// written before the node reads its operands, so it is taken while
+		// the registers of those that die here are not free yet.
+		if (n.Op == a64OpSdot16 || n.Op == a64OpSdotAcc) && !offs.fastMath() && sdotIdx < 0 {
+			if len(freePool) == 0 {
+				return nil, false, fmt.Errorf("fused splice %s: %w: vector pool exhausted", tree.Name, errFusedCapacity)
+			}
+			sdotIdx = freePool[len(freePool)-1]
+			freePool = freePool[:len(freePool)-1]
+			a64EmitSdotIdx(b, sdotIdx)
 		}
 		// Placement first: freeing dying operands before allocating
 		// this node's destination lets their registers be reused, and
@@ -701,16 +698,12 @@ func a64SpliceFusedCorePtr(b *strings.Builder, tree *simdfuse.Tree, pool *ConstP
 				// bit-exactness. Feed the raw byte sources either way.
 				dotN, dotM = srcs[0], srcs[1]
 			} else {
-				idx, err := ensureSdotIdx()
-				if err != nil {
-					return nil, false, err
-				}
 				// TBL outputs live in v1/v2. When operand 1 was built into
 				// v1 (operand 0 needed no scratch), permute it first so
 				// the operand-0 TBL does not clobber it.
 				emitTbl := func(d, s int) {
-					enc := 0x4E000000 | uint32(idx)<<16 | uint32(s)<<5 | uint32(d)
-					fmt.Fprintf(b, "\tWORD $0x%08x // tbl v%d.16b, {v%d.16b}, v%d.16b\n", enc, d, s, idx)
+					enc := 0x4E000000 | uint32(sdotIdx)<<16 | uint32(s)<<5 | uint32(d)
+					fmt.Fprintf(b, "\tWORD $0x%08x // tbl v%d.16b, {v%d.16b}, v%d.16b\n", enc, d, s, sdotIdx)
 				}
 				if srcs[1] == 1 {
 					emitTbl(2, srcs[1])

@@ -1,10 +1,11 @@
-// The scalar reference implementations of the pure SIMD lane ops. On arm64 (and amd64 with GOAMD64>=v2) the simd_* entry
-// points are assembly (simd_asm_*.s); everywhere else simd_fallback.go
-// aliases them onto these _scalar bodies. The differential tests compare the
+// The scalar reference implementations of the pure SIMD lane ops. On arm64 and amd64 the simd_* entry points are
+// assembly (simd_asm_*.s), which on an amd64 CPU without AVX goes on to
+// these _scalar bodies; everywhere else simd_fallback.go aliases the
+// entry points onto them. The differential tests compare the
 // two, so behavior changes must land here AND in the generated assembly
 // (tools/gen-simd-asm regenerates the .s files from this contract).
 
-//go:build (!arm64 && !amd64.v2) || simdmatrix
+//go:build !arm64 || simdmatrix
 
 package helpers
 

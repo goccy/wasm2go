@@ -66,10 +66,13 @@ func Capture(pkgDir, pkgPath string) ([]*Fn, []*DataSym, error) {
 // GOARM64 is pinned to the baseline too: above v8.0 the compiler emits the
 // LSE atomics (LDADDAL, CASAL, ...) of the inline atomics without the
 // run-time feature test, and the bundle would fault on an ARMv8.0 machine.
+// GOAMD64 is pinned to v1 for the same reason: the amd64 assembly serves
+// every GOAMD64, and at v1, Go's default, gc tests for POPCNT, SSE4.1 and
+// FMA before it uses them.
 func captureArch(pkgDir, pkgPath, arch string) ([]*Fn, []*DataSym, error) {
 	cmd := exec.Command("go", "build", "-gcflags", pkgPath+"=-S", "./...")
 	cmd.Dir = pkgDir
-	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+arch, "GOARM64=v8.0")
+	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+arch, "GOARM64=v8.0", "GOAMD64=v1")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return nil, nil, fmt.Errorf("gcasm capture: go build: %w\n%s", err, diagnostics(out))
@@ -235,8 +238,8 @@ func clip(b []byte) string {
 // PureFilter maps a translated file set to a capture-ready one: the
 // generated asm bundle is removed so `go build` on the HOST arch
 // compiles the pure Go bodies (which normally sit behind
-// `//go:build !amd64 && !arm64` while decls.go + amd64.s/arm64.s
-// serve those arches). `.s` files and files tagged for the asm
+// asmhost.GoConstraint while decls.go + amd64.s/arm64.s serve the
+// other hosts). `.s` files and files tagged for the asm
 // arches are dropped; the pure-guard build tag is stripped. Files
 // without a build tag (go.mod, sidecar binaries, shared sources)
 // pass through unchanged.

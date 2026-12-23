@@ -8,6 +8,51 @@ import (
 	"testing"
 )
 
+// TestCaptureAmd64AtV1: the amd64 assembly is the same whatever GOAMD64
+// the environment sets, and is compiled at v1, since every level uses it,
+// so a population count tests runtime·x86HasPOPCNT before it uses POPCNT.
+func TestCaptureAmd64AtV1(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds a bundle")
+	}
+	var first map[string]string
+	for _, level := range []string{"v1", "v2", "v3"} {
+		t.Setenv("GOAMD64", level)
+		asm := map[string]string{}
+		for name, data := range macroBundleTree(t, "cg_numerics", "github.com/gentest/pkg", 64) {
+			if filepath.Base(name) == "amd64.s" {
+				asm[name] = string(data)
+			}
+		}
+		if len(asm) == 0 {
+			t.Fatal("the bundle has no amd64 assembly")
+		}
+		popcnt := false
+		for name, text := range asm {
+			counts := strings.Contains(text, "POPCNTL") || strings.Contains(text, "POPCNTQ")
+			if counts && !strings.Contains(text, "x86HasPOPCNT") {
+				t.Errorf("GOAMD64=%s: %s uses POPCNT without testing runtime·x86HasPOPCNT", level, name)
+			}
+			popcnt = popcnt || counts
+		}
+		if !popcnt {
+			t.Errorf("GOAMD64=%s: no file counts population; the fixture no longer exercises it", level)
+		}
+		if first == nil {
+			first = asm
+			continue
+		}
+		for name, text := range asm {
+			if first[name] != text {
+				t.Errorf("GOAMD64=%s: %s differs from the one written at GOAMD64=v1", level, name)
+			}
+		}
+		if len(asm) != len(first) {
+			t.Errorf("GOAMD64=%s: %d amd64.s files, %d at GOAMD64=v1", level, len(asm), len(first))
+		}
+	}
+}
+
 // TestParseListingDataHeaders checks that rodata headers are captured in
 // both the Go <=1.26 shape (`... SRODATA static dupok size=N`) and the
 // Go 1.27 shape, which appends `align=0x..` (and also moves `align=` to

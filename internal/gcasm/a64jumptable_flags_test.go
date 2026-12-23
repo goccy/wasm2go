@@ -61,10 +61,10 @@ func TestA64JumpTableFlagReplayDetect(t *testing.T) {
 			t.Fatalf("site.replay = %q, want the pre-dispatch CMPW", site.replay)
 		}
 		var b strings.Builder
-		a64EmitJumpTree(&b, site, 8)
+		a64EmitJumpTree(&b, site, 8, newBranchLabels([]int{100, 200}))
 		tree := b.String()
 		// Every leaf must replay the compare immediately before its JMP.
-		for _, leaf := range []string{"JMP pc100", "JMP pc200"} {
+		for _, leaf := range []string{"JMP a0\n", "JMP a1\n"} {
 			i := strings.Index(tree, leaf)
 			if i < 0 {
 				t.Fatalf("leaf %q missing in tree:\n%s", leaf, tree)
