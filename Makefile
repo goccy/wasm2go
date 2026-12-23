@@ -3,8 +3,13 @@ BIN := $(CURDIR)/bin
 # Project tools (golangci-lint, goreleaser) run through tools/go.mod so a
 # contributor and a CI runner use byte-for-byte the same version. Never
 # invoke them through an ambient PATH.
-LINT       := go tool -modfile=tools/go.mod golangci-lint
-GORELEASER := go tool -modfile=tools/go.mod goreleaser
+#
+# `$(TOOL) <name>` builds the tool for the host and prints its path. The
+# build runs on the Go tools/go.mod declares, which may be newer than the
+# one go.mod does: with -modfile, the go command does not switch to it by
+# itself. The tool then runs on the caller's Go.
+TOOLS_GO := $(shell awk '$$1 == "go" {print $$2}' tools/go.mod)
+TOOL     := GOTOOLCHAIN=go$(TOOLS_GO)+auto go tool -n -modfile=tools/go.mod
 
 # Minimum total statement coverage enforced by `make test-cover`. The
 # legacy direct-opcode compiler that used to sit behind the SSA pipeline
@@ -67,22 +72,23 @@ vet:
 
 # lint runs golangci-lint, pinned via tools/go.mod, once for each GOOS in
 # LINT_GOOS, so that a file built for one system only is checked on any
-# host. The linter is built for the host (`go tool -n`) and run with each
-# GOOS, since `go tool` would build it for the GOOS in the environment.
+# host. The linter is built for the host and run with each GOOS, since
+# `go tool` would build it for the GOOS in the environment.
 LINT_GOOS ?= linux darwin
 lint:
-	@set -e; lint=$$($(subst go tool,go tool -n,$(LINT))); \
+	@set -e; lint=$$($(TOOL) golangci-lint); \
 	for goos in $(LINT_GOOS); do echo "golangci-lint GOOS=$$goos"; GOOS=$$goos $$lint run ./...; done
 
 # release publishes a tagged release through GoReleaser.
 release:
-	$(GORELEASER) release --clean
+	set -e; goreleaser=$$($(TOOL) goreleaser); $$goreleaser release --clean
 
 # release/check validates the GoReleaser configuration and runs a
 # publish-free dry-run build. The release-test workflow runs this.
 release/check:
-	$(GORELEASER) check
-	$(GORELEASER) release --snapshot --clean --skip=publish
+	set -e; goreleaser=$$($(TOOL) goreleaser); \
+	$$goreleaser check; \
+	$$goreleaser release --snapshot --clean --skip=publish
 
 # install/wat2wasm installs the wat2wasm CLI (from WebAssembly's wabt
 # toolkit), which the test suite uses to compile testdata/*.wat into
