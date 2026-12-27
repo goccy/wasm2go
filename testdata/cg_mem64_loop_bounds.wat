@@ -1,7 +1,8 @@
-;; memory64 loops: accesses whose loop's entry edges check their first
+;; memory64 loops: stores whose loop's entry edges check their first
 ;; address and whose later addresses the reservation's guard pages catch
 ;; (see "Loop entry checks" in internal/codegen/emit_memloop.go), and
-;; accesses that keep a check of their own in every iteration. The memory
+;; accesses, every load among them, that keep a check of their own in every
+;; iteration. The memory
 ;; starts at its 2-page minimum. The functions are in the order
 ;; TestMem64LoopEntryChecksPlacement names them.
 (module
@@ -61,8 +62,7 @@
     (local.get $s))
 
   ;; do { s += p[i]; q[0] = i + 1; i++ } while (i < n): the load runs
-  ;; first, so the entry edges check it and a trap at the first iteration
-  ;; comes before the store.
+  ;; first, so a trap at the first iteration comes before the store.
   (func (export "loadfirst") (param $p i64) (param $q i64) (param $n i64) (result i64)
     (local $i i64) (local $s i64)
     (loop $l
@@ -148,10 +148,7 @@
     (local.get $s))
 
   ;; for r < rows { row = p + r*w; c = 0; do { s += row[c]; c++ } while
-  ;; (c < w) }: the inner loop's entry edge, inside the outer loop, checks
-  ;; where each row starts. (A row's start computed inside the inner loop
-  ;; would be a value of the inner loop, which keeps its check; optimizing
-  ;; compilers move such a computation out of the loop.)
+  ;; (c < w) }: a loop inside a loop.
   (func (export "rows") (param $p i64) (param $w i64) (param $rows i64) (result i64)
     (local $r i64) (local $c i64) (local $s i64) (local $row i64)
     (block $done

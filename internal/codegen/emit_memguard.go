@@ -84,9 +84,9 @@ import (
 type memPlan struct {
 	// resCovered: a check before it keeps it inside the reservation.
 	resCovered bool
-	// resLoopEntry: its loop's entry edges check its first address, and
-	// the reservation's guard pages the others (see "Loop entry checks"
-	// in emit_memloop.go).
+	// resLoopEntry: it is a store, its loop's entry edges check its first
+	// address, and the reservation's guard pages the others (see "Loop
+	// entry checks" in emit_memloop.go).
 	resLoopEntry bool
 	// exactCovered: a check before it keeps it inside memory.size.
 	exactCovered bool

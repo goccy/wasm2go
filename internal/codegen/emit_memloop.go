@@ -17,7 +17,19 @@ import (
 // iteration. The reservation's guard pages can take that comparison over
 // after the first iteration.
 //
-// Take an access v in the innermost loop L with header h, whose address is,
+// The proof below takes each iteration's access to have touched memory, so
+// v is a store the Go compiler has to keep, never a load. gc deletes a load
+// whose result it finds unused (x ^ x, or x & 1 & 2, is 0 to gc and an
+// ordinary use of x to this package) and may move one into the branch that
+// alone uses its result; the address would then go on moving past the guard
+// pages with nothing faulting on the way, and an access this one covers
+// would run unchecked, at any address of the host's. gc also deletes a
+// store of the value just loaded from the same address, so the value stored
+// must be computed without reading memory (memPureValue). What gc may still
+// drop is a store that a later one in the same block overwrites whole: that
+// one touches the same bytes in its place.
+//
+// Take a store v in the innermost loop L with header h, whose address is,
 // modulo 2^64,
 //
 //	A = s*iv + m1*t1 + ... + mn*tn + c
@@ -163,12 +175,15 @@ func (li *memLoopInfo) dominates(a, b *ssa.Block) bool {
 	return false
 }
 
-// memStrideOf reports whether v, a plain memory64 access with a run-time
+// memStrideOf reports whether v, a plain memory64 store with a run-time
 // address, is one whose loop's entry edges can check it, and how.
 func (em *ssaEmitter) memStrideOf(li *memLoopInfo, v *ssa.Value) (*memLoop, memStride, bool) {
 	size, off, atomic, ok := em.memAccessShape(v)
 	if !ok || atomic || off+size < off || off+size > linearMemoryGuardBytes {
 		return nil, memStride{}, false
+	}
+	if _, isStore := storeSpec(v); !isStore || len(v.Args) < 2 || !memPureValue(v.Args[1]) {
+		return nil, memStride{}, false // gc may not make the access every iteration
 	}
 	b := v.Block
 	if b == nil {
@@ -211,6 +226,45 @@ func (em *ssaEmitter) memStrideOf(li *memLoopInfo, v *ssa.Value) (*memLoop, memS
 		return nil, memStride{}, false
 	}
 	return l, s, true
+}
+
+// memPureValueLimit bounds how many values memPureValue looks at.
+const memPureValueLimit = 64
+
+// memPureValue reports whether v is computed from constants, parameters and
+// phis by integer arithmetic alone, all the way up: nothing it depends on
+// reads memory, so gc cannot find that a store of it writes back what is
+// already there.
+func memPureValue(v *ssa.Value) bool {
+	seen := map[*ssa.Value]bool{}
+	work := []*ssa.Value{v}
+	for len(work) > 0 {
+		x := work[len(work)-1]
+		work = work[:len(work)-1]
+		if x == nil {
+			return false
+		}
+		if seen[x] {
+			continue
+		}
+		seen[x] = true
+		if len(seen) > memPureValueLimit {
+			return false
+		}
+		switch x.Op {
+		case ssa.OpConst32, ssa.OpConst64, ssa.OpConstF32, ssa.OpConstF64, ssa.OpParam:
+			continue
+		case ssa.OpCopy, ssa.OpPhi,
+			ssa.OpAdd32, ssa.OpAdd64, ssa.OpSub32, ssa.OpSub64, ssa.OpMul32, ssa.OpMul64,
+			ssa.OpAnd32, ssa.OpAnd64, ssa.OpOr32, ssa.OpOr64, ssa.OpXor32, ssa.OpXor64,
+			ssa.OpShl32, ssa.OpShl64, ssa.OpShrS32, ssa.OpShrS64, ssa.OpShrU32, ssa.OpShrU64,
+			ssa.OpExtend32To64S, ssa.OpExtend32To64U, ssa.OpTrunc64To32:
+			work = append(work, x.Args...)
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // memLinearDepth bounds how deep memLinear looks into an address's
