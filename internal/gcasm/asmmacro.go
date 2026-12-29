@@ -3,6 +3,7 @@ package gcasm
 import (
 	"sort"
 	"strings"
+	"unicode"
 )
 
 // asmMacros names, for one assembly file, the long symbols its
@@ -33,9 +34,9 @@ import (
 // function of another package, named after it), Hp<n> (the wrapper of a
 // helper of another package), Ty<n> (a type descriptor var), the trap
 // helpers' names in gcasmTraps, and the runtime feature variables'
-// names in runtimeDataMacros. Those stems start with F, H, L, P, S or T;
-// a macro that stands for a whole instruction (instructionMacros) starts
-// with another letter.
+// names in runtimeDataMacros. A macro that stands for a whole instruction
+// (instructionMacros) has a name that is no identifier of the file's
+// text and no other macro's name.
 //
 // Assembly a module's project supplies (asmoverride.go) is written into
 // the same file and may use any name; a package that holds such a body
@@ -70,23 +71,19 @@ func (m asmMacros) defines() string {
 	return b.String()
 }
 
-// instructionMacroInitials are the letters an instruction macro's name
-// starts with: the upper-case letters no symbol macro's stem starts with.
-const instructionMacroInitials = "ABCDEGIJKMNOQRUVWXYZ"
-
 const (
+	asmUpper    = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 	asmLower    = "abcdefghijklmnopqrstuvwxyz"
-	asmAlphanum = asmLower + "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	asmAlphanum = asmLower + asmUpper + "0123456789"
 )
 
-// instructionMacroName returns the n-th name of an instruction macro,
-// the shortest first: an initial, a lower-case letter, then letters and
-// digits (Aa, Ab, ..., Zz, Aaa, ...).
+// instructionMacroName returns the n-th name an instruction macro can
+// have, the shortest first: an upper-case letter, a lower-case letter,
+// then letters and digits (Aa, Ab, ..., Zz, Aaa, ...).
 func instructionMacroName(n int) string {
-	first := len(instructionMacroInitials) * len(asmLower)
 	// tail is the number of letters and digits after the first two
 	// characters; span the number of names of that length.
-	tail, span := 0, first
+	tail, span := 0, len(asmUpper)*len(asmLower)
 	for n >= span {
 		n -= span
 		tail++
@@ -98,16 +95,44 @@ func instructionMacroName(n int) string {
 		n /= len(asmAlphanum)
 	}
 	name[1] = asmLower[n%len(asmLower)]
-	name[0] = instructionMacroInitials[n/len(asmLower)]
+	name[0] = asmUpper[n/len(asmLower)]
 	return string(name)
 }
 
+// isAsmIdentRune reports whether the assembler's lexer reads r as part
+// of an identifier (cmd/asm/internal/lex's isIdentRune, without its rule
+// that a digit does not start one).
+func isAsmIdentRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '·' || r == '∕'
+}
+
+// asmIdentifiers adds to set every identifier of text that an instruction
+// macro's name could be: a name starts with an upper-case letter, so each
+// run of identifier characters is added from each of its upper-case
+// letters on. The lexer reads a run as one identifier, or as a number
+// and then an identifier (1e5Aa, and 1.e5Aa, of which the run is e5Aa);
+// where the number ends depends on its form, so every such start is
+// taken. Comments and strings are not told apart from code. The set can
+// so hold more than the lexer's identifiers, never less.
+func asmIdentifiers(set map[string]bool, text string) {
+	end := 0 // the end of the run of identifier characters that holds i
+	for i, r := range text {
+		if i >= end {
+			end = len(text)
+			if n := strings.IndexFunc(text[i:], func(r rune) bool { return !isAsmIdentRune(r) }); n >= 0 {
+				end = i + n
+			}
+		}
+		if 'A' <= r && r <= 'Z' {
+			set[text[i:end]] = true
+		}
+	}
+}
+
 // macroNamesInstruction reports whether a line of a joinable body may be
-// named by an instruction macro: it is an instruction, not a label, and
-// go vet's asmdecl does not read it (asmdecl reads the text of the file,
-// where a macro would hide the instruction from it).
+// named by an instruction macro: it is an instruction, not a label.
 func macroNamesInstruction(line string) bool {
-	return line != "" && !strings.HasSuffix(line, ":") && !asmdeclReads(line)
+	return line != "" && !strings.HasSuffix(line, ":")
 }
 
 // instructionMacros names by macros the instructions a file repeats:
@@ -116,7 +141,21 @@ func macroNamesInstruction(line string) bool {
 // preprocessor expands those after the instruction's own macro). The
 // result maps an instruction to its macro, for those a macro shortens.
 // The instructions the file has most get the shortest names.
-func instructionMacros(count map[string]int) map[string]string {
+//
+// The preprocessor replaces a macro's name wherever the file has it as
+// an identifier, so a name is given only if it is not in taken: the
+// identifiers of the file's text, and the names and the bodies of its
+// other macros (the preprocessor expands a macro's body too). A macro
+// then stands nowhere but where compactAsm wrote it, whatever the file
+// holds (a label of a hand-written body, a part of a symbol a character
+// that is not an identifier's sets apart, a symbol macro).
+//
+// The macros of the headers the file includes (textflag.h, funcdata.h)
+// are not in its text. Were a name one of them, the assembler would
+// refuse the file ("redefinition of macro") instead of replacing
+// anything; the one such macro of a name's shape, ArgsSizeUnknown, is
+// longer than any name a file's instructions can reach.
+func instructionMacros(count map[string]int, taken map[string]bool) map[string]string {
 	instrs := make([]string, 0, len(count))
 	for instr, n := range count {
 		if n > 1 {
@@ -130,10 +169,15 @@ func instructionMacros(count map[string]int) map[string]string {
 		return instrs[i] < instrs[j]
 	})
 	named := map[string]string{}
+	next := 0
 	for _, instr := range instrs {
-		name := instructionMacroName(len(named))
+		for taken[instructionMacroName(next)] {
+			next++
+		}
+		name := instructionMacroName(next)
 		if macroPays(count[instr], name, instr) {
 			named[instr] = name
+			next++
 		}
 	}
 	return named

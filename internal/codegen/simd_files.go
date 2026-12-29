@@ -3,6 +3,8 @@ package codegen
 import (
 	_ "embed"
 	"strings"
+
+	"github.com/goccy/wasm2go/internal/asmhost"
 )
 
 // The SIMD helper implementation set. Unlike the name-filtered helpers in
@@ -77,17 +79,20 @@ func (t *translator) appendSimdHelperFiles(files map[string][]byte) {
 		}
 		return []byte(src)
 	}
-	asmFile := func(src string) []byte {
+	// asmFile writes the assembly file name of the helpers' source src.
+	asmFile := func(name, src string) {
 		if t.multiPackage {
 			src = strings.ReplaceAll(src, "simd_", "Simd_")
 		}
-		return []byte(src)
+		head, body := asmhost.SplitHead(src)
+		files[dir+name] = []byte(asmhost.Stub(name, head))
+		files[dir+asmhost.BodyFile(name)] = []byte(body)
 	}
 	files[dir+"cpufeat_arm64_darwin.go"] = goFile(cpufeatArm64DarwinSrc)
 	files[dir+"cpufeat_arm64_linux.go"] = goFile(cpufeatArm64LinuxSrc)
 	files[dir+"cpufeat_arm64_other.go"] = goFile(cpufeatArm64OtherSrc)
 	files[dir+"cpufeat_amd64.go"] = goFile(cpufeatAmd64Src)
-	files[dir+"cpufeat_amd64.s"] = asmFile(cpufeatAmd64AsmSrc)
+	asmFile("cpufeat_amd64.s", cpufeatAmd64AsmSrc)
 	if !t.usesSimd {
 		return
 	}
@@ -97,6 +102,6 @@ func (t *translator) appendSimdHelperFiles(files map[string][]byte) {
 	files[dir+"simd_asm_decls_arm64.go"] = goFile(simdAsmDeclsArm64Src)
 	files[dir+"simd_asm_decls_amd64.go"] = goFile(simdAsmDeclsAmd64Src)
 	files[dir+"simd_scalar_rest_arm64.go"] = goFile(simdScalarRestArm64Src)
-	files[dir+"simd_asm_arm64.s"] = asmFile(simdAsmArm64Src)
-	files[dir+"simd_asm_amd64.s"] = asmFile(simdAsmAmd64Src)
+	asmFile("simd_asm_arm64.s", simdAsmArm64Src)
+	asmFile("simd_asm_amd64.s", simdAsmAmd64Src)
 }

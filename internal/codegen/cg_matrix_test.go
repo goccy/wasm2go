@@ -248,7 +248,7 @@ func translateMultiToDir(t *testing.T, mod *wasm.Module, opts codegen.Options, b
 		if err := os.WriteFile(p, stripPureGuard(p, res.Files[rel]), 0644); err != nil {
 			t.Fatal(err)
 		}
-		if strings.HasSuffix(rel, ".s") {
+		if strings.HasSuffix(rel, ".s") || strings.HasSuffix(rel, ".h") {
 			continue
 		}
 		fset := token.NewFileSet()

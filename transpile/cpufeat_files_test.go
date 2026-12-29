@@ -23,7 +23,7 @@ func TestCPUFeatFilesSurviveGcasmCleanup(t *testing.T) {
 		t.Fatalf("transpile: %v", err)
 	}
 	for _, want := range []string{
-		"cpufeat_amd64.go", "cpufeat_amd64.s",
+		"cpufeat_amd64.go", "cpufeat_amd64.s", "cpufeat_amd64.h",
 		"cpufeat_arm64_darwin.go", "cpufeat_arm64_linux.go", "cpufeat_arm64_other.go",
 	} {
 		if _, ok := res.Files[want]; !ok {

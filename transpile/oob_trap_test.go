@@ -95,7 +95,7 @@ func requireAsmBodies(t *testing.T, dir string, names []string, direct bool) {
 	t.Helper()
 	var asm strings.Builder
 	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() || filepath.Ext(path) != ".s" {
+		if err != nil || d.IsDir() || filepath.Ext(path) != ".h" {
 			return err
 		}
 		data, err := os.ReadFile(path)

@@ -46,7 +46,7 @@ func TestDirectAsmLeaf(t *testing.T) {
 
 	var asmAll strings.Builder
 	for name, data := range res.Files {
-		if strings.HasSuffix(name, ".s") {
+		if strings.HasSuffix(name, ".h") {
 			asmAll.WriteString("=== " + name + "\n")
 			asmAll.Write(data)
 		}
@@ -127,7 +127,7 @@ func TestDirectAsmSimd(t *testing.T) {
 	}
 	var asmAll strings.Builder
 	for name, data := range res.Files {
-		if strings.HasSuffix(name, ".s") {
+		if strings.HasSuffix(name, ".h") {
 			asmAll.Write(data)
 		}
 	}
@@ -138,7 +138,7 @@ func TestDirectAsmSimd(t *testing.T) {
 	// (inline WORD-encoded NEON), not marshalled helper CALLs — a
 	// silent all-CALL body would pass the value checks while losing
 	// the entire point of the splice path.
-	if arm := string(res.Files["arm64.s"]); arm != "" {
+	if arm, _ := testfixture.ExpandAsmMacros(string(res.Files["arm64.h"])); arm != "" {
 		start := strings.Index(arm, "// direct-asm: fn")
 		if start < 0 {
 			t.Errorf("arm64.s has no direct-asm bodies")
@@ -272,7 +272,7 @@ func TestDirectAsmSimdLoop(t *testing.T) {
 	// The direct bundle's arm64 body must be a spliced, coalesced
 	// loop: the marker proves direct-asm fired, R19 proves a carry
 	// got a splice-safe register home.
-	arm := string(dirFiles["arm64.s"])
+	arm, _ := testfixture.ExpandAsmMacros(string(dirFiles["arm64.h"]))
 	start := strings.Index(arm, "// direct-asm: fn0")
 	if start < 0 {
 		t.Fatalf("fn0 fell back; no direct-asm body in arm64.s")
@@ -392,7 +392,7 @@ func TestDirectAsmExc(t *testing.T) {
 	// an exc op the emitters no longer cover.
 	var asmAll strings.Builder
 	for name, data := range dirFiles {
-		if strings.HasSuffix(name, ".s") {
+		if strings.HasSuffix(name, ".h") {
 			asmAll.Write(data)
 		}
 	}

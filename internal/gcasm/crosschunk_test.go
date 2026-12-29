@@ -57,8 +57,8 @@ func TestCrossChunkDirectCalls(t *testing.T) {
 	files := buildMultiChunk(t, "cg_crosscall", "github.com/gentest/pkg")
 	var direct, wrappers int
 	for name, data := range files {
-		if strings.HasSuffix(name, ".s") {
-			s, _ := expandAsmMacros(string(data))
+		if strings.HasSuffix(name, ".h") {
+			s, _ := testfixture.ExpandAsmMacros(string(data))
 			direct += strings.Count(s, "CALL github·com∕gentest∕pkg")
 		}
 		if strings.HasSuffix(name, ".go") {
@@ -76,7 +76,7 @@ func TestCrossChunkDirectCalls(t *testing.T) {
 	// CALL links against.
 	var anchors int
 	for name, data := range files {
-		if strings.HasSuffix(name, ".s") {
+		if strings.HasSuffix(name, ".h") {
 			anchors += strings.Count(string(data), "TEXT ·gcasmABI0Keep(SB)")
 		}
 	}
@@ -101,7 +101,7 @@ func assertWrapperFallback(t *testing.T, importPath string) {
 	files := buildMultiChunk(t, "cg_crosscall", importPath)
 	var spelled, wrappers, anchors int
 	for name, data := range files {
-		if strings.HasSuffix(name, ".s") {
+		if strings.HasSuffix(name, ".h") {
 			spelled += strings.Count(string(data), "∕")
 			anchors += strings.Count(string(data), "TEXT ·gcasmABI0Keep(SB)")
 		}
@@ -171,10 +171,10 @@ func TestCrossChunkDirectAsmCallSymbols(t *testing.T) {
 	}
 	var directBodies, spelledInDirect int
 	for name, data := range files {
-		if !strings.HasSuffix(name, ".s") {
+		if !strings.HasSuffix(name, ".h") {
 			continue
 		}
-		s, _ := expandAsmMacros(string(data))
+		s, _ := testfixture.ExpandAsmMacros(string(data))
 		// A spelled remote symbol re-wrapped as current-package-local
 		// can never link; it must not appear anywhere in the bundle.
 		if strings.Contains(s, "·github·com") {
@@ -187,7 +187,7 @@ func TestCrossChunkDirectAsmCallSymbols(t *testing.T) {
 		spelledInDirect += strings.Count(s, "CALL github·com∕gentest∕pkg")
 	}
 	if directBodies == 0 {
-		t.Fatal("no .s file carries a direct-asm body marker")
+		t.Fatal("no assembly body carries a direct-asm body marker")
 	}
 	if spelledInDirect == 0 {
 		t.Error("no spelled cross-chunk CALL emitted from a direct-asm body")
