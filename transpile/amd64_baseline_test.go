@@ -29,17 +29,17 @@ var pastSSE2Re = regexp.MustCompile(`^(?:V[A-Z].*|POPCNT[LQW]|PSHUFB|PALIGNR|PAB
 	`PINSR[BDQ]|PEXTR[BDQ]|PMOV[SZ]X.*|PBLEND.*|BLEND.*|ROUND[SP][SD]|PTEST|PMULLD|PMULDQ|PCMPEQQ|PCMPGTQ|` +
 	`PMINS[BD]|PMINU[WD]|PMAXS[BD]|PMAXU[WD]|PACKUSDW|INSERTPS|EXTRACTPS|DPP[SD]|MPSADBW|PHMINPOSUW|CRC32.*)$`)
 
-// gcFeatureTest returns the macro of the runtime variable gc reads before it
-// uses op. gc itself writes population counts, roundings and fused
-// multiply-adds only.
+// gcFeatureTest returns the runtime variable gc reads before it uses op,
+// as the assembly spells it once its macros are expanded. gc itself
+// writes population counts, roundings and fused multiply-adds only.
 func gcFeatureTest(op string) string {
 	switch {
 	case strings.HasPrefix(op, "POPCNT"):
-		return "Popcnt"
+		return "runtime·x86HasPOPCNT"
 	case strings.HasPrefix(op, "ROUND"):
-		return "Sse41"
+		return "runtime·x86HasSSE41"
 	}
-	return "Fma"
+	return "runtime·x86HasFMA"
 }
 
 // TestAmd64BaselineBodies: the amd64 assembly is built at every GOAMD64, so
@@ -77,9 +77,13 @@ func TestAmd64BaselineBodies(t *testing.T) {
 				t.Fatalf("%s, %s: %v", name, tc.name, err)
 			}
 			for file, data := range res.Files {
-				if filepath.Base(file) != "amd64.s" {
+				// The body of amd64.s is in the file it includes, with the
+				// instructions it repeats behind macros.
+				if filepath.Base(file) != "amd64.h" {
 					continue
 				}
+				text, _ := testfixture.ExpandAsmMacros(string(data))
+				data = []byte(text)
 				if !bytes.Contains(data, []byte("noavx(SB)")) {
 					t.Errorf("%s, %s: %s has no body for a CPU without AVX", name, tc.name, file)
 				}
@@ -90,7 +94,7 @@ func TestAmd64BaselineBodies(t *testing.T) {
 						level = m[1]
 					}
 					for _, ins := range strings.FieldsFunc(body, func(r rune) bool { return r == '\n' || r == ';' }) {
-						if level == "avx" && pastAVXRe.MatchString(ins) && !strings.Contains(body, "Fma(SB)") {
+						if level == "avx" && pastAVXRe.MatchString(ins) && !strings.Contains(body, gcFeatureTest("VFMADD")+"(SB)") {
 							t.Errorf("%s, %s: %s: %s holds %q, which AVX does not promise", name, tc.name, file, sym, strings.TrimSpace(ins))
 						}
 						if level != "" {

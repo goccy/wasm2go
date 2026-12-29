@@ -8,11 +8,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"unicode"
 )
 
 var (
@@ -138,4 +140,63 @@ func repoRoot() string {
 		}
 		dir = parent
 	}
+}
+
+var asmDefineRe = regexp.MustCompile(`^#define (\S+) (.+)$`)
+
+// IsAsmIdentRune reports whether the assembler's lexer reads r, at index i
+// of an identifier, as part of it (cmd/asm/internal/lex's isIdentRune).
+func IsAsmIdentRune(r rune, i int) bool {
+	return unicode.IsLetter(r) || r == '_' || r == '·' || r == '∕' || (i > 0 && unicode.IsDigit(r))
+}
+
+// ExpandAsmMacros returns the text src of a generated assembly file as the
+// assembler's preprocessor reads it: each #define line left empty (so
+// every other line keeps its number) and each identifier that names a
+// macro replaced by the macro's body, in which macros are replaced in
+// turn. Comments are copied as they are. It also returns the macros. A
+// test that reads the instructions of generated assembly reads them from
+// this text: the file names the instructions it repeats by macros.
+func ExpandAsmMacros(src string) (string, map[string]string) {
+	macros := map[string]string{}
+	lines := strings.Split(src, "\n")
+	for i, ln := range lines {
+		if m := asmDefineRe.FindStringSubmatch(ln); m != nil {
+			macros[m[1]] = m[2]
+			lines[i] = ""
+		}
+	}
+	var b strings.Builder
+	for i, ln := range lines {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		code, comment := ln, ""
+		if c := strings.Index(ln, "//"); c >= 0 {
+			code, comment = ln[:c], ln[c:]
+		}
+		rs := []rune(code)
+		for j := 0; j < len(rs); {
+			if !IsAsmIdentRune(rs[j], 0) {
+				b.WriteRune(rs[j])
+				j++
+				continue
+			}
+			k := j + 1
+			for k < len(rs) && IsAsmIdentRune(rs[k], k-j) {
+				k++
+			}
+			tok := string(rs[j:k])
+			if body, ok := macros[tok]; ok {
+				// The body takes the token's place in the input, so a
+				// macro its text names is expanded in turn.
+				rs = append(rs[:j:j], append([]rune(body), rs[k:]...)...)
+				continue
+			}
+			b.WriteString(tok)
+			j = k
+		}
+		b.WriteString(comment)
+	}
+	return b.String(), macros
 }

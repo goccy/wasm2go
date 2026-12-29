@@ -263,7 +263,7 @@ func buildDirective(src string) (string, int) {
 func PureFilter(files map[string][]byte) map[string][]byte {
 	out := make(map[string][]byte, len(files))
 	for name, data := range files {
-		if strings.HasSuffix(name, ".s") {
+		if strings.HasSuffix(name, ".s") || strings.HasSuffix(name, ".h") {
 			continue
 		}
 		s := string(data)

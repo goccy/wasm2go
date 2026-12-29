@@ -25,8 +25,10 @@ func TestSimdHelperFileSetIncludesAmd64CPUFeat(t *testing.T) {
 		}{
 			{"cpufeat_amd64.go", tc.feature},
 			{"cpufeat_amd64.s", tc.feature},
+			{"cpufeat_amd64.h", tc.feature},
 			{"cpufeat_arm64_linux.go", tc.feature},
 			{"simd_asm_amd64.s", tc.simd},
+			{"simd_asm_amd64.h", tc.simd},
 			{"simd_scalar.go", tc.simd},
 		} {
 			if _, ok := files[f.name]; ok != f.want {

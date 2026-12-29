@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/goccy/wasm2go/internal/testfixture"
 	"github.com/goccy/wasm2go/transpile"
 )
 
@@ -118,8 +119,11 @@ func writeProgram(t *testing.T, bin []byte, opts transpile.Options, multi bool, 
 				continue
 			}
 			write("pkg/"+name, data)
-			if filepath.Ext(name) == ".s" {
-				asm[filepath.Base(name)] += string(data)
+			// An assembly file's text is in the file it includes, with
+			// the instructions it repeats behind macros.
+			if base := filepath.Base(name); filepath.Ext(base) == ".h" {
+				text, _ := testfixture.ExpandAsmMacros(string(data))
+				asm[strings.TrimSuffix(base, ".h")+".s"] += text
 			}
 		}
 	}

@@ -188,7 +188,7 @@ func TestAsmOverrideEndToEnd(t *testing.T) {
 		var asm strings.Builder
 		for rel, data := range res.Files {
 			w("pkg/"+rel, data)
-			if strings.HasSuffix(rel, ".s") {
+			if strings.HasSuffix(rel, ".h") {
 				asm.Write(data)
 			}
 		}
