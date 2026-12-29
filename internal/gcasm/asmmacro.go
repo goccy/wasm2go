@@ -33,7 +33,9 @@ import (
 // function of another package, named after it), Hp<n> (the wrapper of a
 // helper of another package), Ty<n> (a type descriptor var), the trap
 // helpers' names in gcasmTraps, and the runtime feature variables'
-// names in runtimeDataMacros.
+// names in runtimeDataMacros. Those stems start with F, H, L, P, S or T;
+// a macro that stands for a whole instruction (instructionMacros) starts
+// with another letter.
 //
 // Assembly a module's project supplies (asmoverride.go) is written into
 // the same file and may use any name; a package that holds such a body
@@ -66,6 +68,75 @@ func (m asmMacros) defines() string {
 		b.WriteString("\n")
 	}
 	return b.String()
+}
+
+// instructionMacroInitials are the letters an instruction macro's name
+// starts with: the upper-case letters no symbol macro's stem starts with.
+const instructionMacroInitials = "ABCDEGIJKMNOQRUVWXYZ"
+
+const (
+	asmLower    = "abcdefghijklmnopqrstuvwxyz"
+	asmAlphanum = asmLower + "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+)
+
+// instructionMacroName returns the n-th name of an instruction macro,
+// the shortest first: an initial, a lower-case letter, then letters and
+// digits (Aa, Ab, ..., Zz, Aaa, ...).
+func instructionMacroName(n int) string {
+	first := len(instructionMacroInitials) * len(asmLower)
+	// tail is the number of letters and digits after the first two
+	// characters; span the number of names of that length.
+	tail, span := 0, first
+	for n >= span {
+		n -= span
+		tail++
+		span *= len(asmAlphanum)
+	}
+	name := make([]byte, 2+tail)
+	for i := len(name) - 1; i >= 2; i-- {
+		name[i] = asmAlphanum[n%len(asmAlphanum)]
+		n /= len(asmAlphanum)
+	}
+	name[1] = asmLower[n%len(asmLower)]
+	name[0] = instructionMacroInitials[n/len(asmLower)]
+	return string(name)
+}
+
+// macroNamesInstruction reports whether a line of a joinable body may be
+// named by an instruction macro: it is an instruction, not a label, and
+// go vet's asmdecl does not read it (asmdecl reads the text of the file,
+// where a macro would hide the instruction from it).
+func macroNamesInstruction(line string) bool {
+	return line != "" && !strings.HasSuffix(line, ":") && !asmdeclReads(line)
+}
+
+// instructionMacros names by macros the instructions a file repeats:
+// count holds how many times the file has each instruction (the text of
+// one line of a function's body, which may reference symbol macros; the
+// preprocessor expands those after the instruction's own macro). The
+// result maps an instruction to its macro, for those a macro shortens.
+// The instructions the file has most get the shortest names.
+func instructionMacros(count map[string]int) map[string]string {
+	instrs := make([]string, 0, len(count))
+	for instr, n := range count {
+		if n > 1 {
+			instrs = append(instrs, instr)
+		}
+	}
+	sort.Slice(instrs, func(i, j int) bool {
+		if count[instrs[i]] != count[instrs[j]] {
+			return count[instrs[i]] > count[instrs[j]]
+		}
+		return instrs[i] < instrs[j]
+	})
+	named := map[string]string{}
+	for _, instr := range instrs {
+		name := instructionMacroName(len(named))
+		if macroPays(count[instr], name, instr) {
+			named[instr] = name
+		}
+	}
+	return named
 }
 
 // macroPays reports whether naming sym by macro makes a file with refs

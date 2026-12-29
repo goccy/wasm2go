@@ -1506,9 +1506,12 @@ func buildPkg(
 	// matches the plain `//go:build <arch>` tag on the decls and
 	// keepalive files below. The macros follow the includes.
 	constraint := asmhost.AsmConstraint(mod, arch.name)
+	// The text is compacted first: that names the instructions it
+	// repeats by macros, which the header then defines with the others.
+	text := compactAsm(asmB.String(), macros)
 	head := "//go:build " + constraint + "\n\n#include \"textflag.h\"\n#include \"funcdata.h\"\n\n" + macros.defines()
 	files := map[string][]byte{
-		prefix + arch.name + ".s": []byte(compactAsm(head + asmB.String())),
+		prefix + arch.name + ".s": []byte(head + text),
 	}
 	pd := &pkgDecls{constraint: constraint, pkgName: pkgNameOf(rel, pure), parts: decls}
 	if multi && rel != "base" {
@@ -1724,31 +1727,29 @@ func crossChunkPullConflicts(pulled, spelled map[string]bool) []string {
 //     instruction that has a line of its own: a tenth of a large bundle's
 //     machine code. What goes is the line of an instruction within its
 //     function, in a traceback or a profile by line; the function and the
-//     address stay.
+//     address stay;
+//   - with each instruction the file repeats named by a macro, where
+//     that makes the file shorter (see instructionMacros). The macros are
+//     added to macros, for the file's header to define; a file without
+//     macros (nil) spells every instruction.
 //
 // A body is the lines after a TEXT line up to an empty one. An instruction
-// that go vet's asmdecl reads keeps a line of its own, since asmdecl takes
-// one instruction from a line: one that names an argument or result
-// (name+off(FP)), a RET, and one that writes the stack pointer. A body
-// that holds a comment, a preprocessor line or a continued line (assembly a
-// module's own project supplies may) keeps all its lines.
-func compactAsm(asm string) string {
-	var b strings.Builder
-	b.Grow(len(asm))
+// that go vet's asmdecl reads keeps a line of its own and its spelling,
+// since asmdecl takes one instruction from a line: one that names an
+// argument or result (name+off(FP)), a RET, and one that writes the stack
+// pointer. A body that holds a comment, a preprocessor line or a continued
+// line (assembly a module's own project supplies may) keeps all its lines
+// as they are.
+func compactAsm(asm string, macros asmMacros) string {
 	lines := strings.Split(asm, "\n")
-	for i := 0; i < len(lines); i++ {
-		line := strings.TrimPrefix(lines[i], "\t")
-		b.WriteString(line)
-		if !strings.HasPrefix(line, "TEXT ") {
-			if i < len(lines)-1 {
-				b.WriteByte('\n')
-			}
-			continue
-		}
-		b.WriteByte('\n')
-		end := i + 1
-		joinable := true
-		for ; end < len(lines) && lines[end] != ""; end++ {
+	for i := range lines {
+		lines[i] = strings.TrimPrefix(lines[i], "\t")
+	}
+	// bodyEnd returns the index after the last line of the body whose TEXT
+	// line is lines[i], and whether its lines can be joined.
+	bodyEnd := func(i int) (end int, joinable bool) {
+		joinable = true
+		for end = i + 1; end < len(lines) && lines[end] != ""; end++ {
 			l := strings.TrimSpace(lines[end])
 			if strings.HasPrefix(l, "TEXT ") {
 				break
@@ -1757,10 +1758,47 @@ func compactAsm(asm string) string {
 				joinable = false
 			}
 		}
+		return end, joinable
+	}
+	isText := func(i int) bool { return strings.HasPrefix(lines[i], "TEXT ") }
+
+	var named map[string]string
+	if macros != nil {
+		count := map[string]int{}
+		for i := 0; i < len(lines); i++ {
+			if !isText(i) {
+				continue
+			}
+			end, joinable := bodyEnd(i)
+			for j := i + 1; joinable && j < end; j++ {
+				if macroNamesInstruction(lines[j]) {
+					count[lines[j]]++
+				}
+			}
+			i = end - 1
+		}
+		named = instructionMacros(count)
+		for instr, macro := range named {
+			macros[macro] = instr
+		}
+	}
+
+	var b strings.Builder
+	b.Grow(len(asm))
+	for i := 0; i < len(lines); i++ {
+		b.WriteString(lines[i])
+		if !isText(i) {
+			if i < len(lines)-1 {
+				b.WriteByte('\n')
+			}
+			continue
+		}
+		b.WriteByte('\n')
+		end, joinable := bodyEnd(i)
 		// alone: the line before must end, and this one too.
 		prevAlone := true
 		for j := i + 1; j < end; j++ {
-			l := strings.TrimPrefix(lines[j], "\t")
+			l := lines[j]
 			alone := !joinable || asmdeclReads(l)
 			if j > i+1 {
 				if alone || prevAlone {
@@ -1768,6 +1806,9 @@ func compactAsm(asm string) string {
 				} else {
 					b.WriteByte(';')
 				}
+			}
+			if macro, ok := named[l]; ok && joinable {
+				l = macro
 			}
 			b.WriteString(l)
 			prevAlone = alone

@@ -15,7 +15,7 @@ import (
 	"github.com/goccy/wasm2go/internal/wasm"
 )
 
-var asmDefineRe = regexp.MustCompile(`^#define (\S+) (\S+)$`)
+var asmDefineRe = regexp.MustCompile(`^#define (\S+) (.+)$`)
 
 // isAsmIdentRune reports whether the assembler's lexer reads r, at index i
 // of an identifier, as part of it (cmd/asm/internal/lex's isIdentRune).
@@ -58,7 +58,11 @@ func expandAsmMacros(src string) (string, map[string]string) {
 			}
 			tok := string(rs[j:k])
 			if body, ok := macros[tok]; ok {
-				tok = body
+				// The body takes the token's place in the input, so a
+				// macro its text names is expanded in turn (an
+				// instruction macro's body references symbol macros).
+				rs = append(rs[:j:j], append([]rune(body), rs[k:]...)...)
+				continue
 			}
 			b.WriteString(tok)
 			j = k
@@ -181,7 +185,8 @@ func TestAsmMacrosAssembleSame(t *testing.T) {
 			}
 		}
 	}
-	for _, stem := range []string{"Fn", "Hp", "To", "Tb", "Ts", "Ty", "Ls", "Po"} {
+	// Aa is the first instruction macro (see instructionMacros).
+	for _, stem := range []string{"Fn", "Hp", "To", "Tb", "Ts", "Ty", "Ls", "Po", "Aa"} {
 		if !used[stem] {
 			t.Errorf("no file names a symbol by a %s macro; the fixtures no longer exercise it", stem)
 		}
