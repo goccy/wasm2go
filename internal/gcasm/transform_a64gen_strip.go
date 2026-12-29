@@ -154,11 +154,11 @@ func a64FindJumpTables(fnName string, insns []Insn, datas map[string]*DataSym, f
 			j++
 		}
 		if j >= len(insns) {
-			return nil, fmt.Errorf("jump-table load %q at end of body", in.Text)
+			return nil, fmt.Errorf("%w: load %q at end of body", errUnsupportedJumpTable, in.Text)
 		}
 		dm := a64JtLdrRe.FindStringSubmatch(insns[j].Text)
 		if dm == nil || dm[1] != lm[2] {
-			return nil, fmt.Errorf("jump-table %q not followed by indexed load (got %q)", in.Text, insns[j].Text)
+			return nil, fmt.Errorf("%w: %q not followed by indexed load (got %q)", errUnsupportedJumpTable, in.Text, insns[j].Text)
 		}
 		idxReg := dm[2]
 		tReg := dm[3]
@@ -168,7 +168,7 @@ func a64FindJumpTables(fnName string, insns []Insn, datas map[string]*DataSym, f
 		}
 		jm := a64JtJmpRe.FindStringSubmatch(insns[k].Text)
 		if jm == nil || jm[1] != tReg {
-			return nil, fmt.Errorf("jump-table load %q not followed by indirect JMP (got %q)", insns[j].Text, insns[k].Text)
+			return nil, fmt.Errorf("%w: load %q not followed by indirect JMP (got %q)", errUnsupportedJumpTable, insns[j].Text, insns[k].Text)
 		}
 		tab, ok := datas[lm[1]]
 		if !ok {

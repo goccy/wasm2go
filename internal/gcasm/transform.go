@@ -434,11 +434,11 @@ func findJumpTables(fnName string, insns []Insn, datas map[string]*DataSym, flag
 			j++
 		}
 		if j >= len(insns) {
-			return nil, fmt.Errorf("jump-table LEAQ %q at end of body", in.Text)
+			return nil, fmt.Errorf("%w: LEAQ %q at end of body", errUnsupportedJumpTable, in.Text)
 		}
 		jm := jtJmpRe.FindStringSubmatch(insns[j].Text)
 		if jm == nil || jm[1] != lm[2] {
-			return nil, fmt.Errorf("jump-table LEAQ %q not followed by indirect JMP (got %q)", in.Text, insns[j].Text)
+			return nil, fmt.Errorf("%w: LEAQ %q not followed by indirect JMP (got %q)", errUnsupportedJumpTable, in.Text, insns[j].Text)
 		}
 		tab, ok := datas[lm[1]]
 		if !ok {
@@ -721,6 +721,7 @@ func Transform(fn *Fn, opts TransformOptions) (string, error) {
 
 	// Jump-table dispatch sites: LEAQ+JMP pairs replaced by binary
 	// search trees over the table's captured target offsets.
+	insns = dropDeadTableLoads(insns, resolveCallee)
 	jtSites, err := findJumpTables(fn.Name, insns, opts.Datas, opts.JT != nil)
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", fn.Name, err)
