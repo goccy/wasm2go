@@ -47,21 +47,6 @@ func RecognizeF16Gather(f *ssa.Func, tableOK func(base uint32) bool) bool {
 	return changed
 }
 
-// f16Effectful reports ops that may write memory or transfer control —
-// the barrier set for reordering the scalar loads into one widening
-// load. Loads are not barriers (loads cannot conflict with loads).
-func f16Effectful(v *ssa.Value) bool {
-	switch v.Op {
-	case ssa.OpStore8, ssa.OpStore16, ssa.OpStore32, ssa.OpStore64,
-		ssa.OpCallDirect, ssa.OpCallIndirect, ssa.OpCallImport,
-		ssa.OpMemGrow, ssa.OpHelperCall:
-		return true
-	case ssa.OpSimdMemCall:
-		return true // conservatively: includes SIMD stores
-	}
-	return false
-}
-
 func rewriteF16Gather(f *ssa.Func, blk *ssa.Block, tailIdx int, uses map[*ssa.Value]int, tableOK func(base uint32) bool) bool {
 	tail := blk.Values[tailIdx]
 	if !isSimdMem(tail, "simd_v128_load32_lane") || len(tail.Args) != 4 ||
@@ -162,8 +147,8 @@ func rewriteF16Gather(f *ssa.Func, blk *ssa.Block, tailIdx int, uses map[*ssa.Va
 		}
 		for i := first; i < tailIdx; i++ {
 			v := blk.Values[i]
-			if !involved[v] && f16Effectful(v) {
-				return false
+			if !involved[v] && v.HasSideEffect() {
+				return false // it may write memory, or trap
 			}
 		}
 		cst := blk.NewValueBefore(f, tailIdx, ssa.OpConst32, ssa.TypeI32, srcs[0].ld.AuxInt, nil)

@@ -1,6 +1,7 @@
 package pass
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/goccy/wasm2go/internal/ssa"
@@ -147,6 +148,66 @@ func TestRecognizeF16StoreMergesContiguous(t *testing.T) {
 	}
 	if merged.Args[0] != stores[0].Args[0] {
 		t.Fatal("merged store must use lane 0's address")
+	}
+}
+
+// between has values that stand between the accesses of an idiom, and whether
+// stores and loads may move across them.
+var between = []struct {
+	op            ssa.Op
+	aux           any
+	stores, loads bool
+}{
+	{op: ssa.OpHelperCall, aux: "f32_mul", stores: true, loads: true},
+	{op: ssa.OpHelperCall, aux: "i32_clz", stores: true, loads: true},
+	{op: ssa.OpHelperCall, aux: "i32_div_s"}, // may trap
+	{op: ssa.OpLoad16U, loads: true},
+	{op: ssa.OpStoreF64},
+	{op: ssa.OpSimdMemCall, aux: "simd_v128_store"},
+	{op: ssa.OpCallDirect},
+	{op: ssa.OpMemGrow},
+	{op: ssa.OpMemoryFill},
+	{op: ssa.OpMemoryCopy},
+	{op: ssa.OpMemoryInit},
+	{op: ssa.OpAtomicCall, aux: "i32_atomic_store"},
+}
+
+func TestMergeF16StoresMovesNoStoreAcrossOtherAccesses(t *testing.T) {
+	for _, tt := range between {
+		f, stores := buildF16StoreFunc(t, []int{0, 1, 2, 3})
+		b := stores[2].Block
+		b.NewValueBefore(f, slices.Index(b.Values, stores[2]), tt.op, ssa.TypeI32, 0, tt.aux)
+		if !RecognizeF16Store(f) {
+			t.Fatal("store idiom not recognized")
+		}
+		if merged := MergeF16Stores(f); merged != tt.stores {
+			t.Errorf("%s %v between the stores: merged = %t, want %t", tt.op, tt.aux, merged, tt.stores)
+		}
+	}
+}
+
+// The first store is before a loop and the others are in it: the loop may
+// write to the first one's address after its first round.
+func TestMergeF16StoresMovesNoStoreIntoALoop(t *testing.T) {
+	f, stores := buildF16StoreFunc(t, []int{0, 1, 2, 3})
+	before := stores[0].Block
+	loop, exit := f.NewBlock(ssa.BlockIf), f.NewBlock(ssa.BlockRet)
+	before.Kind = ssa.BlockPlain
+	i := slices.Index(before.Values, stores[0]) + 1
+	loop.Values = slices.Clone(before.Values[i:])
+	before.Values = before.Values[:i]
+	for _, v := range loop.Values {
+		v.Block = loop
+	}
+	loop.Control = loop.NewValueBefore(f, 0, ssa.OpConst32, ssa.TypeI32, 1, nil)
+	ssa.AddEdge(before, loop)
+	ssa.AddEdge(loop, loop)
+	ssa.AddEdge(loop, exit)
+	if !RecognizeF16Store(f) {
+		t.Fatal("store idiom not recognized")
+	}
+	if MergeF16Stores(f) {
+		t.Fatal("the first store has moved into the loop")
 	}
 }
 

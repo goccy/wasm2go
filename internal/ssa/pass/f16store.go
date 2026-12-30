@@ -182,8 +182,9 @@ func RecognizeF16Store(f *ssa.Func) bool {
 // the empty-diamond fold: the group's stores sit in a straight-line
 // block chain only once the orphaned NaN-select diamonds between
 // them are gone. Conditions: lane addresses contiguous
-// (base+0/2/4/6) and nothing memory-like between the stores in
-// execution order. The merged store lands at the LAST group store's
+// (base+0/2/4/6), the stores run one after the other whenever the
+// first one does, and nothing between them reads or writes memory or
+// may trap. The merged store lands at the LAST group store's
 // position (every operand dominates it); an out-of-bounds tail then
 // traps with none of the four writes landed, where the unmerged form
 // would have written the in-bounds lanes first — the same
@@ -314,7 +315,9 @@ func mergeF16StoreGroup(g *[4]lane16, bits *ssa.Value) bool {
 					}
 					continue
 				}
-				if f16MemLike(v, nil, nil) {
+				// The stores do not move across what reads or writes
+				// memory or may trap.
+				if isLinearLoad(v.Op) || v.HasSideEffect() {
 					if seen > 0 {
 						return false
 					}
@@ -325,10 +328,12 @@ func mergeF16StoreGroup(g *[4]lane16, bits *ssa.Value) bool {
 			if bail {
 				break
 			}
-			if len(cur.Succs) != 1 {
+			if len(cur.Succs) != 1 || len(cur.Succs[0].Block.Preds) != 1 {
 				// Chain ends before completing the group: wrong start
 				// (walking from a non-first store hits the region's
-				// exit or loop branch first). Try the next start.
+				// exit or loop branch first). Try the next start. A block
+				// that is entered from elsewhere too, such as a loop's
+				// header, would run the merged store without the first.
 				break
 			}
 			cur, i = cur.Succs[0].Block, 0
@@ -395,41 +400,6 @@ func f16StoreAddr(st *ssa.Value) (*ssa.Value, int64) {
 		return nil, off + c
 	}
 	return root, off
-}
-
-// f16PureHelpers are the arithmetic helper calls of the software
-// f32->f16 idiom: pure value computations that the store rewrite
-// orphans and DCE later deletes. The merge walk runs BEFORE that DCE,
-// so it must see through them; every other helper call blocks the
-// merge.
-var f16PureHelpers = map[string]bool{
-	"i32_reinterpret_f32": true,
-	"f32_reinterpret_i32": true,
-	"f32_abs":             true,
-	"f32_mul":             true,
-	"f32_add":             true,
-}
-
-// f16MemLike reports whether v touches memory or transfers control —
-// anything the store merge must not move a write across.
-func f16MemLike(v *ssa.Value, exclude1, exclude2 *ssa.Value) bool {
-	if v == exclude1 || v == exclude2 {
-		return false
-	}
-	switch v.Op {
-	case ssa.OpLoad8U, ssa.OpLoad8S, ssa.OpLoad16U, ssa.OpLoad16S,
-		ssa.OpLoad32, ssa.OpLoad32U, ssa.OpLoad32S, ssa.OpLoad64,
-		ssa.OpLoadF32, ssa.OpLoadF64,
-		ssa.OpStore8, ssa.OpStore16, ssa.OpStore32, ssa.OpStore64,
-		ssa.OpStoreF32, ssa.OpStoreF64,
-		ssa.OpCallDirect, ssa.OpCallIndirect, ssa.OpCallImport,
-		ssa.OpMemGrow, ssa.OpSimdMemCall:
-		return true
-	case ssa.OpHelperCall:
-		name, _ := v.Aux.(string)
-		return !f16PureHelpers[name]
-	}
-	return false
 }
 
 // removeValue drops v from b.Values.
