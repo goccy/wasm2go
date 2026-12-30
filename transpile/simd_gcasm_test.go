@@ -14,6 +14,7 @@ import (
 // TestGcasmSimd runs the SIMD fixture through the FULL backend (gcasm
 // emits the asm bodies), which the codegen-level fixture test does not.
 func TestGcasmSimd(t *testing.T) {
+	t.Parallel()
 	bin := testfixture.Wasm(t, "cg_simd.wasm")
 	m, err := transpile.Parse(bytes.NewReader(bin))
 	if err != nil {

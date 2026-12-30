@@ -86,6 +86,7 @@ func runMem64(t *testing.T, dir string) string {
 // hand from the fixture — wazero has no memory64 support to diff
 // against.
 func TestMem64Semantics(t *testing.T) {
+	t.Parallel()
 	dir := buildMem64(t, "cg_mem64.wasm", `	m := pkg.New()
 	fmt.Println(m.Rw(100, 0x1122334455667788))
 	fmt.Println(m.Rw8(200, -1))
@@ -276,6 +277,7 @@ func TestMem64Wasip1MultiPackageBuildsForEachSystem(t *testing.T) {
 //		return 0;
 //	}
 func TestMem64Wasip1CppException(t *testing.T) {
+	t.Parallel()
 	// The wasm imports the env.__cpp_exception tag alongside wasi, so
 	// the constructor takes an (unused, tag-only) env interface too.
 	got := runMem64Wasip1(t, "../testdata/wasip1_mem64_cpp_eh.wasm",

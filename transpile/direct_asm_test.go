@@ -107,6 +107,7 @@ func main() {
 // values travel as [2]uint64 pairs in 16-byte slots, and the values
 // must match the wazero-verified reference the gcasm test pins.
 func TestDirectAsmSimd(t *testing.T) {
+	t.Parallel()
 	bin := testfixture.Wasm(t, "cg_simd.wasm")
 	m, err := transpile.Parse(bytes.NewReader(bin))
 	if err != nil {
@@ -244,6 +245,7 @@ func canExecArm64(t *testing.T) bool {
 // backend across a range of trip counts, on amd64 and natively on
 // arm64.
 func TestDirectAsmSimdLoop(t *testing.T) {
+	t.Parallel()
 	bin := testfixture.Wasm(t, "cg_simd_loopsum")
 	m, err := transpile.Parse(bytes.NewReader(bin))
 	if err != nil {

@@ -26,6 +26,7 @@ import (
 // every iteration trap as their own checks make them. Both backends, as
 // TestMem64OutOfBoundsTraps runs them.
 func TestMem64LoopEntryBounds(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		opts transpile.Options

@@ -47,6 +47,7 @@ func gcFeatureTest(op string) string {
 // tests for) holds no instruction such a CPU may lack, unless gc wrote it
 // behind a test of its own.
 func TestAmd64BaselineBodies(t *testing.T) {
+	t.Parallel()
 	wats, err := filepath.Glob("../testdata/*.wat")
 	if err != nil {
 		t.Fatal(err)

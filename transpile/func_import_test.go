@@ -11,6 +11,7 @@ import (
 // alike: a call names its callee by function index, which counts the
 // function imports only.
 func TestCallsAfterImportsOfOtherKindsBindToTheirImports(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		name string
 		opts transpile.Options

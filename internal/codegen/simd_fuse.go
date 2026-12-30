@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/goccy/wasm2go/internal/simdfuse"
 	"github.com/goccy/wasm2go/internal/ssa"
@@ -1478,14 +1479,14 @@ func (fb *fusedTreeBuilder) pairDebug() string {
 // Options.FuseDebug set, every failed fusion trial of at least four
 // candidates prints its width and first refusal to stderr. This is
 // the histogram workflow that localized both the K=4 unlock and the
-// memory64 window-starvation regressions. Set from Translate (the
-// transpiler runs one module per process, so a package flag suffices
-// and keeps fuseDebugf callable without threading a receiver through
-// every walk helper).
-var fuseDebugEnabled bool
+// memory64 window-starvation regressions. Set from Translate: a flag of
+// the package keeps fuseDebugf callable without threading a receiver
+// through every walk helper. If several translations run at the same
+// time, the last one to start decides what fuseDebugf prints for all.
+var fuseDebugEnabled atomic.Bool
 
 func fuseDebugf(format string, args ...interface{}) {
-	if fuseDebugEnabled {
+	if fuseDebugEnabled.Load() {
 		fmt.Fprintf(os.Stderr, "wasm2go: fuse-debug: "+format+"\n", args...)
 	}
 }
