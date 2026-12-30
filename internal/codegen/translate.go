@@ -385,6 +385,12 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	if err := validateMemory64Limit(m, opts); err != nil {
 		return Result{}, err
 	}
+	t.collectImportModules()
+	if t.wasmImportsWasi() && len(m.MemorySpace()) == 0 {
+		// The WASI implementation works on the memory of the guest. One
+		// without a memory gets an empty one, which no address is in.
+		m.Memories = []wasm.MemoryType{{Limits: wasm.Limits{HasMax: true}}}
+	}
 	if opts.StepBudget && (len(opts.DirectAsmFuncs) > 0 || opts.FuseLoops) {
 		return Result{}, fmt.Errorf("wasm2go: StepBudget cannot be combined with DirectAsmFuncs or FuseLoops: their loops are emitted without the code that takes the steps")
 	}
@@ -541,7 +547,6 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 			return Result{}, err
 		}
 	}
-	t.collectImportModules()
 	t.nameImports()
 	// GrowMemory and ReleaseMemory (see emitExportWrappers) call these
 	// helpers, and the helpers are emitted before the wrappers are built.
