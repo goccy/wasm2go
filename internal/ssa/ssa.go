@@ -77,18 +77,10 @@ type TryRegion struct {
 
 	// Dispatch is the block the protected body's check-and-branches target
 	// when an exception arrives: it clears the pending flag, reads the tag
-	// and runs the clause chain. Nil for regions built by hand-written
-	// tests that predate the branch-based lowering.
+	// and runs the clause chain, or, for a try without a clause, passes the
+	// exception on. Nil for regions built by hand-written tests that
+	// predate the branch-based lowering.
 	Dispatch *Block
-
-	// Delegate marks a `try ... delegate l` region: it has no handlers and
-	// forwards any exception thrown in its body to DelegateTarget's catching
-	// context, skipping every try nested between the two. A nil
-	// DelegateTarget with Delegate set forwards out of the function (to the
-	// caller). The wasm label operand is resolved to the region at lowering
-	// time, so the emit passes never see label depths.
-	Delegate       bool
-	DelegateTarget *TryRegion
 }
 
 // TryHandler is one catch / catch_all clause of a TryRegion.

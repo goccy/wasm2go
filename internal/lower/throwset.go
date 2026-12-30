@@ -1,6 +1,8 @@
 package lower
 
 import (
+	"slices"
+
 	"github.com/goccy/wasm2go/internal/wasm"
 )
 
@@ -10,9 +12,9 @@ import (
 //
 // A function may throw when its body contains `throw` or `rethrow`, when it
 // calls a may-throw function, or when it performs a `call_indirect` whose
-// type could resolve to one (conservatively: any indirect call to a
-// signature some may-throw function has). Host imports never throw: a wasm
-// exception can only be raised by wasm code, and the generated host
+// type could resolve to one (conservatively: any indirect call through a
+// type equal to that of some may-throw function). Host imports never throw:
+// a wasm exception can only be raised by wasm code, and the generated host
 // interfaces have no way to set the pending state.
 //
 // Being conservative only costs a predictable branch on a flag that is
@@ -20,7 +22,7 @@ import (
 // prove that an enclosing catch_all swallows everything.
 type ThrowSet struct {
 	may           map[uint32]bool // function index → may leave an exception pending
-	indirectTypes map[uint32]bool // type index → some may-throw function has it
+	indirectTypes map[uint32]bool // type index → some may-throw function has an equal type
 	anyIndirect   bool            // any may-throw function is a call_indirect target
 }
 
@@ -123,7 +125,13 @@ func ComputeThrowSet(mod *wasm.Module, callees map[uint32][]uint32) (*ThrowSet, 
 			}
 			ti := mod.Functions[idx-mod.NumImportedFuncs].TypeIdx
 			if !ts.indirectTypes[ti] {
-				ts.indirectTypes[ti] = true
+				// A call through any type that is equal reaches it.
+				ft := mod.Types[ti]
+				for i, other := range mod.Types {
+					if slices.Equal(ft.Params, other.Params) && slices.Equal(ft.Results, other.Results) {
+						ts.indirectTypes[uint32(i)] = true
+					}
+				}
 				ts.anyIndirect = true
 				changed = true
 			}
@@ -214,7 +222,7 @@ func scanDirectCallees(body []byte) ([]uint32, error) {
 }
 
 // indirectReachesThrow reports whether the body performs a call_indirect
-// whose type is one a may-throw function has.
+// whose type is equal to that of a may-throw function.
 func indirectReachesThrow(body []byte, ts *ThrowSet) (bool, error) {
 	r := wasm.NewInstrReader(body)
 	if err := skipLocalDecls(r); err != nil {
