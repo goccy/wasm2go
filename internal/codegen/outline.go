@@ -157,7 +157,7 @@ func (t *translator) emitOutlinedDecls() ([]ast.Decl, error) {
 			Type: ftype,
 			Body: body,
 		}
-		shortenNames(fd)
+		t.nameLocals(fd)
 		out = append(out, fd)
 	}
 	t.pendingOutlined = nil
