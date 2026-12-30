@@ -291,6 +291,9 @@ func checkOutlineCand(f *Func, h *Block, body map[BlockID]bool, minValues int, d
 			case OpLocalGet, OpLocalSet:
 				return reject("mutable-local op %s inside body (block L%d)", v.Op, id)
 			}
+			if v.Type == TypeTuple { // needs a Go body, which an extracted function has not
+				return reject("call with several results inside body (block L%d)", id)
+			}
 		}
 		switch blockOf[id].Kind {
 		case BlockThrow:

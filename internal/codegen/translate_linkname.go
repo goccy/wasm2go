@@ -344,7 +344,7 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 	t.appendSimdHelperFiles(files)
 	t.appendLinearMemoryFiles(files)
 	t.appendDirectAsmLayoutFile(files)
-	res := Result{Files: files, Sidecars: sidecars, FusedSimd: t.FusedTrees(), FusedLoops: t.FusedLoops(), Outlined: t.outlinedByChunk, OutlinedSigs: t.outlinedSigs, DirectAsmSSA: t.directAsmSSA}
+	res := Result{Files: files, Sidecars: sidecars, FusedSimd: t.FusedTrees(), FusedLoops: t.FusedLoops(), Outlined: t.outlinedByChunk, OutlinedSigs: t.outlinedSigs, GoBodies: t.goBodies, DirectAsmSSA: t.directAsmSSA}
 	if len(t.directAsmSSA) > 0 {
 		res.DirectAsmGlobals = t.moduleGlobalOffsets()
 		res.DirectAsmExc = t.moduleExcOffsets()

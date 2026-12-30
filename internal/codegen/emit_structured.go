@@ -572,7 +572,7 @@ func (se *structEmitter) blockValues(blk *ssa.Block) ([]ast.Stmt, error) {
 	}
 	for i := 0; i < valuesEnd; i++ {
 		v := blk.Values[i]
-		if v.Op == ssa.OpPhi {
+		if v.Op == ssa.OpPhi || v.Op == ssa.OpSelect { // assigned on the edges, and with its tuple
 			continue
 		}
 		if pre, err := se.em.valuePrelude(v, se.emitExpr); err != nil {

@@ -121,7 +121,7 @@ func (ls *lowerState) mayThrowIndirect(typeIdx uint32) bool {
 // handleTryBranch opens a `try` region under the branch-based model: the
 // protected body falls through from the current block, and a dispatch block
 // is pre-allocated for the check-and-branches inside it to target.
-func (ls *lowerState) handleTryBranch(results int) {
+func (ls *lowerState) handleTryBranch(params, results int) {
 	entryBlk := ls.b.NewBlock(ssa.BlockPlain)
 	postBlk := ls.b.NewBlock(ssa.BlockPlain)
 	dispatchBlk := ls.b.NewBlock(ssa.BlockPlain)
@@ -139,7 +139,7 @@ func (ls *lowerState) handleTryBranch(results int) {
 		target:             postBlk,
 		fallthrough_:       postBlk,
 		resultCount:        results,
-		stackHeightAtEntry: len(ls.stack),
+		stackHeightAtEntry: len(ls.stack) - params,
 		tryRegion:          region,
 		excDispatch:        dispatchBlk,
 	})

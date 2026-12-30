@@ -156,6 +156,7 @@ func Translate(w io.Writer, m *Module, opts Options) (Result, error) {
 		FastMath:         opts.FastMath,
 		AsmOverrides:     ovr,
 		FuseLoopUnroll:   opts.FuseLoopUnroll,
+		GoBodies:         res.GoBodies,
 		DirectAsm:        directAsm,
 		DirectAsmGlobals: res.DirectAsmGlobals,
 		DirectAsmExc:     directAsmExc,

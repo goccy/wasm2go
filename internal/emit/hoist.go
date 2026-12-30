@@ -38,7 +38,8 @@ func ComputeValueUsage(f *ssa.Func) map[ssa.ValueID]int {
 
 // ComputeHoist decides which values need a hoisted local. A value is
 // hoisted when:
-//   - it is a phi (assigned on predecessor edges, read elsewhere);
+//   - it is a phi (assigned on predecessor edges, read elsewhere), or one
+//     of several results of a call (assigned with the others);
 //   - it is a side-effecting value that yields a usable scalar (a call
 //     returning a value) — must be emitted once, not re-inlined;
 //   - it is a memory load — the IR has no Mem token, so a load relies
@@ -63,7 +64,7 @@ func ComputeHoist(f *ssa.Func, usage map[ssa.ValueID]int) map[ssa.ValueID]bool {
 	for _, blk := range f.Blocks {
 		for _, v := range blk.Values {
 			switch {
-			case v.Op == ssa.OpPhi:
+			case v.Op == ssa.OpPhi, v.Op == ssa.OpSelect:
 				hoist[v.ID] = true
 			case v.Op == ssa.OpParam:
 				// never hoisted
