@@ -1737,8 +1737,11 @@ func (t *translator) useHelper(name string) {
 		// emitHelpers ignores their names.
 		t.usesSimd = true
 		// The gcasm memory-op splices need the Module field offsets,
-		// which they extract from this probe's captured assembly.
-		t.helpers["gcasmMemProbe"] = true
+		// which they extract from this probe's captured assembly. A
+		// module with no memory has neither the fields nor memory ops.
+		if len(t.mod.MemorySpace()) > 0 {
+			t.helpers["gcasmMemProbe"] = true
+		}
 	}
 }
 
