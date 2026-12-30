@@ -68,28 +68,12 @@ func runExportMatrix(t *testing.T, fixture string, calls []call) {
 	}
 	mainSB.WriteString("}\n")
 
-	for _, useSSA := range []bool{false, true} {
-		var buf bytes.Buffer
-		res, err := codegen.Translate(&buf, mod, codegen.Options{Package: "pkg", OutputImportPath: "gentest/pkg"})
-		if err != nil {
-			t.Fatalf("translate (UseSSA=%v): %v", useSSA, err)
-		}
-		out := strings.TrimSpace(runGoSnippet(t, buf.String(), mainSB.String(), res.Sidecars, filesWithAux(res)))
-		gotLines := strings.Split(out, "\n")
-		if len(gotLines) != len(want) {
-			t.Fatalf("%s UseSSA=%v: got %d lines want %d\n%s", fixture, useSSA, len(gotLines), len(want), out)
-		}
-		for i := range want {
-			if strings.TrimSpace(gotLines[i]) != want[i] {
-				t.Errorf("%s UseSSA=%v: %s mismatch got %q want %q", fixture, useSSA, calls[i].export, gotLines[i], want[i])
-			}
-		}
-	}
+	requireOutput(t, mod, mainSB.String(), want)
 }
 
 // TestFrameAllocRuntime drives cg_frame — the Emscripten stack-frame
 // allocation idiom — and confirms the tryEmitFrameAlloc rewrite preserves
-// semantics across both pipelines.
+// semantics.
 func TestFrameAllocRuntime(t *testing.T) {
 	i32 := wasm.ValI32
 	runExportMatrix(t, "cg_frame.wasm", []call{
@@ -163,28 +147,12 @@ func TestSpecialFPRuntime(t *testing.T) {
 	}
 	mainSB.WriteString("}\n")
 
-	for _, useSSA := range []bool{false, true} {
-		var buf bytes.Buffer
-		res, err := codegen.Translate(&buf, mod, codegen.Options{Package: "pkg", OutputImportPath: "gentest/pkg"})
-		if err != nil {
-			t.Fatalf("translate (UseSSA=%v): %v", useSSA, err)
-		}
-		out := strings.TrimSpace(runGoSnippet(t, buf.String(), mainSB.String(), res.Sidecars, filesWithAux(res)))
-		gotLines := strings.Split(out, "\n")
-		if len(gotLines) != len(want) {
-			t.Fatalf("UseSSA=%v: got %d lines want %d\n%s", useSSA, len(gotLines), len(want), out)
-		}
-		for i := range want {
-			if strings.TrimSpace(gotLines[i]) != want[i] {
-				t.Errorf("UseSSA=%v: line %d got %q want %q", useSSA, i, gotLines[i], want[i])
-			}
-		}
-	}
+	requireOutput(t, mod, mainSB.String(), want)
 }
 
 // TestGlobalsRuntime drives cg_globals — globals of every value type,
-// mutable and immutable — and checks get/set/bump results against wazero
-// across both pipelines. Float globals are compared by bit pattern.
+// mutable and immutable — and checks get/set/bump results against wazero.
+// Float globals are compared by bit pattern.
 func TestGlobalsRuntime(t *testing.T) {
 	bin := testfixture.Wasm(t, "cg_globals")
 	mod, err := wasm.Parse(bytes.NewReader(bin))
@@ -251,23 +219,7 @@ func TestGlobalsRuntime(t *testing.T) {
 	}
 	mainSB.WriteString("}\n")
 
-	for _, useSSA := range []bool{false, true} {
-		var buf bytes.Buffer
-		res, err := codegen.Translate(&buf, mod, codegen.Options{Package: "pkg", OutputImportPath: "gentest/pkg"})
-		if err != nil {
-			t.Fatalf("translate (UseSSA=%v): %v", useSSA, err)
-		}
-		out := strings.TrimSpace(runGoSnippet(t, buf.String(), mainSB.String(), res.Sidecars, filesWithAux(res)))
-		gotLines := strings.Split(out, "\n")
-		if len(gotLines) != len(want) {
-			t.Fatalf("UseSSA=%v: got %d lines want %d\n%s", useSSA, len(gotLines), len(want), out)
-		}
-		for i := range want {
-			if strings.TrimSpace(gotLines[i]) != want[i] {
-				t.Errorf("UseSSA=%v: line %d got %q want %q", useSSA, i, gotLines[i], want[i])
-			}
-		}
-	}
+	requireOutput(t, mod, mainSB.String(), want)
 }
 
 // TestEntryExports exercises the EntryExports DCE root-set knob:
@@ -338,7 +290,7 @@ func main() {
 
 // TestMiscOpsRuntime drives cg_misc — nop/drop/typed-select, value-producing
 // blocks and if/else, loops carrying a result, and dead code after return —
-// checking every result against wazero across both pipelines.
+// checking every result against wazero.
 func TestMiscOpsRuntime(t *testing.T) {
 	i32, i64 := wasm.ValI32, wasm.ValI64
 	runExportMatrix(t, "cg_misc.wasm", []call{

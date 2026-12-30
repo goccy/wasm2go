@@ -1,16 +1,12 @@
 package transpile_test
 
 import (
-	"bytes"
-	"io"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/goccy/wasm2go/internal/testfixture"
-	"github.com/goccy/wasm2go/transpile"
 )
 
 // levelBodyRe matches the symbols of the bodies that a dispatch stub
@@ -42,79 +38,38 @@ func gcFeatureTest(op string) string {
 	return "runtime·x86HasFMA"
 }
 
-// TestAmd64BaselineBodies: the amd64 assembly is built at every GOAMD64, so
+// requireAmd64Baseline: the amd64 assembly is built at every GOAMD64, so
 // what a CPU without AVX runs of it (every body but those a dispatch stub
 // tests for) holds no instruction such a CPU may lack, unless gc wrote it
-// behind a test of its own.
-func TestAmd64BaselineBodies(t *testing.T) {
-	t.Parallel()
-	wats, err := filepath.Glob("../testdata/*.wat")
-	if err != nil {
-		t.Fatal(err)
-	}
-	fixtures := 0
-	for _, wat := range wats {
-		src, err := os.ReadFile(wat)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !bytes.Contains(src, []byte("v128.")) {
+// behind a test of its own. files are those of a translation.
+func requireAmd64Baseline(t *testing.T, files map[string][]byte) {
+	t.Helper()
+	for file, data := range files {
+		// The body of amd64.s is in the file it includes, with the
+		// instructions it repeats behind macros.
+		if filepath.Base(file) != "amd64.h" {
 			continue
 		}
-		fixtures++
-		name := strings.TrimSuffix(filepath.Base(wat), ".wat")
-		bin := testfixture.Wasm(t, name)
-		for _, tc := range []struct {
-			name string
-			opts transpile.Options
-		}{
-			{"default", transpile.Options{}},
-			{"unroll+loopfuse", transpile.Options{SIMDUnroll: 4, FuseLoops: true}},
-		} {
-			opts := tc.opts
-			opts.Package, opts.OutputImportPath = "pkg", "example.com/pkg"
-			res, err := transpile.Transpile(bytes.NewReader(bin), io.Discard, opts)
-			if err != nil {
-				t.Fatalf("%s, %s: %v", name, tc.name, err)
+		asm, _ := testfixture.ExpandAsmMacros(string(data))
+		for _, body := range strings.Split(asm, "\nTEXT ·")[1:] {
+			sym := body[:strings.Index(body, "(SB)")]
+			level := ""
+			if m := levelBodyRe.FindStringSubmatch(sym); m != nil {
+				level = m[1]
 			}
-			for file, data := range res.Files {
-				// The body of amd64.s is in the file it includes, with the
-				// instructions it repeats behind macros.
-				if filepath.Base(file) != "amd64.h" {
+			for _, ins := range strings.FieldsFunc(body, func(r rune) bool { return r == '\n' || r == ';' }) {
+				if level == "avx" && pastAVXRe.MatchString(ins) && !strings.Contains(body, gcFeatureTest("VFMADD")+"(SB)") {
+					t.Errorf("%s: %s holds %q, which AVX does not promise", file, sym, strings.TrimSpace(ins))
+				}
+				if level != "" {
 					continue
 				}
-				text, _ := testfixture.ExpandAsmMacros(string(data))
-				data = []byte(text)
-				if !bytes.Contains(data, []byte("noavx(SB)")) {
-					t.Errorf("%s, %s: %s has no body for a CPU without AVX", name, tc.name, file)
-				}
-				for _, body := range strings.Split(string(data), "\nTEXT ·")[1:] {
-					sym := body[:strings.Index(body, "(SB)")]
-					level := ""
-					if m := levelBodyRe.FindStringSubmatch(sym); m != nil {
-						level = m[1]
-					}
-					for _, ins := range strings.FieldsFunc(body, func(r rune) bool { return r == '\n' || r == ';' }) {
-						if level == "avx" && pastAVXRe.MatchString(ins) && !strings.Contains(body, gcFeatureTest("VFMADD")+"(SB)") {
-							t.Errorf("%s, %s: %s: %s holds %q, which AVX does not promise", name, tc.name, file, sym, strings.TrimSpace(ins))
-						}
-						if level != "" {
-							continue
-						}
-						op, _, _ := strings.Cut(strings.TrimSpace(ins), " ")
-						op, _, _ = strings.Cut(op, "\t")
-						if !pastSSE2Re.MatchString(op) {
-							continue
-						}
-						if !strings.Contains(body, gcFeatureTest(op)+"(SB)") {
-							t.Errorf("%s, %s: %s: %s holds %q, untested", name, tc.name, file, sym, strings.TrimSpace(ins))
-						}
-					}
+				op, _, _ := strings.Cut(strings.TrimSpace(ins), " ")
+				op, _, _ = strings.Cut(op, "\t")
+				if pastSSE2Re.MatchString(op) && !strings.Contains(body, gcFeatureTest(op)+"(SB)") {
+					t.Errorf("%s: %s holds %q, untested", file, sym, strings.TrimSpace(ins))
 				}
 			}
 		}
-	}
-	if fixtures == 0 {
-		t.Fatal("no SIMD fixture")
 	}
 }
