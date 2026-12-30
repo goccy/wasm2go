@@ -145,6 +145,75 @@ func TestMemOptCallIsBarrier(t *testing.T) {
 	}
 }
 
+// A load reads what a SIMD store wrote, and is still merged with an earlier
+// one across a SIMD load or a SIMD store that is not where it reads.
+func TestMemOptSimd(t *testing.T) {
+	const load32, load64 = ssa.OpLoad32, ssa.OpLoad64
+	for _, tc := range []struct {
+		name   string
+		op     ssa.Op
+		typ    ssa.Type // of the SIMD op
+		same   bool     // address of the loads
+		off    int64    // of the loads
+		at     func(b *ssa.FuncBuilder) *ssa.Value
+		merged bool
+	}{
+		{"store to it", load32, ssa.TypeI32, true, 32, func(b *ssa.FuncBuilder) *ssa.Value { return b.Const32(32) }, false},
+		{"end of the store", load32, ssa.TypeI32, true, 47, func(b *ssa.FuncBuilder) *ssa.Value { return b.Const32(32) }, false},
+		{"store past it", load32, ssa.TypeI32, true, 28, func(b *ssa.FuncBuilder) *ssa.Value { return b.Const32(32) }, true},
+		{"store before it", load32, ssa.TypeI32, true, 48, func(b *ssa.FuncBuilder) *ssa.Value { return b.Const32(32) }, true},
+		{"store into its end", load64, ssa.TypeI32, true, 25, func(b *ssa.FuncBuilder) *ssa.Value { return b.Const32(32) }, false},
+		{"store anywhere", load32, ssa.TypeI32, false, 0, func(b *ssa.FuncBuilder) *ssa.Value { return b.Const32(1024) }, false},
+		{"offset of 2^31", load32, ssa.TypeI32, true, 1<<31 + 12, func(b *ssa.FuncBuilder) *ssa.Value { return b.Const32(-1 << 31) }, false},
+		{"offset of memory64", load32, ssa.TypeI32, true, 1<<40 + 12, func(b *ssa.FuncBuilder) *ssa.Value { return b.Const64(1 << 40) }, false},
+		{"unknown offset", load32, ssa.TypeI32, true, 0, func(b *ssa.FuncBuilder) *ssa.Value { return b.Param(1, ssa.TypeI32) }, false},
+		{"load", load32, ssa.TypeV128, true, 32, func(b *ssa.FuncBuilder) *ssa.Value { return b.Const32(32) }, true},
+	} {
+		b := ssa.NewFuncBuilder("simd", ssa.FuncSig{Params: []ssa.Type{ssa.TypeI32, ssa.TypeI32}, Results: []ssa.Type{ssa.TypeI32}})
+		entry := b.NewBlock(ssa.BlockRet)
+		b.SetEntry(entry)
+		b.SetCurrent(entry)
+		base := b.Param(0, ssa.TypeI32)
+		addr := base
+		if !tc.same {
+			addr = b.Param(1, ssa.TypeI32)
+		}
+		load(b, tc.op, ssa.TypeI32, addr, tc.off)
+		b.NewValueAux(ssa.OpSimdMemCall, tc.typ, "simd_op", base, tc.at(b))
+		second := load(b, tc.op, ssa.TypeI32, addr, tc.off)
+		b.FinishRet(second)
+
+		if merged := MemOpt(b.Func()); merged != tc.merged {
+			t.Errorf("%s: the loads around it are merged: %v, not %v", tc.name, merged, tc.merged)
+		}
+	}
+}
+
+// The store of a lane writes only the bytes of the lane: the loads around it
+// are merged from its first byte after them on.
+func TestMemOptLaneStore(t *testing.T) {
+	for helper, width := range map[string]int64{
+		"simd_v128_store8_lane": 1, "simd_v128_store16_lane": 2,
+		"simd_v128_store32_lane": 4, "simd_v128_store64_lane": 8,
+		"simd_m64_v128_store8_lane": 1, "simd_m64_v128_store16_lane": 2,
+		"simd_m64_v128_store32_lane": 4, "simd_m64_v128_store64_lane": 8,
+	} {
+		for _, off := range []int64{width - 1, width} {
+			b := ssa.NewFuncBuilder("lane", ssa.FuncSig{Params: []ssa.Type{ssa.TypeI32}, Results: []ssa.Type{ssa.TypeI32}})
+			entry := b.NewBlock(ssa.BlockRet)
+			b.SetEntry(entry)
+			b.SetCurrent(entry)
+			base := b.Param(0, ssa.TypeI32)
+			load(b, ssa.OpLoad8U, ssa.TypeI32, base, off)
+			b.NewValueAux(ssa.OpSimdMemCall, ssa.TypeI32, helper, base, b.Const32(0))
+			b.FinishRet(load(b, ssa.OpLoad8U, ssa.TypeI32, base, off))
+			if merged := MemOpt(b.Func()); merged != (off == width) {
+				t.Errorf("%s: the loads of the byte at %d around it are merged: %v", helper, off, merged)
+			}
+		}
+	}
+}
+
 // TestMemOptHelperNotBarrier confirms a pure helper call (which never
 // touches linear memory) does not invalidate availability.
 func TestMemOptHelperNotBarrier(t *testing.T) {

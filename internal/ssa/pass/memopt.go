@@ -74,7 +74,7 @@ func MemOpt(f *ssa.Func) bool {
 				}
 				avail[k] = newLoadCell(v)
 
-			case isLinearStore(v.Op):
+			case isLinearStore(v.Op), isSimdStore(v):
 				k, ok := memKeyOf(v)
 				if !ok {
 					// Unknown address: a store we can't key may alias
@@ -82,7 +82,7 @@ func MemOpt(f *ssa.Func) bool {
 					avail = map[addrKey]*memCell{}
 					continue
 				}
-				w := byteWidth(v.Op)
+				w := byteWidth(v)
 				// Invalidate every cell this store may alias. A cell at a
 				// different address only survives when both addresses share
 				// the same base SSA value and their [off,off+width) byte
@@ -90,16 +90,16 @@ func MemOpt(f *ssa.Func) bool {
 				// base values denote identical runtime addresses and the
 				// offsets/widths are compile-time constants.
 				for ck, cc := range avail {
-					if ck == k {
-						continue
-					}
 					if !mayAlias(ck.base, ck.off, cc.width, k.base, k.off, w) {
 						continue
 					}
 					delete(avail, ck)
 				}
-				// The bytes at k now hold this store's value operand.
-				avail[k] = newStoreCell(v)
+				// The bytes at k now hold this store's value operand, which
+				// no scalar load can use as it is if it is a vector.
+				if v.Op != ssa.OpSimdMemCall {
+					avail[k] = newStoreCell(v)
+				}
 
 			case isMemBarrier(v):
 				avail = map[addrKey]*memCell{}
@@ -186,14 +186,14 @@ type memCell struct {
 
 func newLoadCell(v *ssa.Value) *memCell {
 	return &memCell{
-		width: byteWidth(v.Op),
+		width: byteWidth(v),
 		loads: map[loadKey]*ssa.Value{{v.Op, v.Type}: v},
 	}
 }
 
 func newStoreCell(v *ssa.Value) *memCell {
 	return &memCell{
-		width:    byteWidth(v.Op),
+		width:    byteWidth(v),
 		storeVal: v.Args[1],
 		storeOp:  v.Op,
 	}
@@ -204,7 +204,7 @@ func (c *memCell) addLoad(v *ssa.Value) {
 		c.loads = map[loadKey]*ssa.Value{}
 	}
 	c.loads[loadKey{v.Op, v.Type}] = v
-	if w := byteWidth(v.Op); w > c.width {
+	if w := byteWidth(v); w > c.width {
 		c.width = w
 	}
 }
@@ -230,13 +230,25 @@ func (c *memCell) readableAs(v *ssa.Value) *ssa.Value {
 	return nil
 }
 
-// memKeyOf returns the (base, offset) key of a linear load/store, or
-// ok=false when the base operand is missing.
+// memKeyOf returns the (base, offset) key of a load or store, or
+// ok=false when the base operand is missing or the offset is unknown.
 func memKeyOf(v *ssa.Value) (addrKey, bool) {
 	if len(v.Args) == 0 || v.Args[0] == nil {
 		return addrKey{}, false
 	}
-	return addrKey{base: v.Args[0].ID, off: v.AuxInt}, true
+	off := v.AuxInt
+	if v.Op == ssa.OpSimdMemCall {
+		// The offset is the second argument, an unsigned number.
+		switch c := v.Args[1]; c.Op {
+		case ssa.OpConst32:
+			off = int64(uint32(c.AuxInt))
+		case ssa.OpConst64:
+			off = c.AuxInt
+		default:
+			return addrKey{}, false
+		}
+	}
+	return addrKey{base: v.Args[0].ID, off: off}, true
 }
 
 // mayAlias reports whether two accesses might touch overlapping bytes.
@@ -267,9 +279,22 @@ func forwardable(storeOp, loadOp ssa.Op) bool {
 	return false
 }
 
-// byteWidth returns the number of bytes a linear memory op reads/writes.
-func byteWidth(op ssa.Op) int64 {
-	switch op {
+// byteWidth returns the number of bytes a linear load, store or SIMD store
+// reads/writes.
+func byteWidth(v *ssa.Value) int64 {
+	switch v.Op {
+	case ssa.OpSimdMemCall:
+		switch v.Aux {
+		case "simd_v128_store8_lane", "simd_m64_v128_store8_lane":
+			return 1
+		case "simd_v128_store16_lane", "simd_m64_v128_store16_lane":
+			return 2
+		case "simd_v128_store32_lane", "simd_m64_v128_store32_lane":
+			return 4
+		case "simd_v128_store64_lane", "simd_m64_v128_store64_lane":
+			return 8
+		}
+		return 16
 	case ssa.OpLoad8U, ssa.OpLoad8S, ssa.OpStore8:
 		return 1
 	case ssa.OpLoad16U, ssa.OpLoad16S, ssa.OpStore16:
@@ -300,6 +325,12 @@ func isLinearStore(op ssa.Op) bool {
 		return true
 	}
 	return false
+}
+
+// isSimdStore reports whether v stores a vector or a lane of one. Every other
+// SIMD memory op results in a vector.
+func isSimdStore(v *ssa.Value) bool {
+	return v.Op == ssa.OpSimdMemCall && v.Type != ssa.TypeV128
 }
 
 // isMemBarrier reports whether evaluating v may write linear memory at
