@@ -9,13 +9,14 @@
 ;;
 ;; The start section also leaves two marks that let a test tell the two kinds of
 ;; image apart: it BUMPS A COUNTER in memory (so a re-run is visible) and it
-;; SETS A MUTABLE GLOBAL to a value its declared initializer does not have (so a
-;; global that was not restored is visible). Between them they stand in for what
+;; SETS TWO MUTABLE GLOBALS to values their declared initializers do not have (so
+;; a global that was not restored is visible). Between them they stand in for what
 ;; a real toolchain's start section does — installing the segments and setting
 ;; up the thread-local base — and for why a snapshot has to carry the globals.
 (module
   (memory (export "memory") 2)
 
+  (global $vector (mut v128) (v128.const i64x2 0 0))
   (global $marker (mut i32) (i32.const 0))
 
   (data $late "END")   ;; goes high, installed first
@@ -40,7 +41,9 @@
     i32.add
     i32.store8
 
-    ;; the global the declared initializer does not give us
+    ;; the globals the declared initializers do not give us
+    v128.const i64x2 7 9
+    global.set $vector
     i32.const 42
     global.set $marker)
   (start $start)
@@ -53,6 +56,14 @@
     local.get 0
     local.get 1
     i32.store8)
+
+  (func (export "low") (result i64)
+    global.get $vector
+    i64x2.extract_lane 0)
+
+  (func (export "high") (result i64)
+    global.get $vector
+    i64x2.extract_lane 1)
 
   (func (export "marker") (result i32)
     global.get $marker))

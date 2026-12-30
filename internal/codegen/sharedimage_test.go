@@ -101,9 +101,9 @@ func main() {
 // re-run nothing. Prove both halves of that, because getting either wrong is
 // silent: the start section must NOT run again (the fixture's start bumps a
 // counter in memory, so a re-run shows up as 2), and the globals must be
-// restored from the snapshot (the fixture's start sets one to a value its
-// declared initializer does not have, so a global that was dropped shows up
-// as 0).
+// restored from the snapshot (the fixture's start sets an i32 and a v128 to
+// values their declared initializers do not have, so a global that was dropped
+// shows up as 0).
 //
 // And the sharing must still be copy-on-write: a write in one instance stays
 // out of the other.
@@ -151,6 +151,7 @@ func main() {
 
 	// The globals came back with the memory.
 	fmt.Println("marker a", a.Marker(), "b", b.Marker())
+	fmt.Println("vector a", a.Low(), a.High(), "b", b.Low(), b.High())
 
 	// The segments are there, and still copy-on-write.
 	fmt.Printf("a=%q\n", string([]byte{byte(a.Peek(1024)), byte(a.Peek(1025))}))
@@ -164,6 +165,7 @@ func main() {
 	for _, want := range []string{
 		"start ran 1 time(s) for a, 1 for b",
 		"marker a 42 b 42",
+		"vector a 7 9 b 7 9",
 		`a="he"`,
 		"after poke a=88 b=104",
 	} {
