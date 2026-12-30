@@ -3168,10 +3168,20 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 		// the PRIMARY module here would defeat the per-agent clone that
 		// threadSpawn passes in.
 		startFn := ast.Expr(t.funcRef(start))
+		call := append([]ast.Stmt{
+			&ast.ExprStmt{X: t.callFunc(start, []ast.Expr{newID("m"), newID("tid"), newID("arg")})},
+		}, t.trapUncaught(start)...)
 		if t.opts.StepBudget {
 			// An agent's copy of the module starts without the slice of
 			// steps the spawning code held: it takes its own (see
 			// steps.go.txt), so no step is counted twice.
+			call = append([]ast.Stmt{&ast.AssignStmt{
+				Tok: token.ASSIGN,
+				Lhs: []ast.Expr{t.fieldRef("stepsLeft"), t.fieldRef("stepsSlice")},
+				Rhs: []ast.Expr{intLit(0), intLit(0)},
+			}}, call...)
+		}
+		if len(call) > 1 {
 			argType := "int32"
 			if arg64 {
 				argType = "int64"
@@ -3182,14 +3192,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 					{Names: []*ast.Ident{newID("tid")}, Type: newID("int32")},
 					{Names: []*ast.Ident{newID("arg")}, Type: newID(argType)},
 				}}},
-				Body: &ast.BlockStmt{List: []ast.Stmt{
-					&ast.AssignStmt{
-						Tok: token.ASSIGN,
-						Lhs: []ast.Expr{t.fieldRef("stepsLeft"), t.fieldRef("stepsSlice")},
-						Rhs: []ast.Expr{intLit(0), intLit(0)},
-					},
-					&ast.ExprStmt{X: &ast.CallExpr{Fun: t.funcRef(start), Args: []ast.Expr{newID("m"), newID("tid"), newID("arg")}}},
-				}},
+				Body: &ast.BlockStmt{List: call},
 			}
 		}
 		body.List = append(body.List, &ast.AssignStmt{
@@ -3201,8 +3204,15 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 
 	// Wire what a fork runs (see emitForkModule).
 	if entry, ok := t.forkChildExport(); ok {
+		child := ast.Expr(t.funcRef(entry))
+		if call := t.hostCall(entry, []ast.Expr{newID("m")}); len(call) > 1 {
+			child = &ast.FuncLit{
+				Type: t.funcSignature(t.mod.FuncTypeOf(entry), true /*withModuleParam*/),
+				Body: &ast.BlockStmt{List: call},
+			}
+		}
 		body.List = append(body.List,
-			&ast.AssignStmt{Tok: token.ASSIGN, Lhs: []ast.Expr{t.fieldRef("forkChild")}, Rhs: []ast.Expr{t.funcRef(entry)}},
+			&ast.AssignStmt{Tok: token.ASSIGN, Lhs: []ast.Expr{t.fieldRef("forkChild")}, Rhs: []ast.Expr{child}},
 			&ast.AssignStmt{Tok: token.ASSIGN, Lhs: []ast.Expr{t.fieldRef("forkModule")}, Rhs: []ast.Expr{newID("forkModule")}},
 		)
 	}
@@ -3217,7 +3227,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 	// snapshotted memory and a second run would trap on it. Everything the
 	// start section does is in the snapshot already.
 	if t.mod.Start != nil && mode != newFromSnapshot {
-		body.List = append(body.List, &ast.ExprStmt{X: t.callFunc(*t.mod.Start, []ast.Expr{newID("m")})})
+		body.List = append(body.List, t.hostCall(*t.mod.Start, []ast.Expr{newID("m")})...)
 	}
 
 	// A snapshot's globals are as load-bearing as its memory: the guest's TLS
@@ -3836,8 +3846,9 @@ func (t *translator) emitShardedElementInit(initBody *ast.BlockStmt, defsEmitted
 //	    if r := recover(); r != nil { m.G0 = savedG0; ...; err = ... }
 //	}()
 //	packed = <callExpr>
+//	<trap>            // see trapUncaught
 //	return
-func (t *translator) buildSafeInvokeBody(callExpr ast.Expr) []ast.Stmt {
+func (t *translator) buildSafeInvokeBody(callExpr ast.Expr, trap []ast.Stmt) []ast.Stmt {
 	t.use("fmt")
 	stmts := t.panicOnFaultStmts()
 	type snap struct{ saved, field string }
@@ -3919,8 +3930,50 @@ func (t *translator) buildSafeInvokeBody(callExpr ast.Expr) []ast.Stmt {
 		Lhs: []ast.Expr{newID("packed")},
 		Rhs: []ast.Expr{callExpr},
 	})
+	stmts = append(stmts, trap...)
 	stmts = append(stmts, &ast.ReturnStmt{})
 	return stmts
+}
+
+// hostCall returns the statements that end a function that the host calls
+// with a call of the guest's function funcIdx, whose results it returns.
+func (t *translator) hostCall(funcIdx uint32, args []ast.Expr) []ast.Stmt {
+	call := t.callFunc(funcIdx, args)
+	trap := t.trapUncaught(funcIdx)
+	var results []ast.Expr
+	for i := range t.mod.FuncTypeOf(funcIdx).Results {
+		results = append(results, newID(fmt.Sprintf("r%d", i)))
+	}
+	switch {
+	case results == nil:
+		return append([]ast.Stmt{&ast.ExprStmt{X: call}}, trap...)
+	case trap == nil:
+		return []ast.Stmt{&ast.ReturnStmt{Results: []ast.Expr{call}}}
+	}
+	stmts := append([]ast.Stmt{&ast.AssignStmt{Tok: token.DEFINE, Lhs: results, Rhs: []ast.Expr{call}}}, trap...)
+	return append(stmts, &ast.ReturnStmt{Results: results})
+}
+
+// trapUncaught returns the statement that follows a call of the function
+// funcIdx by the host, where an exception that leaves the function traps:
+//
+//	if m.excPending != 0 {
+//		m.excPending = 0
+//		panic("wasm: uncaught exception")
+//	}
+//
+// Nil for a function that no exception leaves.
+func (t *translator) trapUncaught(funcIdx uint32) []ast.Stmt {
+	if t.excSlots == 0 || !t.throwSet.MayThrow(funcIdx) {
+		return nil
+	}
+	return []ast.Stmt{&ast.IfStmt{
+		Cond: &ast.BinaryExpr{X: t.fieldRef("excPending"), Op: token.NEQ, Y: intLit(0)},
+		Body: &ast.BlockStmt{List: []ast.Stmt{
+			&ast.AssignStmt{Tok: token.ASSIGN, Lhs: []ast.Expr{t.fieldRef("excPending")}, Rhs: []ast.Expr{intLit(0)}},
+			&ast.ExprStmt{X: &ast.CallExpr{Fun: newID("panic"), Args: []ast.Expr{stringLit("wasm: uncaught exception")}}},
+		}},
+	}}
 }
 
 // guardsLinearMemory reports whether the module has a linear memory, which
@@ -4022,7 +4075,7 @@ func (t *translator) propagatingEntryStmts() []ast.Stmt {
 // only reachable through its own function body.
 func (t *translator) emitOneExportFunc(w wexpEntry) ast.Decl {
 	call := t.callFunc(w.funcIndex, []ast.Expr{newID("m"), newID("l0"), newID("l1")})
-	body := &ast.BlockStmt{List: t.buildSafeInvokeBody(call)}
+	body := &ast.BlockStmt{List: t.buildSafeInvokeBody(call, t.trapUncaught(w.funcIndex))}
 	// The (req_ptr, req_len) pair is pointer-width: i32 on wasm32, i64
 	// on a memory64 module (a C export declares them void*/size_t).
 	ptrType := "int32"
@@ -4113,14 +4166,6 @@ func (t *translator) emitExportWrappers() ([]exportFunc, []ast.Decl, error) {
 		for i := range ft.Params {
 			callArgs = append(callArgs, newID(fmt.Sprintf("l%d", i)))
 		}
-		callExpr := t.callFunc(exp.Index, callArgs)
-
-		var bodyStmt ast.Stmt
-		if len(ft.Results) > 0 {
-			bodyStmt = &ast.ReturnStmt{Results: []ast.Expr{callExpr}}
-		} else {
-			bodyStmt = &ast.ExprStmt{X: callExpr}
-		}
 
 		params := &ast.FieldList{}
 		// In multi-package mode the Module type lives in `base` so we can't
@@ -4156,7 +4201,7 @@ func (t *translator) emitExportWrappers() ([]exportFunc, []ast.Decl, error) {
 			Recv: recv,
 			Name: newID("_"),
 			Type: &ast.FuncType{Params: params, Results: results},
-			Body: &ast.BlockStmt{List: append(t.propagatingEntryStmts(), bodyStmt)},
+			Body: &ast.BlockStmt{List: append(t.propagatingEntryStmts(), t.hostCall(exp.Index, callArgs)...)},
 		}
 		exports = append(exports, exportFunc{exp.Name, decl})
 		out = append(out, decl)
