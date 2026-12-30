@@ -255,7 +255,7 @@ func TestReleaseLinearMemory(t *testing.T) {
 // adoptedModule builds a Module on memory, memSize bytes of which are the
 // guest's, as a constructor does.
 func adoptedModule(memory []byte, memSize uint64, shared bool) *Module {
-	m := &Module{memMu: &sync.Mutex{}, memSize: &atomic.Uint64{}, threads: &threadPool{}, memShared: shared}
+	m := &Module{maxMem: 1 << 32, memMu: &sync.Mutex{}, memSize: &atomic.Uint64{}, threads: &threadPool{}, memShared: shared}
 	m.memory = adoptCallerMemory(m, memory, memSize, shared)
 	m.M = unsafe.Pointer(unsafe.SliceData(m.memory))
 	m.memSize.Store(memSize)
