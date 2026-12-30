@@ -832,6 +832,75 @@ func TestStreamReaderKeepsNoEAGAIN(t *testing.T) {
 	}
 }
 
+// Input that is in a descriptor does not make it ready while its reader has
+// a Read in progress, which takes that input: a read right after the wait
+// would find nothing.
+func TestInputAReadInProgressTakes(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		reader *streamReader
+		ahead  string
+		closed bool
+		want   bool
+	}{
+		{name: "no Read", reader: &streamReader{}, want: true},
+		{name: "a Read in progress", reader: &streamReader{reading: true}},
+		{name: "a Read that returned input", reader: &streamReader{buf: []byte("x")}, want: true},
+		{name: "input a command left", reader: &streamReader{reading: true}, ahead: "y", want: true},
+		{name: "a Read of a closed stream", reader: &streamReader{reading: true}, closed: true, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in, out, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			closeAtEnd(t, out)
+			if _, err := out.WriteString("x"); err != nil {
+				t.Fatal(err)
+			}
+			closeIn := sync.OnceValue(in.Close)
+			t.Cleanup(func() {
+				if err := closeIn(); err != nil {
+					t.Error(err)
+				}
+			})
+			if tc.closed {
+				if err := closeIn(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			set := []hostWaitFD{{
+				source: tc.reader, stream: in, want: hostWantInput,
+				op: &wasiOpen{f: in, ahead: []byte(tc.ahead), stdio: 1},
+			}}
+			// A look, and a wait that is woken at once.
+			woken := newChannelWake()
+			if err := woken.wake(); err != nil {
+				t.Fatal(err)
+			}
+			for _, wake := range []*wasiWake{nil, woken} {
+				var until time.Time
+				if wake == nil {
+					until = time.Now()
+				}
+				if err := waitHostReady(set, until, wake); err != nil {
+					t.Fatal(err)
+				}
+				if set[0].ready != tc.want {
+					t.Errorf("wait %v: ready = %v, want %v", wake != nil, set[0].ready, tc.want)
+				}
+			}
+			// The wait keeps no duplicate of the descriptor.
+			if err := closeIn(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := out.WriteString("y"); !errors.Is(err, syscall.EPIPE) {
+				t.Errorf("a write once the stream is closed: %v, want EPIPE", err)
+			}
+		})
+	}
+}
+
 // A poll of a FIFO read through its reader ends with input the reader
 // does not take: its Read asked for by the poll ended with nothing, as one
 // does when the description is put in non-blocking mode meanwhile.
