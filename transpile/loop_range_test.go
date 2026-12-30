@@ -68,18 +68,26 @@ func TestRangeOfFusedLoops(t *testing.T) {
 `},
 	} {
 		t.Run(tc.fixture, func(t *testing.T) {
-			bin, main := testfixture.Wasm(t, tc.fixture), resultMain(tc.calls)
-			want := pureOutput(t, bin, transpile.Options{}, main)
-			for _, unroll := range []int{0, 4} {
-				dir, asm := writeProgram(t, bin, transpile.Options{FuseLoops: true, FuseLoopUnroll: unroll}, false, main)
-				requireOutput(t, dir, want)
-				for _, arch := range []string{"amd64", "arm64"} {
-					if n := fusedLoops(asm, arch); n != tc.loops {
-						t.Errorf("unrolled %d times: %d of the %d loops are fused on %s", unroll, n, tc.loops, arch)
-					}
-				}
-			}
+			requireFusedLoopOutput(t, tc.fixture, tc.loops, tc.calls)
 		})
+	}
+}
+
+// requireFusedLoopOutput makes the calls on the fixture with its loops fused,
+// unrolled and not, requires the output of the pure Go bodies, and that the
+// assembly fuses as many loops as given.
+func requireFusedLoopOutput(t *testing.T, fixture string, loops int, calls string) {
+	t.Helper()
+	bin, main := testfixture.Wasm(t, fixture), resultMain(calls)
+	want := pureOutput(t, bin, transpile.Options{}, main)
+	for _, unroll := range []int{0, 4} {
+		dir, asm := writeProgram(t, bin, transpile.Options{FuseLoops: true, FuseLoopUnroll: unroll}, false, main)
+		requireOutput(t, dir, want)
+		for _, arch := range []string{"amd64", "arm64"} {
+			if n := fusedLoops(asm, arch); n != loops {
+				t.Errorf("unrolled %d times: %d loops are fused on %s, not %d", unroll, n, arch, loops)
+			}
+		}
 	}
 }
 

@@ -279,6 +279,13 @@ func countCarryLoopReads(body *ast.BlockStmt) (map[string]int, map[string]int) {
 			}
 			walkList(x.Body.List, fr)
 			frames = frames[:len(frames)-1]
+			// A read after this loop is of what it left, not of what a
+			// loop around it had defined before.
+			for name := range fr.writes {
+				for _, around := range frames {
+					delete(around.defSeen, name)
+				}
+			}
 		case *ast.LabeledStmt:
 			walkStmt(x.Stmt, direct)
 		case *ast.ExprStmt:

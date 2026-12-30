@@ -85,7 +85,7 @@ func TestMatchCountdownLoopHeaderForm(t *testing.T) {
 		} else {
 			sink(acc)
 			p = p + 16
-			c = c - 1
+			c = c - 4
 			continue
 		}
 	}`)
@@ -95,6 +95,36 @@ func TestMatchCountdownLoopHeaderForm(t *testing.T) {
 	}
 	if cl.decVar != nil || cl.counter.Name != "c" {
 		t.Fatalf("bound wrong: %+v", cl)
+	}
+	if k, ok := intConstValue(cl.bound); !ok || k != 4 {
+		t.Fatalf("the loop is left below %v, not below 4", cl.bound)
+	}
+}
+
+func TestMatchUiLt(t *testing.T) {
+	for src, want := range map[string]struct{ ok32, ok64, wide bool }{
+		"ui32(c) < ui32(int32(4))":            {ok32: true, ok64: true},
+		"base.Ui32(c) < base.Ui32(int32(4))":  {ok32: true, ok64: true},
+		"ui64(c) < ui64(int64(4))":            {ok64: true, wide: true},
+		"c < int32(4)":                        {}, // signed
+		"i32_wrap_i64(c) < int32(4)":          {},
+		"ui32(i32_wrap_i64(c)) < ui32(4)":     {},
+		"i32_extend8_s(c) < int32(4)":         {},
+		"ui32(c+1) < ui32(int32(4))":          {},
+		"ui32(int32(4)) < ui32(c)":            {},
+		"ui32(c) <= ui32(int32(4))":           {},
+		"i64_extend_i32_u(c) < i64_const(16)": {},
+	} {
+		e, err := parser.ParseExpr(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for wide, ok := range map[bool]bool{false: want.ok32, true: want.ok64} {
+			id, k, isWide, got := matchUiLt(e, wide)
+			if got != ok || got && (id.Name != "c" || k == nil || isWide != want.wide) {
+				t.Errorf("%s, memory64 %v: %v %v %v %v", src, wide, id, k, isWide, got)
+			}
+		}
 	}
 }
 
@@ -206,6 +236,54 @@ func TestMatchCountdownLoopRejections(t *testing.T) {
 			acc = acc + x
 			c = c - 1
 		}
+	}`,
+		"head that goes on": `
+	for {
+		if Ui32(c) < Ui32(1) {
+			continue
+		} else {
+			sink(acc)
+			c = c - 1
+			continue
+		}
+	}`,
+		"head that leaves an outer loop": `
+	for {
+		if Ui32(c) < Ui32(1) {
+			break outer
+		} else {
+			sink(acc)
+			c = c - 1
+			continue
+		}
+	}`,
+		"advance on the way out": `
+	for {
+		acc = acc + x
+		d = c - 1
+		if d != 0 {
+			p = p + 16
+			c = d
+			continue
+		} else {
+			q = q + 16
+			break
+		}
+		break
+	}`,
+		"counter reset on the way out": `
+	for {
+		acc = acc + x
+		d = c - 1
+		if d != 0 {
+			p = p + 16
+			c = d
+			continue
+		} else {
+			c = d
+			break
+		}
+		break
 	}`,
 		"count-up guard (decVar left of lss)": `
 	for {

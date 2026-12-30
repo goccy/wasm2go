@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
+	"slices"
 	"strings"
 
 	"github.com/goccy/wasm2go/internal/simdfuse"
@@ -33,8 +34,8 @@ type countdownLoop struct {
 	decVar  *ast.Ident        // do-while form: `decVar = counter - dec` (nil for header form)
 	decEx   []ast.Expr        // per-iteration decrement terms (const or const-local)
 	thresh  ast.Expr          // do-while floor test `thresh < decVar` (nil for the zero-exit forms)
+	bound   ast.Expr          // header form: the loop is left at a counter below it, unsigned (nil for the do-while form)
 	wide    bool              // the counter is int64 (constants spelled int64(...))
-	eqHead  bool              // header form tested `c == 0` (valid only for a unit decrement)
 	bumps   []*ast.AssignStmt // `p = p + const`
 	carries []*ast.AssignStmt // `accPrev = accNext` (array form)
 	consts  []*ast.AssignStmt // tail constant defs (bump deltas); hoisted
@@ -55,7 +56,7 @@ func matchCountdownLoop(sc *simdScalarizer, f *ast.ForStmt) (*countdownLoop, boo
 	list := f.Body.List
 	// A redundant trailing `break` follows both emitted forms.
 	if n := len(list); n >= 2 {
-		if br, ok := list[n-1].(*ast.BranchStmt); ok && br.Tok == token.BREAK {
+		if isBranch(list[n-1], token.BREAK) {
 			if _, isIf := list[n-2].(*ast.IfStmt); isIf && n == 2 {
 				list = list[:1]
 			}
@@ -67,20 +68,16 @@ func matchCountdownLoop(sc *simdScalarizer, f *ast.ForStmt) (*countdownLoop, boo
 		if !ok || ifs.Else == nil || len(ifs.Body.List) != 1 {
 			return nil, false
 		}
-		if _, ok := ifs.Body.List[0].(*ast.BranchStmt); !ok {
+		if !isBranch(ifs.Body.List[0], token.BREAK) {
 			return nil, false
 		}
-		counter, condWide, ok := matchUiLt(ifs.Cond, sc.wideCounters())
-		eqHead := false
+		counter, bound, condWide, ok := matchUiLt(ifs.Cond, sc.wideCounters())
 		if !ok {
 			// Third emitted shape: a head-tested while,
 			// `for { if c == 0 { break } else { body; c = c - 1 } }`.
-			// With a UNIT decrement, `c == 0` and `Ui(c) < Ui(1)` exit
-			// at exactly the same counter values, so the loop reuses
-			// the pre-tested descriptor; tryFuseLoop rejects any other
-			// decrement under this head.
+			// `c == 0` is `Ui(c) < Ui(1)`.
 			counter, condWide, ok = matchEqZero(ifs.Cond, sc.wideCounters())
-			eqHead = ok
+			bound = intLitSigned(1)
 		}
 		if !ok {
 			return nil, false
@@ -89,7 +86,7 @@ func matchCountdownLoop(sc *simdScalarizer, f *ast.ForStmt) (*countdownLoop, boo
 		if !ok || len(blk.List) < 2 {
 			return nil, false
 		}
-		cl := &countdownLoop{counter: counter, eqHead: eqHead, wide: condWide}
+		cl := &countdownLoop{counter: counter, bound: bound, wide: condWide}
 		if !cl.splitTail(sc, blk.List, counter) {
 			return nil, false
 		}
@@ -100,7 +97,7 @@ func matchCountdownLoop(sc *simdScalarizer, f *ast.ForStmt) (*countdownLoop, boo
 	if len(list) < 3 {
 		return nil, false
 	}
-	if br, ok := list[len(list)-1].(*ast.BranchStmt); !ok || br.Tok != token.BREAK {
+	if !isBranch(list[len(list)-1], token.BREAK) {
 		return nil, false
 	}
 	ifs, ok := list[len(list)-2].(*ast.IfStmt)
@@ -183,7 +180,7 @@ func matchCountdownLoop(sc *simdScalarizer, f *ast.ForStmt) (*countdownLoop, boo
 	if brkBlk == nil || len(brkBlk.List) == 0 {
 		return nil, false
 	}
-	if br, ok := brkBlk.List[len(brkBlk.List)-1].(*ast.BranchStmt); !ok || br.Tok != token.BREAK {
+	if !isBranch(brkBlk.List[len(brkBlk.List)-1], token.BREAK) {
 		return nil, false
 	}
 	// Leading assignments in the break arm are EXIT COPIES (the
@@ -204,7 +201,7 @@ func matchCountdownLoop(sc *simdScalarizer, f *ast.ForStmt) (*countdownLoop, boo
 	if len(arm) < 2 {
 		return nil, false
 	}
-	if br, ok := arm[len(arm)-1].(*ast.BranchStmt); !ok || br.Tok != token.CONTINUE {
+	if !isBranch(arm[len(arm)-1], token.CONTINUE) {
 		return nil, false
 	}
 	cl := &countdownLoop{counter: counter, decVar: decVar, decEx: []ast.Expr{bin.Y}, thresh: thresh, wide: wide}
@@ -223,12 +220,40 @@ func matchCountdownLoop(sc *simdScalarizer, f *ast.ForStmt) (*countdownLoop, boo
 	if !sawReset {
 		return nil, false
 	}
+	bumps, exitReset := len(cl.bumps), false
 	for _, st := range brkAssigns {
-		if err := cl.classifyTailAssign(sc, st.(*ast.AssignStmt), counter, decVar, &sawReset); err != nil {
+		if err := cl.classifyTailAssign(sc, st.(*ast.AssignStmt), counter, decVar, &exitReset); err != nil {
 			return nil, false
 		}
 	}
+	// What advances only on the way out is no state of the loop.
+	if exitReset || len(cl.bumps) > bumps {
+		return nil, false
+	}
 	return cl, true
+}
+
+// isBranch reports whether st is a `break` or `continue` (tok) of the loop it
+// is in: one with a label is of another loop.
+func isBranch(st ast.Stmt, tok token.Token) bool {
+	br, ok := st.(*ast.BranchStmt)
+	return ok && br.Tok == tok && br.Label == nil
+}
+
+// following returns the statements after st in its list of the loop, and
+// whether the loop is only ever left after st: st is in the list of the
+// do-while form itself, or in the arm that leaves it.
+func following(f *ast.ForStmt, st ast.Stmt) (rest []ast.Stmt, always bool) {
+	ast.Inspect(f.Body, func(n ast.Node) bool {
+		if b, ok := n.(*ast.BlockStmt); ok {
+			if i := slices.Index(b.List, st); i >= 0 {
+				rest = b.List[i+1:]
+				always = isBranch(b.List[len(b.List)-1], token.BREAK)
+			}
+		}
+		return true
+	})
+	return rest, always
 }
 
 // unwrapWidth strips the int64()/uint64() conversion the memory64
@@ -419,10 +444,8 @@ func blankFor(n int) []ast.Expr {
 func (cl *countdownLoop) splitTail(sc *simdScalarizer, list []ast.Stmt, counter *ast.Ident) bool {
 	i := len(list)
 	// A trailing `continue` may close the arm.
-	if i > 0 {
-		if br, ok := list[i-1].(*ast.BranchStmt); ok && br.Tok == token.CONTINUE {
-			i--
-		}
+	if i > 0 && isBranch(list[i-1], token.CONTINUE) {
+		i--
 	}
 	sawDec := false
 	for i > 0 {
@@ -505,43 +528,39 @@ func (cl *countdownLoop) classifyTailAssign(sc *simdScalarizer, as *ast.AssignSt
 
 // matchUiLt matches the unrolled header guard
 // `base.Ui32(c) < base.Ui32(int32(K))` (either helper-qualified or
-// plain), returning the counter.
-func matchUiLt(e ast.Expr, wide bool) (id *ast.Ident, isWide, ok bool) {
+// plain), returning the counter and K.
+func matchUiLt(e ast.Expr, wide bool) (id *ast.Ident, k ast.Expr, isWide, ok bool) {
 	bin, bok := e.(*ast.BinaryExpr)
 	if !bok || bin.Op != token.LSS {
-		return nil, false, false
+		return nil, nil, false, false
 	}
 	// Both counter widths: wasm32 spells the guard Ui32(c) < Ui32(K);
 	// a memory64 module's promoted i64 counter spells it
 	// Ui64(c) < Ui64(int64(K)). The matched width is reported back —
 	// it is the COUNTER's width, which the loop descriptor must carry
 	// even when every decrement term is a const local whose spelling
-	// cannot be inspected here.
-	unwrap := func(x ast.Expr) (ast.Expr, bool) {
-		if c, cok := x.(*ast.CallExpr); cok && len(c.Args) == 1 {
-			switch n := helperName(c.Fun); {
-			case strings.HasSuffix(n, "i32"), n == "Ui32", n == "ui32":
-				return c.Args[0], false
-			case wide && (strings.HasSuffix(n, "i64") || n == "Ui64" || n == "ui64"):
-				return c.Args[0], true
-			}
-		}
-		return x, false
-	}
-	x, xWide := unwrap(bin.X)
-	id, iok := x.(*ast.Ident)
-	if !iok {
-		return nil, false, false
-	}
-	c, _ := unwrap(bin.Y)
-	if wide {
-		if _, cok, _ := loopConstValue(c); !cok {
+	// cannot be inspected here. Without the helpers the comparison is a
+	// signed one.
+	unwrap := func(x ast.Expr) (arg ast.Expr, isWide, ok bool) {
+		c, cok := x.(*ast.CallExpr)
+		if !cok || len(c.Args) != 1 {
 			return nil, false, false
 		}
-	} else if _, cok := intConstValue(c); !cok {
+		switch helperName(c.Fun) {
+		case "Ui32", "ui32":
+			return c.Args[0], false, true
+		case "Ui64", "ui64":
+			return c.Args[0], true, wide
+		}
 		return nil, false, false
 	}
-	return id, xWide, true
+	x, isWide, xok := unwrap(bin.X)
+	k, _, kok := unwrap(bin.Y)
+	if !xok || !kok {
+		return nil, nil, false, false
+	}
+	id, iok := x.(*ast.Ident)
+	return id, k, isWide, iok
 }
 
 // matchCounterDec matches `c = c - K` and reassociated chains
@@ -674,7 +693,8 @@ func (sc *simdScalarizer) tryFuseLoop(f *ast.ForStmt, prelude *[]ast.Stmt) (ast.
 		// anything else refuses the upgrade.
 		as, aok := st.(*ast.AssignStmt)
 		if aok && len(as.Lhs) == 1 && len(as.Rhs) == 1 {
-			if _, cok := sc.fuseConstOf(as.Rhs[0]); cok {
+			_, iok := as.Lhs[0].(*ast.Ident)
+			if _, cok := sc.fuseConstOf(as.Rhs[0]); iok && cok {
 				cl.consts = append(cl.consts, as)
 				continue
 			}
@@ -756,9 +776,11 @@ func (sc *simdScalarizer) tryFuseLoop(f *ast.ForStmt, prelude *[]ast.Stmt) (ast.
 	if dec <= 0 {
 		return sc.loopReject("L520")
 	}
-	if cl.eqHead && dec != 1 {
-		// `c == 0` only equals the `< dec` pre-test when dec is 1.
-		return sc.loopReject("eq-head-nonunit-dec")
+	if cl.bound != nil {
+		// The fused loop is left at a counter below the decrement.
+		if c, cok := resolveC(cl.bound); !cok || c != dec {
+			return sc.loopReject("head-bound")
+		}
 	}
 	loop := &simdfuse.Loop{Tree: tree, Dec: dec, PreTest: cl.decVar == nil, CounterWide: cl.wide}
 	if cl.thresh != nil {
@@ -772,10 +794,25 @@ func (sc *simdScalarizer) tryFuseLoop(f *ast.ForStmt, prelude *[]ast.Stmt) (ast.
 		loop.ExitGT = true
 		loop.ExitThresh = c
 	}
+	// escape reports whether a value the loop produces per iteration is
+	// read after it.
+	inLoop := identUses(f.Body.List)
+	escape := func(name string) bool {
+		if sc.identCount[name] <= inLoop[name]+1 {
+			return false // every semantic use sits in this loop
+		}
+		// Clone-tolerant form: reads confined to self-carrying loop
+		// bodies (this loop and its emitter-duplicated copies) can
+		// never observe the eliminated per-iteration state from
+		// outside any copy.
+		return sc.readCount[name] > sc.carryLoopReads[name]
+	}
 	// Carries: `prev = next` with prev a pair argument and next a
 	// root is loop-carried state; prev NOT an argument is an
 	// EXIT-COPY (the unroller's after-loop phi carrier), reassigned
-	// once after the fused call instead of every iteration.
+	// once after the fused call instead of every iteration. So is a copy
+	// on the way out. A copy of the way back that no iteration reads would
+	// leave the value of the iteration before the last.
 	roots := tree.RootList()
 	type exitCopy struct{ dst, src string }
 	var exitCopies []exitCopy
@@ -786,8 +823,15 @@ func (sc *simdScalarizer) tryFuseLoop(f *ast.ForStmt, prelude *[]ast.Stmt) (ast.
 		if !rok {
 			return sc.loopReject("L535")
 		}
-		if pi, pok := pairSlot[prev]; pok {
+		_, always := following(f, ca)
+		if pi, pok := pairSlot[prev]; pok && !always {
 			loop.CarriedPairs = append(loop.CarriedPairs, [2]int{pi, roots[ri]})
+			continue
+		}
+		if !always && !loop.PreTest {
+			if escape(prev) {
+				return sc.loopReject("copy-of-the-way-back")
+			}
 			continue
 		}
 		exitCopies = append(exitCopies, exitCopy{dst: prev, src: next})
@@ -797,7 +841,6 @@ func (sc *simdScalarizer) tryFuseLoop(f *ast.ForStmt, prelude *[]ast.Stmt) (ast.
 	// those join the fused signature as delta parameters after the
 	// counter.
 	bodyWrites := identWrites(f.Body.List)
-	inLoop := identUses(f.Body.List)
 	deltaOf := map[string]int{}
 	var deltaArgs []ast.Expr
 	// bumpLhs parallels loop.Bumps: the variable receiving the slot's
@@ -813,9 +856,10 @@ func (sc *simdScalarizer) tryFuseLoop(f *ast.ForStmt, prelude *[]ast.Stmt) (ast.
 		addend ast.Expr
 	}
 	var bumpFixes []bumpFix
-	// droppedBump targets stop being written by the fused form: their
-	// pre-loop value is the correct base for every hoisted initial.
-	droppedBump := map[string]bool{}
+	// exemptWpre holds the definitions of the arguments that advance in
+	// step with a bumped variable: hoisted, they read its pre-loop value,
+	// the right initial one.
+	exemptWpre := map[ast.Stmt]bool{}
 	addBump := func(si int, lhsName string, y ast.Expr) bool {
 		if c, cok := resolveC(y); cok {
 			loop.Bumps = append(loop.Bumps, simdfuse.LoopBump{Scalar: si, Delta: c, DeltaScalar: -1})
@@ -885,8 +929,8 @@ func (sc *simdScalarizer) tryFuseLoop(f *ast.ForStmt, prelude *[]ast.Stmt) (ast.
 		}
 		// Reassociation: bump every scalar slot whose argument (or
 		// hoisted defining statement) is `name + invariant` instead.
-		// The target itself is then never advanced by the fused form,
-		// so it must be dead after the loop.
+		// The fused form does not advance the target itself: after the
+		// loop it is computed from the slot.
 		matched := 0
 		for i := 0; i < tree.NumScalars; i++ {
 			arg := unwrapWidth(call.Args[1+i])
@@ -895,6 +939,9 @@ func (sc *simdScalarizer) tryFuseLoop(f *ast.ForStmt, prelude *[]ast.Stmt) (ast.
 				if id, iok := arg.(*ast.Ident); iok {
 					if def := wpreDef(id.Name); def != nil {
 						addend, ok = derivedOf(def.Rhs[0], name)
+						if ok {
+							exemptWpre[def] = true
+						}
 					}
 				}
 			}
@@ -917,7 +964,6 @@ func (sc *simdScalarizer) tryFuseLoop(f *ast.ForStmt, prelude *[]ast.Stmt) (ast.
 		if matched == 0 {
 			return sc.loopReject("L663")
 		}
-		droppedBump[name] = true
 	}
 	// Derived slots of DIRECTLY-bumped arguments: an argument whose
 	// hoisted defining statement is `p + invariant`, with p itself a
@@ -937,7 +983,6 @@ func (sc *simdScalarizer) tryFuseLoop(f *ast.ForStmt, prelude *[]ast.Stmt) (ast.
 	for _, b := range loop.Bumps {
 		bumpedSlot[b.Scalar] = true
 	}
-	exemptWpre := map[ast.Stmt]bool{}
 	// invariantExpr: a resolvable constant, or a variable the loop
 	// never writes.
 	invariantExpr := func(e ast.Expr) bool {
@@ -1069,16 +1114,6 @@ func (sc *simdScalarizer) tryFuseLoop(f *ast.ForStmt, prelude *[]ast.Stmt) (ast.
 	// not return must be dead after the loop. The carried PREVIOUS
 	// values and the do-while decrement variable fall out of the
 	// register form entirely.
-	escape := func(name string) bool {
-		if sc.identCount[name] <= inLoop[name]+1 {
-			return false // every semantic use sits in this loop
-		}
-		// Clone-tolerant form: reads confined to self-carrying loop
-		// bodies (this loop and its emitter-duplicated copies) can
-		// never observe the eliminated per-iteration state from
-		// outside any copy.
-		return sc.readCount[name] > sc.carryLoopReads[name]
-	}
 	exitCopied := map[string]bool{}
 	for _, ec := range exitCopies {
 		exitCopied[ec.dst] = true
@@ -1104,40 +1139,93 @@ func (sc *simdScalarizer) tryFuseLoop(f *ast.ForStmt, prelude *[]ast.Stmt) (ast.
 	if cl.decVar != nil && escape(cl.decVar.Name) {
 		return sc.loopReject("L718")
 	}
+	if loop.PreTest {
+		// A loop that does not run leaves the variables as they are, and
+		// the call returns a root as the one argument that carries it.
+		carriedBy := map[int][]int{}
+		for _, cp := range loop.CarriedPairs {
+			carriedBy[cp[1]] = append(carriedBy[cp[1]], cp[0])
+		}
+		for _, ec := range exitCopies {
+			pi, pok := pairSlot[ec.dst]
+			if !pok || !slices.Equal(carriedBy[roots[rootIdx[ec.src]]], []int{pi}) {
+				return sc.loopReject("copy-of-no-iteration")
+			}
+		}
+	}
 	// Remaining interveners hoist above the loop: they must be
 	// loop-invariant, reading nothing the loop writes.
 	writes := identWrites(f.Body.List)
 	for _, rv := range rootVars {
 		writes[rv] = true
 	}
-	for name := range droppedBump {
-		// The fused form no longer advances a reassociated bump
-		// target inside the loop; a hoisted initial reading it sees
-		// the correct pre-loop value.
-		delete(writes, name)
+	varies := func(e ast.Expr) bool {
+		found := false
+		ast.Inspect(e, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && writes[id.Name] {
+				found = true
+			}
+			return true
+		})
+		return found
 	}
+	invariant := slices.Clone(cl.consts)
 	for _, st := range wpre {
 		// Consumed by the passes above: a derived-slot initial
 		// hoists by construction (it reads pre-loop values and the
 		// slot advances via its bump), and a dead intervener drops.
-		if exemptWpre[st] || removedWpre[st] {
+		if removedWpre[st] {
 			continue
 		}
 		as, ok := st.(*ast.AssignStmt)
 		if !ok {
 			return sc.loopReject("L735")
 		}
-		bad := false
-		for _, r := range as.Rhs {
-			ast.Inspect(r, func(n ast.Node) bool {
-				if id, ok := n.(*ast.Ident); ok && writes[id.Name] {
-					bad = true
-				}
-				return true
-			})
+		if exemptWpre[st] {
+			if escape(as.Lhs[0].(*ast.Ident).Name) {
+				return sc.loopReject("derived-escape")
+			}
+			continue
 		}
-		if bad {
+		if slices.ContainsFunc(as.Rhs, varies) {
 			return sc.loopReject("L747")
+		}
+		invariant = append(invariant, as)
+	}
+	// Nor may anything see that they run earlier: a read of the variable
+	// that expects what it had before, in the loop or, if the loop can be
+	// left without them, after it; a store to what they load; or a loop
+	// that would not have run them at all.
+	occurrences := countSemanticIdents(f.Body)
+	for _, as := range invariant {
+		name := as.Lhs[0].(*ast.Ident).Name
+		rest, always := following(f, as)
+		reads, _ := countCarryLoopReads(&ast.BlockStmt{List: rest})
+		if occurrences[name] > 1+reads[name] || !always && escape(name) {
+			return sc.loopReject("hoisted-variable")
+		}
+		if interReadsMem(as) && (loop.PreTest ||
+			slices.ContainsFunc(tree.Nodes, func(n simdfuse.Node) bool { return simdfuse.IsStore(n.Op) })) {
+			return sc.loopReject("hoisted-load")
+		}
+	}
+	// The call evaluates its arguments once, before the loop: each must
+	// keep its value, unless the loop advances its slot or carries it.
+	for _, as := range invariant {
+		for _, l := range as.Lhs {
+			if id, ok := l.(*ast.Ident); ok {
+				delete(writes, id.Name)
+			}
+		}
+	}
+	carriedArg := map[int]bool{}
+	for _, cp := range loop.CarriedPairs {
+		carriedArg[pairBase+2*cp[0]] = true
+		carriedArg[pairBase+2*cp[0]+1] = true
+	}
+	for i, a := range call.Args {
+		if !bumpedSlot[i-1] && !carriedArg[i] && varies(a) {
+			return sc.loopReject("varying-argument")
 		}
 	}
 	name, ok := sc.em.t.internFusedLoop(loop)
@@ -1183,6 +1271,26 @@ func (sc *simdScalarizer) tryFuseLoop(f *ast.ForStmt, prelude *[]ast.Stmt) (ast.
 			Lhs: []ast.Expr{newID(bf.target)},
 			Rhs: []ast.Expr{&ast.BinaryExpr{X: newID(bf.temp), Op: token.SUB, Y: bf.addend}},
 		})
+	}
+	if !loop.PreTest {
+		// The variables of a do-while loop advance on the way back: after
+		// the loop they are what they were in its last iteration.
+		stepBack := func(name string, op token.Token, step ast.Expr) {
+			if c, cok := resolveC(step); cok {
+				step = intLitSigned(int64(c))
+			}
+			if escape(name) {
+				post = append(post, &ast.AssignStmt{
+					Tok: token.ASSIGN,
+					Lhs: []ast.Expr{newID(name)},
+					Rhs: []ast.Expr{&ast.BinaryExpr{X: newID(name), Op: op, Y: step}},
+				})
+			}
+		}
+		for _, b := range cl.bumps {
+			stepBack(b.Lhs[0].(*ast.Ident).Name, token.SUB, b.Rhs[0].(*ast.BinaryExpr).Y)
+		}
+		stepBack(cl.counter.Name, token.ADD, cl.decEx[0])
 	}
 	if len(bumpFixes) > 0 {
 		// The temps need declarations: hoist them as int32 zeros.
@@ -1345,11 +1453,20 @@ func fusedLoopDecl(name string, loop *simdfuse.Loop, multiPackage bool) *ast.Fun
 	var pre, rets []ast.Stmt
 	var retVals []ast.Expr
 	var results []*ast.Field
-	for ri := range tree.RootList() {
+	for ri, r := range tree.RootList() {
 		out := fmt.Sprintf("out%d", ri)
-		pre = append(pre, &ast.DeclStmt{Decl: &ast.GenDecl{Tok: token.VAR, Specs: []ast.Spec{
-			&ast.ValueSpec{Names: []*ast.Ident{newID(out)}, Type: &ast.ArrayType{Len: intLit(2), Elt: newID("uint64")}},
-		}}})
+		typ := &ast.ArrayType{Len: intLit(2), Elt: newID("uint64")}
+		spec := &ast.ValueSpec{Names: []*ast.Ident{newID(out)}, Type: typ}
+		if loop.PreTest {
+			// A loop that does not run returns what it was to carry.
+			for _, cp := range loop.CarriedPairs {
+				if cp[1] == r {
+					p := fmt.Sprintf("p%d", cp[0])
+					spec.Type, spec.Values = nil, []ast.Expr{&ast.CompositeLit{Type: typ, Elts: []ast.Expr{newID(p), newID(p + "h")}}}
+				}
+			}
+		}
+		pre = append(pre, &ast.DeclStmt{Decl: &ast.GenDecl{Tok: token.VAR, Specs: []ast.Spec{spec}}})
 		retVals = append(retVals,
 			&ast.IndexExpr{X: newID(out), Index: intLit(0)},
 			&ast.IndexExpr{X: newID(out), Index: intLit(1)})

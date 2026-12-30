@@ -322,7 +322,7 @@ func a64SpliceFusedCorePtr(b *strings.Builder, tree *simdfuse.Tree, pool *ConstP
 			if err != nil {
 				return nil, false, err
 			}
-			if err := a64FusedStore(b, n, scalarReg, pairRegs, loc, dst0Src(loc, n), tree.Addr64, areg); err != nil {
+			if err := a64FusedStore(b, n, scalarReg, pairRegs, loc, dst0Src(loc, carried, n), tree.Addr64, areg); err != nil {
 				return nil, false, err
 			}
 			needsTrap = true
@@ -341,7 +341,7 @@ func a64SpliceFusedCorePtr(b *strings.Builder, tree *simdfuse.Tree, pool *ConstP
 		if n.Op == "v128_load32_lane" {
 			// The lane inserts into the value operand: place it in dst
 			// first, then ld1 straight from memory into the lane.
-			if src := dst0Src(loc, n); src < 0 {
+			if src := dst0Src(loc, carried, n); src < 0 {
 				lo, hi := pairRegs(n.Args[3])
 				fmt.Fprintf(b, "\tFMOVD %s, F%d\n", lo, dst)
 				fmt.Fprintf(b, "\tVMOV %s, V%d.D[1]\n", hi, dst)
@@ -950,12 +950,16 @@ var fusedMemOpsA64 = map[string]int{
 	"v128_load64_zero_nc":  2,
 }
 
-// dst0Src resolves a store's v128 VALUE operand register: a chained
-// value sits in v0, a parked one in its pool register. Pair inputs
-// return -1 (the store builds them into scratch itself).
-func dst0Src(loc []fusedLoc, n simdfuse.Node) int {
+// dst0Src resolves the register of the v128 VALUE operand of a store or
+// of a lane load: a chained value sits in v0, a parked one in its pool
+// register, a loop-carried one in its fixed register. Other pair inputs
+// return -1 (the caller builds them into scratch itself).
+func dst0Src(loc []fusedLoc, carried map[int]int, n simdfuse.Node) int {
 	a := n.Args[len(n.Args)-1]
 	if a.Kind != simdfuse.ArgNode {
+		if cr, isCarried := carried[a.Index]; isCarried {
+			return cr
+		}
 		return -1
 	}
 	if loc[a.Index].chained {

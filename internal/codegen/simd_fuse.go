@@ -2247,9 +2247,8 @@ func fusedHelperDecl(tree *simdfuse.Tree, multiPackage bool) *ast.FuncDecl {
 		case simdfuse.ArgFloat:
 			return newID(fmt.Sprintf("f%d", a.Index))
 		case simdfuse.ArgSum:
-			// int32 addition wraps mod 2^32, exactly Add32. (Addr64
-			// trees never carry ArgSum — the builder keeps their
-			// memory scalars opaque.)
+			// The addition wraps as the module's does: the scalars are
+			// int64 in an Addr64 tree, and int32 in any other.
 			var sum ast.Expr = &ast.BinaryExpr{
 				X:  newID(fmt.Sprintf("s%d", a.Index)),
 				Op: token.ADD,
