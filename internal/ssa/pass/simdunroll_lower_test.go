@@ -6,6 +6,7 @@ package pass
 
 import (
 	"bytes"
+	"slices"
 	"testing"
 
 	"github.com/goccy/wasm2go/internal/lower"
@@ -73,5 +74,32 @@ func TestUnrollSimdLoopsOnLoweredFixture(t *testing.T) {
 	}
 	if unrolled != len(mustFire) {
 		t.Fatalf("unrolled %d functions, want %d", unrolled, len(mustFire))
+	}
+}
+
+// A variable that the loop does not change is no value of the loop: what
+// follows it still reads the variable itself.
+func TestUnrollSimdLoopsUnchangedVariable(t *testing.T) {
+	m, err := wasm.Parse(bytes.NewReader(testfixture.Wasm(t, "cg_loop_values.wasm")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := slices.IndexFunc(m.Exports, func(e wasm.Export) bool { return e.Name == "walked" })
+	f, err := lower.LowerFunction(m, m.Exports[i].Index, "walked", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !UnrollSimdLoops(f, 4, false) {
+		t.Fatal("the loop is not unrolled")
+	}
+	for Simplify(f) {
+	}
+	for _, b := range f.Blocks {
+		for _, v := range b.Values {
+			// (pointer + 7) - start
+			if v.Op == ssa.OpSub32 && v.Args[0].Op == ssa.OpAdd32 && v.Args[1].Op != ssa.OpParam {
+				t.Errorf("the start is read as\n%s", ssa.FuncString(f))
+			}
+		}
 	}
 }
