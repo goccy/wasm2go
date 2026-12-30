@@ -14,6 +14,7 @@ package gcasm
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -315,11 +316,11 @@ func x64SpliceFusedCore(b *strings.Builder, tree *simdfuse.Tree, pool *ConstPool
 			if aerr != nil {
 				return nil, false, aerr
 			}
-			mb, lerr := x64FusedLaneAddr(b, n, scalarReg, offs, tree.Addr64, areg)
-			if lerr != nil {
-				return nil, false, lerr
+			if err := x64FusedAddr(b, n, scalarReg, tree.Addr64, areg); err != nil {
+				return nil, false, err
 			}
-			fmt.Fprintf(b, "\tPINSRD $%d, (%s)(R12*1), X%d\n", uint32(n.Args[2].Const)&3, mb, dst)
+			x64FusedEnd(b, n.Args[1], 4, scalarReg, offs, tree.Addr64)
+			fmt.Fprintf(b, "\tPINSRD $%d, -4(%s)(R12*1), X%d\n", uint32(n.Args[2].Const)&3, x64MemBase(b, offs), dst)
 			needsTrap = true
 			loc[i] = fusedLoc{chained: willChain, pool: dst}
 			continue
@@ -839,6 +840,19 @@ func x64MemSizeCheck(b *strings.Builder, offs *ModuleOffsets) {
 	fmt.Fprintf(b, "\tJCS %s\n", x64SimdMemTrapLabel)
 }
 
+// x64AddConst adds c to the address in R12. The immediate of ADDQ has 32
+// signed bits, so a larger constant goes through AX.
+func x64AddConst(b *strings.Builder, c int64) {
+	switch {
+	case c == 0:
+	case c == int64(int32(c)):
+		fmt.Fprintf(b, "\tADDQ $%d, R12\n", c)
+	default:
+		fmt.Fprintf(b, "\tMOVQ $%d, AX\n", c)
+		b.WriteString("\tADDQ AX, R12\n")
+	}
+}
+
 // x64HoistMem pins m.M (and the memSize value) into free argument-tail
 // registers for one fused region or loop, returning the offsets the
 // member emitters should use. Free means beyond the region's argument
@@ -871,29 +885,89 @@ func x64HoistMem(b *strings.Builder, offs *ModuleOffsets, tree *simdfuse.Tree, u
 	return &o
 }
 
-// x64FusedLoad emits one member load, result in X0. m lives in R13;
+// x64FusedAddr moves the address operand of a member into R12: an i32,
+// zero-extended, or the i64 of a memory64 tree. A constant folded into the
+// operand is part of the guest's address computation, and wraps as it does.
+func x64FusedAddr(b *strings.Builder, n simdfuse.Node, scalarReg func(simdfuse.Arg) string, addr64 bool, addrReg string) error {
+	mov, add := "MOVL", "ADDL"
+	if addr64 {
+		mov, add = "MOVQ", "ADDQ"
+	}
+	a := n.Args[0]
+	switch {
+	case addrReg != "":
+		// Computed by a scalar chain, whose terminal may be R12 itself. MOVL
+		// zero-extends an i32 there too.
+		if !addr64 || addrReg != "R12" {
+			fmt.Fprintf(b, "\t%s %s, R12\n", mov, addrReg)
+		}
+	case a.Kind != simdfuse.ArgConst:
+		fmt.Fprintf(b, "\t%s %s, R12\n", mov, scalarReg(a))
+		if a.Const != 0 {
+			fmt.Fprintf(b, "\t%s $%d, R12\n", add, a.Const)
+		}
+	case !addr64:
+		fmt.Fprintf(b, "\tMOVQ $%d, R12\n", int64(uint32(a.Const)))
+	default:
+		return fmt.Errorf("fused addr64 %s: folded address form", n.Op)
+	}
+	return nil
+}
+
+// x64AddOff adds the offset operand of a member to the address in R12.
+func x64AddOff(b *strings.Builder, off simdfuse.Arg, scalarReg func(simdfuse.Arg) string, addr64 bool) {
+	if off.Kind == simdfuse.ArgConst {
+		x64AddConst(b, int64(uint32(off.Const)))
+		return
+	}
+	mov := "MOVL"
+	if addr64 {
+		mov = "MOVQ"
+	}
+	fmt.Fprintf(b, "\t%s %s, AX\n", mov, scalarReg(off))
+	b.WriteString("\tADDQ AX, R12\n")
+}
+
+// x64FusedEnd traps unless the size bytes at the address in R12 plus the
+// offset operand are in memory. It leaves the end of the access in R12, so the
+// access is at -size(base)(R12*1). An address of a 64-bit memory may be so
+// close to 2^64 that the end wraps to a small number, so a carry traps too.
+func x64FusedEnd(b *strings.Builder, off simdfuse.Arg, size int64, scalarReg func(simdfuse.Arg) string, offs *ModuleOffsets, addr64 bool) {
+	if off.Kind == simdfuse.ArgConst {
+		size += int64(uint32(off.Const))
+	} else {
+		x64AddOff(b, off, scalarReg, addr64)
+		x64TrapOnCarry(b, addr64)
+	}
+	x64AddConst(b, size)
+	x64TrapOnCarry(b, addr64)
+	x64MemSizeCheck(b, offs)
+}
+
+// x64TrapOnCarry follows an addition to an address: that of a 64-bit memory
+// may pass 2^64. That of a 32-bit memory cannot, in a register of 64 bits.
+func x64TrapOnCarry(b *strings.Builder, addr64 bool) {
+	if addr64 {
+		fmt.Fprintf(b, "\tJCS %s\n", x64SimdMemTrapLabel)
+	}
+}
+
+// x64Disp spells the displacement of an operand, and none as nothing.
+func x64Disp(d int64) string {
+	if d == 0 {
+		return ""
+	}
+	return strconv.FormatInt(d, 10)
+}
+
+// x64FusedLoad emits one member load, result in X<dst>. m lives in R13;
 // scratch is R12 plus AX (free once m is saved) so every integer
-// argument register stays live. The bounds compare runs against the
-// END address accumulated in R12 (add, compare, subtract back) to
-// avoid a third scratch register; non-constant rlo/span windows fall
-// back to AX between address steps.
+// argument register stays live.
 func x64FusedLoad(b *strings.Builder, n simdfuse.Node, scalarReg func(simdfuse.Arg) string, offs *ModuleOffsets, dst int, addr64 bool, addrReg string) error {
 	want := fusedMemOpsA64[n.Op]
 	if len(n.Args) != want {
 		return fmt.Errorf("fused load %s: %d args, want %d", n.Op, len(n.Args), want)
 	}
-	arg := func(i int) (reg string, c int32, isConst bool) {
-		a := n.Args[i]
-		if a.Kind == simdfuse.ArgConst {
-			return "", a.Const, true
-		}
-		return scalarReg(a), 0, false
-	}
-	// The address materializes into R12 as u32 — or full-width with
-	// carry-checked sums on a memory64 tree (whose addr/offset are
-	// always opaque scalars; a wrapped u64 ea could land back inside
-	// bounds, so every sum traps on carry there).
-	addOffErr := error(nil)
 	// Fully-folded unchecked load: on a memory64 tree a register base
 	// plus constant terms is ONE indexed instruction — decided here,
 	// before any base materialization, so no dead address arithmetic
@@ -913,323 +987,82 @@ func x64FusedLoad(b *strings.Builder, n simdfuse.Node, scalarReg func(simdfuse.A
 			}
 		}
 	}
-	if addrReg != "" {
-		// Chain-computed address: move the terminal into the address
-		// register first (see the arm64 twin). MOVL re-zero-extends
-		// the i32-wrapped chain result on wasm32; at full width a
-		// chain already terminating in R12 needs no move at all.
-		if addr64 {
-			if addrReg != "R12" {
-				fmt.Fprintf(b, "\tMOVQ %s, R12\n", addrReg)
-			}
-		} else {
-			fmt.Fprintf(b, "\tMOVL %s, R12\n", addrReg)
-		}
-	} else if addr64 {
-		switch a := n.Args[0]; a.Kind {
-		case simdfuse.ArgScalar:
-			fmt.Fprintf(b, "\tMOVQ %s, R12\n", scalarReg(a))
-		case simdfuse.ArgSum:
-			// base+const at full width: the descriptor constant is a
-			// small reassociated memarg delta added as i64 — no wrap
-			// semantics needed under the 2^48 memory cap.
-			fmt.Fprintf(b, "\tMOVQ %s, R12\n", scalarReg(a))
-			if a.Const != 0 {
-				fmt.Fprintf(b, "\tADDQ $%d, R12\n", int64(a.Const))
-			}
-		default:
-			return fmt.Errorf("fused addr64 load %s: folded address form", n.Op)
-		}
-	} else {
-		switch a := n.Args[0]; a.Kind {
-		case simdfuse.ArgConst:
-			fmt.Fprintf(b, "\tMOVQ $%d, R12\n", int64(uint32(a.Const)))
-		case simdfuse.ArgSum:
-			// MOVL zero-extends and ADDL wraps in 32 bits with the upper
-			// half staying zero — exactly Add32.
-			fmt.Fprintf(b, "\tMOVL %s, R12\n", scalarReg(a))
-			if a.Const != 0 {
-				fmt.Fprintf(b, "\tADDL $%d, R12\n", a.Const)
-			}
-		default:
-			fmt.Fprintf(b, "\tMOVL %s, R12\n", scalarReg(a))
-		}
+	if err := x64FusedAddr(b, n, scalarReg, addr64, addrReg); err != nil {
+		return err
 	}
-	addOff := func(i int) {
-		if addr64 {
-			// Add the memarg offset (small const, or a scalar) into the
-			// effective address; same arithmetic as wasm32, no wrap
-			// guard (see x64FusedMemCheck).
-			a := n.Args[i]
-			switch a.Kind {
-			case simdfuse.ArgConst:
-				if a.Const != 0 {
-					fmt.Fprintf(b, "\tADDQ $%d, R12\n", int64(a.Const))
-				}
-			case simdfuse.ArgScalar:
-				fmt.Fprintf(b, "\tMOVQ %s, AX\n", scalarReg(a))
-				b.WriteString("\tADDQ AX, R12\n")
-			default:
-				addOffErr = fmt.Errorf("fused addr64 load %s: bad offset form", n.Op)
-			}
-			return
-		}
-		reg, c, isConst := arg(i)
-		if isConst {
-			if c != 0 {
-				fmt.Fprintf(b, "\tADDQ $%d, R12\n", int64(uint32(c)))
-			}
-			return
-		}
-		fmt.Fprintf(b, "\tMOVL %s, AX\n", reg)
-		b.WriteString("\tADDQ AX, R12\n")
-	}
-	checked := func(size int) {
-		fmt.Fprintf(b, "\tADDQ $%d, R12\n", size)
-		x64MemSizeCheck(b, offs)
-		fmt.Fprintf(b, "\tSUBQ $%d, R12\n", size)
-	}
+	// The _nc forms are covered by the range check of another load, or by one
+	// before the loop.
+	mov, size, covered := "VMOVDQU", int64(16), false
 	switch n.Op {
-	case "v128_load":
-		addOff(1)
-		checked(16)
-	case "v128_load32_zero":
-		addOff(1)
-		checked(4)
-		fmt.Fprintf(b, "\tVMOVSS (%s)(R12*1), X%d\n", x64MemBase(b, offs), dst)
-		return addOffErr
-	case "v128_load64_zero":
-		addOff(1)
-		checked(8)
-		fmt.Fprintf(b, "\tVMOVQ (%s)(R12*1), X%d\n", x64MemBase(b, offs), dst)
-		return addOffErr
-	case "v128_load32_splat":
-		addOff(1)
-		checked(4)
-		fmt.Fprintf(b, "\tVMOVSS (%s)(R12*1), X%d\n", x64MemBase(b, offs), dst)
-		fmt.Fprintf(b, "\tVPSHUFD $0x00, X%d, X%d\n", dst, dst)
-		return addOffErr
-	case "v128_load16x4_u":
-		addOff(1)
-		checked(8)
-		fmt.Fprintf(b, "\tVMOVQ (%s)(R12*1), X%d\n", x64MemBase(b, offs), dst)
-		fmt.Fprintf(b, "\tVPMOVZXWD X%d, X%d\n", dst, dst)
-		return addOffErr
 	case "v128_load_nc":
-		if d, ok := x64DeferOff(n.Args[1]); ok {
-			fmt.Fprintf(b, "\tVMOVDQU %s(%s)(R12*1), X%d\n", d, x64MemBase(b, offs), dst)
-			return addOffErr
-		}
-		addOff(1)
-	case "v128_load32_splat_nc", "v128_load16x4_u_nc", "v128_load32_zero_nc", "v128_load64_zero_nc":
-		// Unchecked narrow loads (window check hoisted at the loop
-		// head): a 4-byte VMOVSS or 8-byte VMOVQ, then the op's own
-		// widen where it has one.
-		mov := "VMOVSS"
-		if n.Op == "v128_load16x4_u_nc" || n.Op == "v128_load64_zero_nc" {
-			mov = "VMOVQ"
-		}
-		if d, ok := x64DeferOff(n.Args[1]); ok {
-			fmt.Fprintf(b, "\t%s %s(%s)(R12*1), X%d\n", mov, d, x64MemBase(b, offs), dst)
-		} else {
-			addOff(1)
-			fmt.Fprintf(b, "\t%s (%s)(R12*1), X%d\n", mov, x64MemBase(b, offs), dst)
-		}
-		switch n.Op {
-		case "v128_load32_splat_nc":
-			fmt.Fprintf(b, "\tVPSHUFD $0x00, X%d, X%d\n", dst, dst)
-		case "v128_load16x4_u_nc":
-			fmt.Fprintf(b, "\tVPMOVZXWD X%d, X%d\n", dst, dst)
-		}
-		return addOffErr
-	case "v128_load_rng":
-		// start/end accumulate in R12 and are undone afterwards, so
-		// the address survives without a third register. The window is
-		// constant by the walker's contract (checked before emitting
-		// anything).
-		_, rloC, rloConst := arg(2)
-		_, spanC, spanConst := arg(3)
-		if !rloConst || !spanConst {
+		covered = true
+	case "v128_load32_zero", "v128_load32_splat":
+		mov, size = "VMOVSS", 4
+	case "v128_load32_zero_nc", "v128_load32_splat_nc":
+		mov, covered = "VMOVSS", true
+	case "v128_load64_zero", "v128_load16x4_u":
+		mov, size = "VMOVQ", 8
+	case "v128_load64_zero_nc", "v128_load16x4_u_nc":
+		mov, covered = "VMOVQ", true
+	}
+	off := n.Args[1]
+	disp := int64(0) // from the address in R12 to the bytes to load
+	switch {
+	case n.Op == "v128_load_rng":
+		// The window [address+rlo, address+rlo+span) covers the loads of a
+		// group, this one included.
+		rlo, span := n.Args[2], n.Args[3]
+		if rlo.Kind != simdfuse.ArgConst || span.Kind != simdfuse.ArgConst {
 			return fmt.Errorf("fused load %s: non-constant rng window (walker contract violated)", n.Op)
 		}
-		// A non-negative rlo cannot make start negative (the base is
-		// ≥ 0 either as a u32 or under the 2^48 memory64 cap), so the
-		// sign trap is emitted only for a negative rlo.
-		undo := int64(uint32(spanC))
-		if rloC != 0 {
-			fmt.Fprintf(b, "\tADDQ $%d, R12\n", int64(rloC))
-			undo += int64(rloC)
-		}
-		if rloC < 0 {
+		end := int64(uint32(span.Const))
+		disp = -(int64(rlo.Const) + end)
+		if rlo.Const < 0 {
+			// A start below 0 stays out of memory in all the window.
+			fmt.Fprintf(b, "\tADDQ $%d, R12\n", rlo.Const)
 			fmt.Fprintf(b, "\tJS %s\n", x64SimdMemTrapLabel)
+			x64AddConst(b, end)
+		} else {
+			x64AddConst(b, int64(rlo.Const)+end)
+			x64TrapOnCarry(b, addr64)
 		}
-		fmt.Fprintf(b, "\tADDQ $%d, R12\n", int64(uint32(spanC)))
 		x64MemSizeCheck(b, offs)
-		fmt.Fprintf(b, "\tSUBQ $%d, R12\n", undo)
-		if d, ok := x64DeferOff(n.Args[1]); ok {
-			fmt.Fprintf(b, "\tVMOVDQU %s(%s)(R12*1), X%d\n", d, x64MemBase(b, offs), dst)
-			return addOffErr
-		}
-		addOff(1)
+	case !covered:
+		x64FusedEnd(b, off, size, scalarReg, offs, addr64)
+		disp, off = -size, simdfuse.Arg{Kind: simdfuse.ArgConst}
 	}
-	fmt.Fprintf(b, "\tVMOVDQU (%s)(R12*1), X%d\n", x64MemBase(b, offs), dst)
-	return addOffErr
-}
-
-// x64DeferOff reports whether a memarg offset can ride the load's
-// displacement instead of an ADDQ: a small constant (disp32 is
-// sign-extended, so it must fit in 31 bits). Callers may fold it only
-// when no bounds check consumes the summed address afterwards — the
-// unchecked and range-pre-checked load forms.
-func x64DeferOff(a simdfuse.Arg) (string, bool) {
-	if a.Kind != simdfuse.ArgConst {
-		return "", false
-	}
-	c := int64(uint32(a.Const))
-	if c == 0 {
-		return "", true
-	}
-	if c >= 1<<31 {
-		return "", false
-	}
-	return fmt.Sprintf("%d", c), true
-}
-
-// x64FusedLaneAddr materializes a lane load's checked address:
-// R12 = u32 effective address bounds-checked against a 4-byte window,
-// AX = the memory base, ready for an indexed lane insert.
-// x64FusedEA64 materializes a memory64 member's checked effective
-// address into R12 (base pointer + memarg offset, then the ea+size
-// range check against memSize) and leaves the M base in AX. The
-// arithmetic and range check are identical to the wasm32 fused-store
-// path; the only difference is the full-width base load. No wrap guard
-// is needed — see a64FusedMemCheck's note (the arm64 twin).
-func x64FusedEA64(b *strings.Builder, n simdfuse.Node, scalarReg func(simdfuse.Arg) string, offs *ModuleOffsets, size int, addrReg string) (string, error) {
-	if addrReg != "" {
-		fmt.Fprintf(b, "\tMOVQ %s, R12\n", addrReg)
+	if d := disp + int64(uint32(off.Const)); off.Kind == simdfuse.ArgConst && d == int64(int32(d)) {
+		disp = d
 	} else {
-		switch a := n.Args[0]; a.Kind {
-		case simdfuse.ArgScalar:
-			fmt.Fprintf(b, "\tMOVQ %s, R12\n", scalarReg(a))
-		case simdfuse.ArgSum:
-			// base+const at full width (see x64FusedLoad's addr64 arm).
-			fmt.Fprintf(b, "\tMOVQ %s, R12\n", scalarReg(a))
-			if a.Const != 0 {
-				fmt.Fprintf(b, "\tADDQ $%d, R12\n", int64(a.Const))
-			}
-		default:
-			return "", fmt.Errorf("fused addr64 %s: folded base form", n.Op)
-		}
+		x64AddOff(b, off, scalarReg, addr64)
 	}
-	switch off := n.Args[1]; off.Kind {
-	case simdfuse.ArgConst:
-		if off.Const != 0 {
-			fmt.Fprintf(b, "\tADDQ $%d, R12\n", int64(off.Const))
-		}
-	case simdfuse.ArgScalar:
-		fmt.Fprintf(b, "\tMOVQ %s, AX\n", scalarReg(off))
-		b.WriteString("\tADDQ AX, R12\n")
-	default:
-		return "", fmt.Errorf("fused addr64 %s: bad offset form", n.Op)
+	base := x64MemBase(b, offs)
+	fmt.Fprintf(b, "\t%s %s(%s)(R12*1), X%d\n", mov, x64Disp(disp), base, dst)
+	switch n.Op {
+	case "v128_load32_splat", "v128_load32_splat_nc":
+		fmt.Fprintf(b, "\tVPSHUFD $0x00, X%d, X%d\n", dst, dst)
+	case "v128_load16x4_u", "v128_load16x4_u_nc":
+		fmt.Fprintf(b, "\tVPMOVZXWD X%d, X%d\n", dst, dst)
 	}
-	fmt.Fprintf(b, "\tADDQ $%d, R12\n", size)
-	x64MemSizeCheck(b, offs)
-	fmt.Fprintf(b, "\tSUBQ $%d, R12\n", size)
-	return x64MemBase(b, offs), nil
-}
-
-func x64FusedLaneAddr(b *strings.Builder, n simdfuse.Node, scalarReg func(simdfuse.Arg) string, offs *ModuleOffsets, addr64 bool, addrReg string) (string, error) {
-	if addr64 {
-		return x64FusedEA64(b, n, scalarReg, offs, 4, addrReg)
-	}
-	if addrReg != "" {
-		// Chain-computed address (see x64FusedLoad).
-		fmt.Fprintf(b, "\tMOVL %s, R12\n", addrReg)
-	} else {
-		switch a := n.Args[0]; a.Kind {
-		case simdfuse.ArgConst:
-			fmt.Fprintf(b, "\tMOVQ $%d, R12\n", int64(uint32(a.Const)))
-		case simdfuse.ArgSum:
-			fmt.Fprintf(b, "\tMOVL %s, R12\n", scalarReg(a))
-			if a.Const != 0 {
-				fmt.Fprintf(b, "\tADDL $%d, R12\n", a.Const)
-			}
-		default:
-			fmt.Fprintf(b, "\tMOVL %s, R12\n", scalarReg(a))
-		}
-	}
-	if off := n.Args[1]; off.Kind == simdfuse.ArgConst {
-		if off.Const != 0 {
-			fmt.Fprintf(b, "\tADDQ $%d, R12\n", int64(uint32(off.Const)))
-		}
-	} else {
-		fmt.Fprintf(b, "\tMOVL %s, AX\n", scalarReg(n.Args[1]))
-		b.WriteString("\tADDQ AX, R12\n")
-	}
-	b.WriteString("\tADDQ $4, R12\n")
-	x64MemSizeCheck(b, offs)
-	b.WriteString("\tSUBQ $4, R12\n")
-	return x64MemBase(b, offs), nil
+	return nil
 }
 
 // x64FusedStore emits one member store: checked address in R12, value
 // from X0/pool/a pair build into X1 (dead between node bodies), then
-// the indexed MOVOU store.
+// the indexed store, with the f16 conversion chain before it.
 func x64FusedStore(b *strings.Builder, n simdfuse.Node, scalarReg func(simdfuse.Arg) string,
 	pairRegs func(simdfuse.Arg) (string, string), offs *ModuleOffsets, pool *ConstPool, addr64 bool, src int, addrReg string) error {
 	if len(n.Args) != 3 {
 		return fmt.Errorf("fused store: %d args, want 3", len(n.Args))
 	}
-	if addr64 {
-		span := 16
-		if n.Op == "v128_f16x4_cvt_store" {
-			span = 8
-		}
-		if _, eerr := x64FusedEA64(b, n, scalarReg, offs, span, addrReg); eerr != nil {
-			return eerr
-		}
-		return x64FusedStoreTail(b, n, pairRegs, offs, pool, src)
+	if err := x64FusedAddr(b, n, scalarReg, addr64, addrReg); err != nil {
+		return err
 	}
-	if addrReg != "" {
-		// Chain-computed address (see x64FusedLoad).
-		fmt.Fprintf(b, "\tMOVL %s, R12\n", addrReg)
-	} else {
-		switch a := n.Args[0]; a.Kind {
-		case simdfuse.ArgConst:
-			fmt.Fprintf(b, "\tMOVQ $%d, R12\n", int64(uint32(a.Const)))
-		case simdfuse.ArgSum:
-			fmt.Fprintf(b, "\tMOVL %s, R12\n", scalarReg(a))
-			if a.Const != 0 {
-				fmt.Fprintf(b, "\tADDL $%d, R12\n", a.Const)
-			}
-		default:
-			fmt.Fprintf(b, "\tMOVL %s, R12\n", scalarReg(a))
-		}
-	}
-	if off := n.Args[1]; off.Kind == simdfuse.ArgConst {
-		if off.Const != 0 {
-			fmt.Fprintf(b, "\tADDQ $%d, R12\n", int64(uint32(off.Const)))
-		}
-	} else {
-		fmt.Fprintf(b, "\tMOVL %s, AX\n", scalarReg(n.Args[1]))
-		b.WriteString("\tADDQ AX, R12\n")
-	}
-	span := 16
+	size := int64(16)
 	if n.Op == "v128_f16x4_cvt_store" {
-		span = 8
+		size = 8
 	}
-	fmt.Fprintf(b, "\tADDQ $%d, R12\n", span)
-	x64MemSizeCheck(b, offs)
-	fmt.Fprintf(b, "\tSUBQ $%d, R12\n", span)
-	return x64FusedStoreTail(b, n, pairRegs, offs, pool, src)
-}
-
-// x64FusedStoreTail stages the store's v128 value and performs the
-// store proper (the f16 conversion chain included); the caller has
-// already materialized the checked effective address in R12. Shared by
-// the wasm32 and memory64 address paths.
-func x64FusedStoreTail(b *strings.Builder, n simdfuse.Node,
-	pairRegs func(simdfuse.Arg) (string, string), offs *ModuleOffsets, pool *ConstPool, src int) error {
+	x64FusedEnd(b, n.Args[1], size, scalarReg, offs, addr64)
 	if src < 0 {
 		lo, hi := pairRegs(n.Args[2])
 		fmt.Fprintf(b, "\tMOVQ %s, X1\n", lo)
@@ -1294,10 +1127,10 @@ func x64FusedStoreTail(b *strings.Builder, n simdfuse.Node,
 		b.WriteString("\tPANDN X3, X1\n")
 		b.WriteString("\tPOR X1, X2\n")
 		b.WriteString("\tPACKUSDW X2, X2\n")
-		fmt.Fprintf(b, "\tMOVQ X2, (%s)(R12*1)\n", x64MemBase(b, offs))
+		fmt.Fprintf(b, "\tMOVQ X2, -%d(%s)(R12*1)\n", size, x64MemBase(b, offs))
 		return nil
 	}
-	fmt.Fprintf(b, "\tMOVOU X%d, (%s)(R12*1)\n", src, x64MemBase(b, offs))
+	fmt.Fprintf(b, "\tMOVOU X%d, -%d(%s)(R12*1)\n", src, size, x64MemBase(b, offs))
 	return nil
 }
 
@@ -1323,9 +1156,9 @@ func x64SpliceLoop(b *strings.Builder, loop *simdfuse.Loop, pool *ConstPool, off
 	// iteration count is computable at entry, ONE check of
 	//   maxAddress = base + end + (iters-1)*delta
 	// against memSize covers every iteration's accesses and the loads
-	// inside the loop drop to single indexed instructions. Trapping at
-	// the loop head instead of the precise access is the same
-	// relaxation the windowed range check already makes. memory64
+	// inside the loop drop to single indexed instructions. It traps if
+	// and only if a load of the loop would, but before the stores of
+	// earlier iterations (docs/cli.md says so of -fuse-loops). memory64
 	// trees only (all address terms add at full width there). Two loop
 	// forms qualify: the pretest power-of-two-step loop (iters =
 	// counter>>log2(Dec)) and the do-while floor loop with a unit step
@@ -1391,32 +1224,13 @@ func x64SpliceLoop(b *strings.Builder, loop *simdfuse.Loop, pool *ConstPool, off
 			}
 			return nil, 0, false
 		}
-		// emitIters leaves (iters-1) in R12. Form 1 branches to after
-		// the check when the loop runs zero times; form 2 always runs
-		// at least once and clamps (counter - thresh - 1) at zero.
-		ctrMov := "MOVL"
-		if loop.CounterWide {
-			ctrMov = "MOVQ"
+		// The loads of one sum of arguments share a check: of the
+		// bytes from the lowest address operand to the highest end.
+		type window struct {
+			terms         []int
+			lo, hi, delta int64
 		}
-		emitIters := func(lbl string) (post string) {
-			fmt.Fprintf(b, "\t%s %s, R12\n", ctrMov, ctrReg)
-			if hoistForm == 1 {
-				if sh > 0 {
-					fmt.Fprintf(b, "\tSHRQ $%d, R12\n", sh)
-				}
-				b.WriteString("\tTESTQ R12, R12\n")
-				fmt.Fprintf(b, "\tJZ %s\n", lbl)
-				b.WriteString("\tSUBQ $1, R12\n")
-				return lbl
-			}
-			fmt.Fprintf(b, "\tSUBQ $%d, R12\n", int64(loop.ExitThresh)+1)
-			fmt.Fprintf(b, "\tJGE %s\n", lbl)
-			b.WriteString("\tXORL R12, R12\n")
-			fmt.Fprintf(b, "%s:\n", lbl)
-			return ""
-		}
-		checkedSpans := map[string]bool{}
-		rewrote := false
+		var windows []*window
 		for i := range nodes {
 			n := &nodes[i]
 			var width int64
@@ -1438,9 +1252,10 @@ func x64SpliceLoop(b *strings.Builder, loop *simdfuse.Loop, pool *ConstPool, off
 				continue
 			}
 			terms, base, aok := resolveAffine(n.Args[0], 0)
-			if !aok {
+			if !aok || len(terms) == 0 {
 				continue
 			}
+			slices.Sort(terms)
 			var d int64
 			bad := false
 			for _, tm := range terms {
@@ -1466,28 +1281,67 @@ func x64SpliceLoop(b *strings.Builder, loop *simdfuse.Loop, pool *ConstPool, off
 				}
 				end = base + int64(off.Const) + width
 			}
-			key := fmt.Sprintf("%v/%d/%d", terms, end, d)
-			if !checkedSpans[key] {
-				checkedSpans[key] = true
-				post := emitIters(fmt.Sprintf("gcasmfxh%s_%d", site, i))
-				if d != 0 {
-					fmt.Fprintf(b, "\tIMUL3Q $%d, R12, R12\n", d)
-				}
-				for _, tm := range terms {
-					fmt.Fprintf(b, "\tADDQ %s, R12\n", x64FusedArgRegs[1+tm])
-				}
-				fmt.Fprintf(b, "\tADDQ $%d, R12\n", end)
-				x64MemSizeCheck(b, offs)
-				if post != "" {
-					fmt.Fprintf(b, "%s:\n", post)
-				}
-				hoistedTrap = true
+			wi := slices.IndexFunc(windows, func(w *window) bool { return slices.Equal(w.terms, terms) })
+			if wi < 0 {
+				wi = len(windows)
+				windows = append(windows, &window{terms, base, end, d})
 			}
+			w := windows[wi]
+			w.lo, w.hi = min(w.lo, base), max(w.hi, end)
 			n.Op = ncOp
 			n.Args = n.Args[:2]
-			rewrote = true
 		}
-		if rewrote {
+		if len(windows) > 0 {
+			hoistedTrap = true
+			label := "gcasmfxh" + site
+			cmp, mov, lea, sub := "CMPL", "MOVL", "LEAL", "SUBL"
+			if loop.CounterWide {
+				cmp, mov, lea, sub = "CMPQ", "MOVQ", "LEAQ", "SUBQ"
+			}
+			if hoistForm == 1 {
+				fmt.Fprintf(b, "\t%s %s, $%d\n", cmp, ctrReg, loop.Dec)
+				fmt.Fprintf(b, "\tJCS %s\n", label) // no iteration
+			}
+			for i, w := range windows {
+				// The first address wraps as the guest computes it. From
+				// there on, passing 2^64 means passing the end of memory.
+				fmt.Fprintf(b, "\tMOVQ %s, R12\n", x64FusedArgRegs[1+w.terms[0]])
+				for _, tm := range w.terms[1:] {
+					fmt.Fprintf(b, "\tADDQ %s, R12\n", x64FusedArgRegs[1+tm])
+				}
+				x64AddConst(b, w.lo)
+				if w.delta != 0 {
+					// Add delta for each iteration but the first. If the
+					// number of them is 2^63 or more, IMUL3Q takes it as
+					// negative, and the sum carries or is past all memory.
+					if hoistForm == 1 {
+						fmt.Fprintf(b, "\t%s %s, AX\n", mov, ctrReg)
+						if sh > 0 {
+							fmt.Fprintf(b, "\tSHRQ $%d, AX\n", sh)
+						}
+						b.WriteString("\tSUBQ $1, AX\n")
+					} else {
+						// As far as the counter after the first iteration
+						// is above the floor.
+						fmt.Fprintf(b, "\t%s -1(%s), AX\n", lea, ctrReg)
+						fmt.Fprintf(b, "\t%s $%d, AX\n", sub, loop.ExitThresh)
+						fmt.Fprintf(b, "\tJLT %s_%d\n", label, i)
+					}
+					fmt.Fprintf(b, "\tIMUL3Q $%d, AX, AX\n", w.delta)
+					x64TrapOnCarry(b, true)
+					b.WriteString("\tADDQ AX, R12\n")
+					x64TrapOnCarry(b, true)
+					if hoistForm != 1 {
+						fmt.Fprintf(b, "%s_%d:\n", label, i)
+					}
+				}
+				x64AddConst(b, w.hi-w.lo)
+				x64TrapOnCarry(b, true)
+				x64MemSizeCheck(b, offs)
+			}
+			if hoistForm == 1 {
+				fmt.Fprintf(b, "%s:\n", label)
+			}
 			nt := *tree
 			nt.Nodes = nodes
 			tree = &nt

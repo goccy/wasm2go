@@ -11,7 +11,12 @@
 // the hosts of helpers/linearmem_guard.go.
 package asmhost
 
-import "github.com/goccy/wasm2go/internal/wasm"
+import (
+	"path"
+	"strings"
+
+	"github.com/goccy/wasm2go/internal/wasm"
+)
 
 // reservedOS is the constraint of helpers/linearmem_guard.go.
 const reservedOS = "linux || darwin"
@@ -32,4 +37,40 @@ func GoConstraint(m *wasm.Module) string {
 		return "!(" + reservedOS + ") || !arm64 && !amd64"
 	}
 	return "!arm64 && !amd64"
+}
+
+// An assembly file is written as two files: name.s, which holds the build
+// constraint and the includes and then includes name.h, and name.h, which
+// holds everything else (the macros, the functions, the data). The
+// assembler reads both as one text. The tools that lint assembly from the
+// text of the .s files (go vet's asmdecl and framepointer, and the linters
+// built on them) do not follow an #include, so they find nothing to report
+// in assembly that is generated and not theirs to judge.
+
+// BodyFile returns the name of the file that holds the body of the
+// assembly file name: x.s gives x.h.
+func BodyFile(name string) string {
+	return strings.TrimSuffix(name, ".s") + ".h"
+}
+
+// Stub returns the text of the assembly file name: head, then the
+// #include of its body's file.
+func Stub(name, head string) string {
+	return head + "#include \"" + path.Base(BodyFile(name)) + "\"\n"
+}
+
+// SplitHead splits the text of a whole assembly file into its head (the
+// leading lines that are empty, comments or includes) and its body, for a
+// file that is written as it is read from a source file.
+func SplitHead(src string) (head, body string) {
+	end := 0
+	for rest := src; rest != ""; {
+		line, after, _ := strings.Cut(rest, "\n")
+		if t := strings.TrimSpace(line); t != "" && !strings.HasPrefix(t, "//") && !strings.HasPrefix(t, "#include") {
+			break
+		}
+		end = len(src) - len(after)
+		rest = after
+	}
+	return src[:end], src[end:]
 }

@@ -20,7 +20,7 @@ func TestCaptureAmd64AtV1(t *testing.T) {
 		t.Setenv("GOAMD64", level)
 		asm := map[string]string{}
 		for name, data := range macroBundleTree(t, "cg_numerics", "github.com/gentest/pkg", 64) {
-			if filepath.Base(name) == "amd64.s" {
+			if filepath.Base(name) == "amd64.h" {
 				asm[name] = string(data)
 			}
 		}

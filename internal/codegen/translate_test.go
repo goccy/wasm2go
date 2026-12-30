@@ -83,6 +83,40 @@ func TestTranslateMinimal(t *testing.T) {
 	}
 }
 
+// buildInParallel is called by a test once it has translated what it needs
+// and starts to build it: the test goes on in parallel with the others, and
+// after those that change the state of the process. With -short it is
+// skipped: the program it runs is a process of its own, so running it under
+// this process's race detector (`make test-race`) tests nothing more.
+func buildInParallel(t *testing.T) {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("builds the generated Go")
+	}
+	t.Parallel()
+}
+
+// requireOutput translates mod, runs mainSrc as the main package of its
+// program and requires the lines want of it.
+func requireOutput(t *testing.T, mod *wasm.Module, mainSrc string, want []string) {
+	t.Helper()
+	var buf bytes.Buffer
+	res, err := codegen.Translate(&buf, mod, codegen.Options{Package: "pkg", OutputImportPath: "gentest/pkg"})
+	if err != nil {
+		t.Fatalf("translate: %v", err)
+	}
+	out := strings.TrimSpace(runGoSnippet(t, buf.String(), mainSrc, res.Sidecars, filesWithAux(res)))
+	got := strings.Split(out, "\n")
+	if len(got) != len(want) {
+		t.Fatalf("got %d lines, want %d\n%s", len(got), len(want), out)
+	}
+	for i := range want {
+		if strings.TrimSpace(got[i]) != want[i] {
+			t.Errorf("line %d: got %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
 // runGoSnippet writes pkg under a temp module dir, then compiles+runs main.go
 // next to it. Returns combined stdout/stderr.
 func runGoSnippet(t *testing.T, generated string, mainSrc string, sidecars ...map[string][]byte) string {
@@ -116,6 +150,7 @@ func stripPureGuard(name string, data []byte) []byte {
 // through //go:embed.
 func runGoSnippetWithAux(t *testing.T, generated, mainSrc string, sidecars []map[string][]byte, auxFiles map[string][]byte) string {
 	t.Helper()
+	buildInParallel(t)
 	dir := t.TempDir()
 	gomod := "module gentest\n\ngo 1.25.0\n"
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(gomod), 0644); err != nil {

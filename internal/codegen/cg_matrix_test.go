@@ -19,9 +19,14 @@ import (
 	"github.com/tetratelabs/wazero"
 )
 
-// readFixture compiles testdata/<name>.wat and parses the result.
+// readFixture compiles testdata/<name>.wat and parses the result, for a test
+// that translates it. With -short that test is skipped: `make test-race`
+// has a run of its own for translations made at the same time.
 func readFixture(t *testing.T, name string) *wasm.Module {
 	t.Helper()
+	if testing.Short() {
+		t.Skip("translates a module")
+	}
 	bin := testfixture.Wasm(t, name)
 	mod, err := wasm.Parse(bytes.NewReader(bin))
 	if err != nil {
@@ -35,6 +40,7 @@ func readFixture(t *testing.T, name string) *wasm.Module {
 // to the package source.
 func assertSingleFileCompiles(t *testing.T, src string, sidecars map[string][]byte, auxFiles ...map[string][]byte) {
 	t.Helper()
+	buildInParallel(t)
 	fset := token.NewFileSet()
 	if _, err := parser.ParseFile(fset, "gen.go", src, parser.ParseComments); err != nil {
 		t.Fatalf("generated source is not valid Go: %v\n%s", err, src)
@@ -116,13 +122,9 @@ func TestMatrixSingleFile(t *testing.T) {
 		opts codegen.Options
 	}
 	variants := []variant{
-		{"legacy", codegen.Options{Package: "pkg", OutputImportPath: "gentest/pkg"}},
-		{"ssa", codegen.Options{Package: "pkg", OutputImportPath: "gentest/pkg"}},
+		{"default", codegen.Options{Package: "pkg", OutputImportPath: "gentest/pkg"}},
 		{"perexport", codegen.Options{Package: "pkg", OutputImportPath: "gentest/pkg", BulkExportPrefix: "w_"}},
 		{"keepdead", codegen.Options{Package: "pkg", OutputImportPath: "gentest/pkg", KeepDeadFuncs: true}},
-		{"sidecar", codegen.Options{Package: "pkg", OutputImportPath: "gentest/pkg"}},
-		{"ssa+keepdead", codegen.Options{Package: "pkg", OutputImportPath: "gentest/pkg", KeepDeadFuncs: true}},
-		{"perexport+sidecar", codegen.Options{Package: "pkg", OutputImportPath: "gentest/pkg", BulkExportPrefix: "w_"}},
 	}
 	for _, fx := range allFixtures {
 		fx := fx
@@ -219,18 +221,14 @@ func main() {
 	}
 }
 
-// translateMultiToDir writes a MultiPackage / LinknameSplit translation into
-// a fresh module dir and runs `go build ./...`. baseImport must match the
-// directory the generated packages are placed under.
-func translateMultiToDir(t *testing.T, mod *wasm.Module, opts codegen.Options, baseImport, subdir string) {
+// buildMulti writes the translation of mod into several packages into a
+// fresh module dir and runs `go build ./...`. packageBytes is that of
+// translateMulti.
+func buildMulti(t *testing.T, mod *wasm.Module, packageBytes int) codegen.Result {
 	t.Helper()
-	res, err := codegen.Translate(nil, mod, opts)
-	if err != nil {
-		t.Fatalf("translate (multi): %v", err)
-	}
-	if len(res.Files) == 0 {
-		t.Fatalf("multi-package translation produced no files")
-	}
+	const subdir = "wmod"
+	res := translateMulti(t, mod, packageBytes, codegen.Options{Package: subdir, OutputImportPath: "gentest/" + subdir})
+	buildInParallel(t)
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module gentest\n\ngo 1.25.0\n"), 0644); err != nil {
 		t.Fatal(err)
@@ -248,7 +246,7 @@ func translateMultiToDir(t *testing.T, mod *wasm.Module, opts codegen.Options, b
 		if err := os.WriteFile(p, stripPureGuard(p, res.Files[rel]), 0644); err != nil {
 			t.Fatal(err)
 		}
-		if strings.HasSuffix(rel, ".s") {
+		if strings.HasSuffix(rel, ".s") || strings.HasSuffix(rel, ".h") {
 			continue
 		}
 		fset := token.NewFileSet()
@@ -266,36 +264,46 @@ func translateMultiToDir(t *testing.T, mod *wasm.Module, opts codegen.Options, b
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build of multi-package output failed: %v\n%s", err, out)
 	}
+	return res
 }
 
-// TestMatrixMultiPackage drives the auto-derived multi-package
-// linkname-split layout across several fixtures with the test-only
-// threshold knob set to a tiny chunk budget so the partitioner emits
-// multiple chunk packages, and asserts each output compiles.
-func TestMatrixMultiPackage(t *testing.T) {
-	// chunk=0 forces every function into its own chunk (any positive
-	// total exceeds the 0 threshold), which is the strongest exercise
-	// of cross-chunk linkname forwards.
-	cases := []struct {
-		fx    string
-		chunk int
-	}{
-		{"cg_manyfuncs.wasm", 0},
-		{"control.wasm", 0},
-		{"arith.wasm", 0},
-		{"vtable_dispatch.wasm", 0},
-		{"cg_numerics.wasm", 0},
-		{"recursive_init.wasm", 0},
+// translateMulti translates mod into the multi-package linkname-split
+// layout, with at most packageBytes bytes of function bodies in a chunk
+// package; 0 stands for the size used by default, which makes one chunk of
+// every fixture.
+func translateMulti(t *testing.T, mod *wasm.Module, packageBytes int, opts codegen.Options) codegen.Result {
+	t.Helper()
+	defer codegen.SetMultiPackageThreshold(packageBytes)()
+	res, err := codegen.Translate(nil, mod, opts)
+	if err != nil {
+		t.Fatalf("translate (multi): %v", err)
 	}
-	for _, c := range cases {
-		c := c
-		t.Run("multi/"+c.fx, func(t *testing.T) {
-			restore := codegen.SetMultiPackageThreshold(c.chunk)
-			defer restore()
-			mod := readFixture(t, c.fx)
-			translateMultiToDir(t, mod, codegen.Options{
-				Package: "wmod", OutputImportPath: "gentest/wmod",
-			}, "gentest/wmod", "wmod")
+	if _, ok := res.Files["base/base.go"]; !ok {
+		t.Fatalf("output is not multi-package: %v", res.Files)
+	}
+	return res
+}
+
+// TestMatrixMultiPackage drives the multi-package layout across several
+// fixtures and asserts each output has its main file and a chunk package,
+// and compiles.
+func TestMatrixMultiPackage(t *testing.T) {
+	for _, fx := range []string{
+		"cg_manyfuncs.wasm", "control.wasm", "arith.wasm", "vtable_dispatch.wasm", "cg_numerics.wasm", "recursive_init.wasm",
+		"wexports.wasm", "cg_wasi.wasm", "cg_indirect.wasm", "wasip1_mem64_imports.wat",
+	} {
+		t.Run("multi/"+fx, func(t *testing.T) {
+			res := buildMulti(t, readFixture(t, fx), 0)
+			if _, ok := res.Files["wmod.go"]; !ok {
+				t.Errorf("missing wmod.go main file in multi-file output")
+			}
+			chunk := false
+			for name := range res.Files {
+				chunk = chunk || strings.HasPrefix(name, "p0/")
+			}
+			if !chunk {
+				t.Errorf("expected at least one p<N>/ chunk file in output")
+			}
 		})
 	}
 }
@@ -304,40 +312,12 @@ func TestMatrixMultiPackage(t *testing.T) {
 // on: data segments must be written as sidecar files referenced by the main
 // package via //go:embed.
 func TestMultiPackageDataSidecar(t *testing.T) {
-	restore := codegen.SetMultiPackageThreshold(64)
-	defer restore()
-	mod := readFixture(t, "memory.wasm")
-	res, err := codegen.Translate(nil, mod, codegen.Options{
-		Package: "wmod", OutputImportPath: "gentest/wmod",
-	})
-	if err != nil {
-		t.Fatalf("translate: %v", err)
-	}
+	res := buildMulti(t, readFixture(t, "memory.wasm"), 64)
 	if len(res.Sidecars) == 0 {
 		t.Fatalf("expected data sidecar files in multi-package mode")
 	}
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module gentest\n\ngo 1.25.0\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	for rel, data := range res.Files {
-		p := filepath.Join(dir, "wmod", rel)
-		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(p, stripPureGuard(p, data), 0644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for name, data := range res.Sidecars {
-		if err := os.WriteFile(filepath.Join(dir, "wmod", name), stripPureGuard(name, data), 0644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	cmd := exec.Command("go", "build", "./...")
-	cmd.Dir = dir
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("multi-package + sidecar build failed: %v\n%s", err, out)
+	if _, ok := res.Files["p1/p1.go"]; !ok {
+		t.Errorf("expected at least two chunk packages")
 	}
 }
 
@@ -505,21 +485,5 @@ func TestNumericsRuntime(t *testing.T) {
 	}
 	mainSB.WriteString("}\n")
 
-	for _, useSSA := range []bool{false, true} {
-		var buf bytes.Buffer
-		res, err := codegen.Translate(&buf, mod, codegen.Options{Package: "pkg", OutputImportPath: "gentest/pkg"})
-		if err != nil {
-			t.Fatalf("translate (UseSSA=%v): %v", useSSA, err)
-		}
-		out := strings.TrimSpace(runGoSnippet(t, buf.String(), mainSB.String(), res.Sidecars, filesWithAux(res)))
-		gotLines := strings.Split(out, "\n")
-		if len(gotLines) != len(want) {
-			t.Fatalf("UseSSA=%v: got %d lines want %d\n%s", useSSA, len(gotLines), len(want), out)
-		}
-		for i := range want {
-			if strings.TrimSpace(gotLines[i]) != want[i] {
-				t.Errorf("UseSSA=%v: line %d got %q want %q", useSSA, i, gotLines[i], want[i])
-			}
-		}
-	}
+	requireOutput(t, mod, mainSB.String(), want)
 }

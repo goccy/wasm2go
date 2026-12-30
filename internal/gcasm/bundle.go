@@ -213,7 +213,11 @@ func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importP
 		if len(ft.Results) > 1 {
 			return true
 		}
+		// A v128 is passed and returned on the stack.
 		params, _, hasRes, res := fnKinds(idx)
+		if res == ArgV128 {
+			return true
+		}
 		args, _, err := AssignABIInternal(params, hasRes, res)
 		if err != nil {
 			return true
@@ -322,8 +326,7 @@ func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importP
 	// fills every itab slot with runtime.unreachableMethod. Method
 	// EXPRESSIONS pin the names. Emitted next to each file that
 	// declares a *Imports interface.
-	ifaceRe := regexp.MustCompile(`(?ms)^type (\w+Imports) interface \{\n(.*?)^\}`)
-	methRe := regexp.MustCompile(`(?m)^\t(\w+)\(([^)]*)\)`)
+	ifaceRe := regexp.MustCompile(`(?ms)^type (\S+Imports) (interface \{\n.*?^\})`)
 	keepByDir := map[string][]string{}
 	for name, data := range pure {
 		if !strings.HasSuffix(name, ".go") {
@@ -334,24 +337,27 @@ func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importP
 			d = ""
 		}
 		for _, im := range ifaceRe.FindAllStringSubmatch(string(data), -1) {
-			decl := fmt.Sprintf("(%s)(nil)", im[1])
-			for _, mm := range methRe.FindAllStringSubmatch(im[2], -1) {
-				nargs := 0
-				if strings.TrimSpace(mm[2]) != "" {
-					nargs = strings.Count(mm[2], ",") + 1
-				}
-				args := make([]string, nargs)
-				for i := range args {
-					// Every import parameter is m/int32/int64 —
-					// untyped 0 (or nil for *Module) converts.
-					if i == 0 {
-						args[i] = "nil"
-					} else {
-						args[i] = "0"
+			iface, err := parser.ParseExpr(im[2])
+			if err != nil {
+				return nil, nil, fmt.Errorf("gcasm bundle: interface %s: %w", im[1], err)
+			}
+			for _, method := range iface.(*ast.InterfaceType).Methods.List {
+				var args []string
+				for _, param := range method.Type.(*ast.FuncType).Params.List {
+					// The module, a v128, or a number, to which 0 converts.
+					arg := "0"
+					switch kind, ok := exprKind(param.Type); {
+					case ok && kind == ArgPtr:
+						arg = "nil"
+					case ok && kind == ArgV128:
+						arg = goTypeName(kind) + "{}"
+					}
+					for range max(len(param.Names), 1) {
+						args = append(args, arg)
 					}
 				}
 				keepByDir[d] = append(keepByDir[d],
-					fmt.Sprintf("%s.%s(%s)", decl, mm[1], strings.Join(args, ", ")))
+					fmt.Sprintf("(%s)(nil).%s(%s)", im[1], method.Names[0].Name, strings.Join(args, ", ")))
 			}
 		}
 	}
@@ -397,7 +403,7 @@ func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importP
 			continue
 		}
 		switch {
-		case strings.HasSuffix(name, ".s"):
+		case strings.HasSuffix(name, ".s"), strings.HasSuffix(name, ".h"):
 			out[name] = nil // delete
 		case strings.HasPrefix(string(data), "//go:build "):
 			line := string(data)
@@ -431,6 +437,8 @@ func wasmKind(v wasm.ValType) ArgKind {
 		return ArgF32
 	case wasm.ValF64:
 		return ArgF64
+	case wasm.ValV128:
+		return ArgV128
 	default:
 		return ArgI32
 	}
@@ -439,10 +447,10 @@ func wasmKind(v wasm.ValType) ArgKind {
 // abi0ArgBytes is the ABI0 stack-argument byte count of a wasm
 // signature carried behind the module pointer: m at +0, then each
 // parameter at its natural size and alignment (4 for i32/f32, 8 for
-// i64/f64), then — when there is a result — the result section at the
-// next pointer-aligned offset. This is the "-N" the TEXT directive of
-// the fn's own asm body carries, which the gc toolchain checks against
-// the Go declaration.
+// i64/f64 and each half of a v128), then — when there is a result — the
+// result section at the next pointer-aligned offset. This is the "-N"
+// the TEXT directive of the fn's own asm body carries, which the gc
+// toolchain checks against the Go declaration.
 func abi0ArgBytes(ft wasm.FuncType) int {
 	off := 8
 	add := func(v wasm.ValType) {
@@ -452,6 +460,9 @@ func abi0ArgBytes(ft wasm.FuncType) int {
 		}
 		off = (off + sz - 1) &^ (sz - 1)
 		off += sz
+		if v == wasm.ValV128 {
+			off += sz
+		}
 	}
 	for _, p := range ft.Params {
 		add(p)
@@ -1215,7 +1226,7 @@ func buildPkg(
 			asmB.WriteString("\tJMP ·" + n + "(SB)\n")
 		}
 		asmB.WriteString("\n")
-		decls = append(decls, declPart{key: "gcasmABI0Keep", text: "\n// gcasmABI0Keep is an assembly-only anchor (see the .s file).\nfunc gcasmABI0Keep()\n\nvar _ = gcasmABI0Keep\n"})
+		decls = append(decls, declPart{key: "gcasmABI0Keep", text: "\n// gcasmABI0Keep is an assembly-only anchor (see the assembly).\nfunc gcasmABI0Keep()\n\nvar _ = gcasmABI0Keep\n"})
 	}
 
 	// Fallback bodies (extracted early: their Go-level FnN references
@@ -1504,11 +1515,21 @@ func buildPkg(
 	// name (Go 1.4+ only auto-tags files with a non-empty prefix).
 	// This is exactly the header the own-asm backend emitted, and
 	// matches the plain `//go:build <arch>` tag on the decls and
-	// keepalive files below. The macros follow the includes.
+	// keepalive files below. The file's body, with the macros before
+	// the text that uses them, goes into the file it includes (see
+	// asmhost.Stub).
 	constraint := asmhost.AsmConstraint(mod, arch.name)
-	head := "//go:build " + constraint + "\n\n#include \"textflag.h\"\n#include \"funcdata.h\"\n\n" + macros.defines()
-	files := map[string][]byte{
-		prefix + arch.name + ".s": []byte(compactAsm(head + asmB.String())),
+	// The text is compacted first: that names the instructions it
+	// repeats by macros, which the header then defines with the others.
+	text := compactAsm(asmB.String(), macros)
+	head := "//go:build " + constraint + "\n\n#include \"textflag.h\"\n#include \"funcdata.h\"\n"
+	asmName := prefix + arch.name + ".s"
+	files := map[string][]byte{asmName: []byte(head)}
+	// A package without a body of its own has the head alone, and no
+	// file to include: a writer may leave an empty file out.
+	if body := macros.defines() + text; body != "" {
+		files[asmName] = []byte(asmhost.Stub(asmName, head))
+		files[asmhost.BodyFile(asmName)] = []byte(body)
 	}
 	pd := &pkgDecls{constraint: constraint, pkgName: pkgNameOf(rel, pure), parts: decls}
 	if multi && rel != "base" {
@@ -1724,66 +1745,105 @@ func crossChunkPullConflicts(pulled, spelled map[string]bool) []string {
 //     instruction that has a line of its own: a tenth of a large bundle's
 //     machine code. What goes is the line of an instruction within its
 //     function, in a traceback or a profile by line; the function and the
-//     address stay.
+//     address stay;
+//   - with each instruction the file repeats named by a macro, where
+//     that makes the file shorter (see instructionMacros). The macros are
+//     added to macros, for the file's header to define; a file without
+//     macros (nil) spells every instruction.
 //
-// A body is the lines after a TEXT line up to an empty one. An instruction
-// that go vet's asmdecl reads keeps a line of its own, since asmdecl takes
-// one instruction from a line: one that names an argument or result
-// (name+off(FP)), a RET, and one that writes the stack pointer. A body
-// that holds a comment, a preprocessor line or a continued line (assembly a
-// module's own project supplies may) keeps all its lines.
-func compactAsm(asm string) string {
+// A body is the lines after a TEXT line up to an empty one. A body that
+// holds a comment, a preprocessor line or a continued line (assembly a
+// module's own project supplies may) keeps all its lines as they are.
+//
+// Nothing here is written for go vet: the text is the body of an assembly
+// file, which vet's analyzers do not read (see asmhost.Stub).
+func compactAsm(asm string, macros asmMacros) string {
+	lines := strings.Split(asm, "\n")
+	// bodies[i] is the body whose TEXT line is lines[i]: the index after
+	// its last line, and whether its lines can be joined.
+	type body struct {
+		end      int
+		joinable bool
+	}
+	bodies := map[int]body{}
+	for i := 0; i < len(lines); i++ {
+		if !strings.HasPrefix(strings.TrimPrefix(lines[i], "\t"), "TEXT ") {
+			continue
+		}
+		// A block comment the TEXT line opens runs into the body.
+		bd := body{end: i + 1, joinable: !strings.Contains(lines[i], "/*")}
+		for ; bd.end < len(lines) && lines[bd.end] != ""; bd.end++ {
+			l := strings.TrimSpace(lines[bd.end])
+			if strings.HasPrefix(l, "TEXT ") {
+				break
+			}
+			if strings.HasPrefix(l, "#") || strings.Contains(l, "//") || strings.Contains(l, "/*") || strings.Contains(l, "*/") || strings.HasSuffix(l, "\\") {
+				bd.joinable = false
+			}
+		}
+		bodies[i] = bd
+		i = bd.end - 1
+	}
+	for i := range lines {
+		lines[i] = strings.TrimPrefix(lines[i], "\t")
+	}
+
+	var named map[string]string
+	if macros != nil {
+		count := map[string]int{}
+		for i, bd := range bodies {
+			for j := i + 1; bd.joinable && j < bd.end; j++ {
+				if macroNamesInstruction(lines[j]) {
+					count[lines[j]]++
+				}
+			}
+		}
+		// The names already in the file: its identifiers, and its symbol
+		// macros with the identifiers of their bodies.
+		taken := map[string]bool{}
+		for name, body := range macros {
+			taken[name] = true
+			asmIdentifiers(taken, body)
+		}
+		for _, line := range lines {
+			asmIdentifiers(taken, line)
+		}
+		named = instructionMacros(count, taken)
+		for instr, macro := range named {
+			macros[macro] = instr
+		}
+	}
+
 	var b strings.Builder
 	b.Grow(len(asm))
-	lines := strings.Split(asm, "\n")
 	for i := 0; i < len(lines); i++ {
-		line := strings.TrimPrefix(lines[i], "\t")
-		b.WriteString(line)
-		if !strings.HasPrefix(line, "TEXT ") {
+		b.WriteString(lines[i])
+		bd, ok := bodies[i]
+		if !ok {
 			if i < len(lines)-1 {
 				b.WriteByte('\n')
 			}
 			continue
 		}
 		b.WriteByte('\n')
-		end := i + 1
-		joinable := true
-		for ; end < len(lines) && lines[end] != ""; end++ {
-			l := strings.TrimSpace(lines[end])
-			if strings.HasPrefix(l, "TEXT ") {
-				break
-			}
-			if strings.HasPrefix(l, "#") || strings.Contains(l, "//") || strings.HasSuffix(l, "\\") {
-				joinable = false
-			}
+		sep := byte('\n')
+		if bd.joinable {
+			sep = ';'
 		}
-		// alone: the line before must end, and this one too.
-		prevAlone := true
-		for j := i + 1; j < end; j++ {
-			l := strings.TrimPrefix(lines[j], "\t")
-			alone := !joinable || asmdeclReads(l)
+		for j := i + 1; j < bd.end; j++ {
+			l := lines[j]
 			if j > i+1 {
-				if alone || prevAlone {
-					b.WriteByte('\n')
-				} else {
-					b.WriteByte(';')
-				}
+				b.WriteByte(sep)
+			}
+			if macro, ok := named[l]; ok && bd.joinable {
+				l = macro
 			}
 			b.WriteString(l)
-			prevAlone = alone
 		}
-		if end > i+1 {
+		if bd.end > i+1 {
 			b.WriteByte('\n')
 		}
-		i = end - 1
+		i = bd.end - 1
 	}
 	return b.String()
-}
-
-// asmdeclReads reports whether go vet's asmdecl analyzer reads the
-// instruction: it names an argument or a result, returns, or writes the
-// stack pointer (SP on amd64, RSP on arm64).
-func asmdeclReads(instr string) bool {
-	return strings.Contains(instr, "(FP)") || strings.HasPrefix(instr, "RET") ||
-		strings.HasSuffix(instr, ", SP") || strings.HasSuffix(instr, ", RSP")
 }

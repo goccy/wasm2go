@@ -2,6 +2,7 @@ package asmgen
 
 import (
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/goccy/wasm2go/internal/ssa"
@@ -668,6 +669,15 @@ func inlineableI32(v *ssa.Value) (int32, bool) {
 	return int32(v.AuxInt), true
 }
 
+// constAddr32 returns the address of an access to a 32-bit memory that is
+// known at generation time. The sum with the offset does not wrap: one past
+// 2^32 is outside every memory. pass.FoldMemAddend, whose offsets rely on a
+// wrap, leaves the accesses with a constant base alone.
+func constAddr32(access *ssa.Value) (uint64, bool) {
+	base, ok := inlineableI32(access.Args[0])
+	return uint64(uint32(base)) + uint64(access.AuxInt), ok
+}
+
 func inlineableI64(v *ssa.Value) (int64, bool) {
 	v = resolveCopy(v)
 	if v == nil || v.Op != ssa.OpConst64 {
@@ -976,10 +986,10 @@ func emitCmp64(b *strings.Builder, v *ssa.Value, plan *funcPlan, frame argFrame,
 // emitMemAddrAMD64 emits the effective-address computation shared by
 // emitLoad and emitStore and returns the operand string for the
 // access. BX must already hold m.M on entry; the returned operand is
-// either `disp(BX)` (constant base) or `(BX)(SI*1)` / `disp(BX)(SI*1)`
-// (dynamic base through SI). Keeping BX = m.M intact lets follow-on
-// accesses in the same straight-line span reuse the cached pointer
-// (dedupMemMReload strips the redundant preambles). SI is not in the
+// either `disp(BX)` (constant base below 2^31) or `(BX)(SI*1)` /
+// `disp(BX)(SI*1)` (any other base, through SI). Keeping BX = m.M
+// intact lets follow-on accesses in the same straight-line span reuse
+// the cached pointer (dedupMemMReload strips the redundant preambles). SI is not in the
 // GP regalloc pool, so claiming it for the index has no
 // cross-instruction conflict, and the value-side registers (AX / X0)
 // stay free for the access itself.
@@ -1032,15 +1042,16 @@ func emitMemAddrAMD64(b *strings.Builder, v *ssa.Value, size int, plan *funcPlan
 		fmt.Fprintf(b, "%s:\n", okLbl)
 		return "(BX)(SI*1)"
 	}
-	off := int32(aux)
-	// Constant-base fast path: fold `base + off` at generation time
-	// via int32 add and re-cast — identical low-32-bit behaviour to
-	// the runtime wrap for both negative-int32 bases and very-large
-	// offsets.
-	if base, ok := inlineableI32(baseArg); ok {
-		disp := int32(uint32(base) + uint32(off))
-		return fmt.Sprintf("%d(BX)", disp)
+	// Constant-base fast path: fold `base + off` at generation time. A
+	// displacement is signed, so an address past 2^31 goes through SI.
+	if addr, ok := constAddr32(v); ok {
+		if addr > math.MaxInt32 {
+			fmt.Fprintf(b, "\tMOVQ $%d, SI\n", addr)
+			return "(BX)(SI*1)"
+		}
+		return fmt.Sprintf("%d(BX)", addr)
 	}
+	off := int32(aux)
 	fmt.Fprintf(b, "\tMOVL %s, SI\n", operandSrc32(baseArg, plan, frame, "SP"))
 	if off > 0 {
 		return fmt.Sprintf("%d(BX)(SI*1)", off)

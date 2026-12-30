@@ -16,6 +16,7 @@ import (
 // its own bytes leave memory, and a store under a covering load lands.
 // Both backends; the guarded form runs where the host reserves memory.
 func TestMem64ExactBounds(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		opts transpile.Options

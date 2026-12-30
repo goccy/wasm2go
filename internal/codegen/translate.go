@@ -337,7 +337,7 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	if opts.Package == "" {
 		return Result{}, fmt.Errorf("wasm2go: Options.Package is required")
 	}
-	fuseDebugEnabled = opts.FuseDebug
+	fuseDebugEnabled.Store(opts.FuseDebug)
 	lower.SetNoInlineExports(m, opts.NoInlineExports)
 	if m.Memory64() {
 		for _, mem := range m.MemorySpace() {
@@ -538,6 +538,7 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 		}
 	}
 	t.collectImportModules()
+	t.nameImports()
 	// GrowMemory and ReleaseMemory (see emitExportWrappers) call these
 	// helpers, and the helpers are emitted before the wrappers are built.
 	if len(m.MemorySpace()) > 0 {
@@ -635,6 +636,7 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 
 	// //go:embed declarations for data sidecars (if any).
 	out.Decls = append(out.Decls, t.emitSidecarDecls()...)
+	t.resolveImportNames(out.Decls)
 
 	// Final imports.
 	if len(t.imports) > 0 {
@@ -1021,6 +1023,7 @@ type translator struct {
 	// collectImportModules defines. The constructor parameter order and the
 	// Module struct's import-field layout derive from this.
 	importedModules []string
+	importNames     importNames
 
 	// imports: stdlib import paths used by generated code, mapped to alias
 	// (empty alias = none). Add via use().
@@ -1170,6 +1173,12 @@ func (t *translator) fieldRef(field string) ast.Expr {
 	return &ast.SelectorExpr{X: newID("m"), Sel: newID(t.fieldName(field))}
 }
 
+// importFieldRef returns `m.<field>` of the field that holds the host's
+// implementation of the import module mod.
+func (t *translator) importFieldRef(mod string) ast.Expr {
+	return &ast.SelectorExpr{X: newID("m"), Sel: t.importNames.fields[mod]}
+}
+
 // baseRef returns the AST reference to name, a declaration of the package
 // that holds the Module: `name` in single-pkg and in base, `base.name` in
 // multi-pkg outside base (chunks and the main package).
@@ -1214,6 +1223,12 @@ func (t *translator) funcName(funcIdx uint32) string {
 // imports). C++ mangled names starting with `_` (e.g. `_ZN4absl...`) get
 // an `X` prefix added by capitalize().
 func (t *translator) importMethodName(imp wasm.Import) string {
+	return t.importNames.methods[t.importKey(imp)]
+}
+
+// importMethodStem returns the method name for a wasm import, before other
+// imports of the module that have the same one are looked at (nameImports).
+func (t *translator) importMethodStem(imp wasm.Import) string {
 	name := capitalize(MangleID(imp.Name))
 	// A memory64 module's imports normally take the widened wasip1 ABI
 	// (an address or a size is an i64), so they bind to the *64 variants
@@ -1232,7 +1247,7 @@ func (t *translator) importMethodName(imp wasm.Import) string {
 // an imported wasm module (one per distinct import-module name). Capitalized
 // for the same reason as importMethodName.
 func (t *translator) importIfaceName(modName string) string {
-	return capitalize(MangleModuleType(modName))
+	return t.importNames.ifaces[modName]
 }
 
 // capitalize ensures the identifier is exported (starts with [A-Z]). For
@@ -1312,7 +1327,7 @@ func (t *translator) importCall(imp wasm.Import, args []ast.Expr) ast.Expr {
 	}
 	return &ast.CallExpr{
 		Fun: &ast.SelectorExpr{
-			X:   t.fieldRef(MangleModuleField(servingModule(imp.Module))),
+			X:   t.importFieldRef(servingModule(imp.Module)),
 			Sel: newID(t.importMethodName(imp)),
 		},
 		Args: args,
@@ -1690,18 +1705,16 @@ const wasmMemHardCapBytes = (1 << 32) - (1 << 17)
 
 // simdBoundsMemOK reports whether the module's memory can never exceed
 // wasmMemHardCapBytes, which the coalesced SIMD bounds check requires
-// for exactness. Growth is capped by memoryGrow and the memFromArg
-// constructor rejects oversized images, so only a declared MINIMUM
-// past the cap (65535/65536 pages) disqualifies a module.
+// for exactness, and a fused loop to take an address that goes a
+// little past 2^32 for one past the end of memory. Growth is capped by
+// memoryGrow and the memFromArg constructor rejects oversized images,
+// so only a declared MINIMUM past the cap (65535/65536 pages)
+// disqualifies a module.
 func (t *translator) simdBoundsMemOK() bool {
 	if t.mod.Memory64() {
-		// The coalesced range check is exact on memory64 without any
-		// size precondition: linear memory is capped at 2^48
-		// (mem64HardCap, enforced by memoryGrow and the constructor),
-		// so ea+span can never wrap a u64 and ea+span ≤ memSize is the
-		// same exact bound the wasm32 form relies on. The m64
-		// load_rng/load_nc splices mirror the wasm32 ones with the
-		// address load widened MOVWU→MOVD.
+		// Linear memory is capped at 2^48 (mem64HardCap, enforced by
+		// memoryGrow and the constructor), far below the addresses
+		// whose sums with the constants of a group wrap.
 		return true
 	}
 	for _, mem := range t.mod.MemorySpace() {
@@ -1782,68 +1795,39 @@ func (t *translator) emitImportInterfaces() []ast.Decl {
 	if len(t.mod.Imports) == 0 {
 		return nil
 	}
-	// Group imports by module name (internal ones — goroutine-backed
-	// thread-spawn — never surface as interface methods).
-	// wasip1_posix_extension's imports join wasi_snapshot_preview1's interface
-	// (see servingModule); one imported under both names is one method.
-	byMod := map[string][]wasm.Import{}
-	methodSeen := map[string]bool{}
+	// Only FUNCTION imports become interface methods — those are the host
+	// callables the Go embedder implements. Non-func imports (tags for EH,
+	// e.g. __c_longjmp, plus table/memory/global) are not callable, and
+	// internal ones (goroutine-backed thread-spawn) never surface. An import
+	// made more than once is one method: wasip1_posix_extension's join
+	// wasi_snapshot_preview1's interface (see servingModule), for one.
+	methods := map[string][]*ast.Field{}
+	seen := map[importKey]bool{}
 	for _, imp := range t.mod.Imports {
-		if importHandledInternally(imp) {
+		if imp.Kind != wasm.ImportFunc || importHandledInternally(imp) {
 			continue
 		}
-		mod := servingModule(imp.Module)
-		if imp.Kind == wasm.ImportFunc && servedByWASI(imp.Module) {
-			if methodSeen[imp.Name] {
-				continue
-			}
-			methodSeen[imp.Name] = true
+		key := t.importKey(imp)
+		if seen[key] {
+			continue
 		}
-		byMod[mod] = append(byMod[mod], imp)
+		seen[key] = true
+		methods[key.module] = append(methods[key.module], &ast.Field{
+			Names: []*ast.Ident{newID(t.importMethodName(imp))},
+			Type:  t.funcSignature(t.mod.Types[imp.TypeIdx], true /*withModuleParam*/),
+		})
 	}
 	var decls []ast.Decl
 	for _, mod := range t.importedModules {
-		ifaceName := t.importIfaceName(mod)
-		var methods []*ast.Field
-		for _, imp := range byMod[mod] {
-			// Only FUNCTION imports become interface methods — those are the
-			// host callables the Go embedder implements. Non-func imports
-			// (tags for EH, e.g. __c_longjmp, plus table/memory/global) are not
-			// callable and must not appear as a named method (a named interface
-			// method's type must be a func signature, not `any`).
-			if imp.Kind != wasm.ImportFunc {
-				continue
-			}
-			methods = append(methods, t.importMethodField(imp))
-		}
 		decls = append(decls, &ast.GenDecl{
 			Tok: token.TYPE,
 			Specs: []ast.Spec{&ast.TypeSpec{
-				Name: newID(ifaceName),
-				Type: &ast.InterfaceType{Methods: &ast.FieldList{List: methods}},
+				Name: newID(t.importIfaceName(mod)),
+				Type: &ast.InterfaceType{Methods: &ast.FieldList{List: methods[mod]}},
 			}},
 		})
 	}
 	return decls
-}
-
-// importMethodField returns an interface method field for a single wasm import.
-// Currently only function imports are translated as methods; table/memory/global
-// imports are not yet supported.
-func (t *translator) importMethodField(imp wasm.Import) *ast.Field {
-	switch imp.Kind {
-	case wasm.ImportFunc:
-		ft := t.mod.Types[imp.TypeIdx]
-		return &ast.Field{
-			Names: []*ast.Ident{newID(t.importMethodName(imp))},
-			Type:  t.funcSignature(ft, true /*withModuleParam*/),
-		}
-	default:
-		return &ast.Field{
-			Names: []*ast.Ident{newID(t.importMethodName(imp))},
-			Type:  newID("/* unsupported import kind */ any"),
-		}
-	}
 }
 
 // funcSignature returns a *ast.FuncType for the given wasm signature. If
@@ -1969,7 +1953,7 @@ func (t *translator) emitModuleStruct() ast.Decl {
 
 	for _, mod := range t.importedModules {
 		fields = append(fields, &ast.Field{
-			Names: []*ast.Ident{newID(t.fieldName(MangleModuleField(mod)))},
+			Names: []*ast.Ident{t.importNames.fields[mod]},
 			Type:  newID(t.importIfaceName(mod)),
 		})
 	}
@@ -2197,7 +2181,7 @@ func (t *translator) funcExport(name string) (funcIdx uint32, ok bool) {
 // field gets the export itself). It lives with the constructors, which the
 // wasi runtime cannot name from the base package of multi-package output.
 func (t *translator) emitForkModule() ast.Decl {
-	args := t.importArgs(newID("wasi"), func(mod string) ast.Expr { return t.fieldRef(MangleModuleField(mod)) })
+	args := t.importArgs(newID("wasi"), t.importFieldRef)
 	args = append(args, newID("memory"), newID("memSize"),
 		&ast.CallExpr{Fun: t.helperRef("saveGlobals"), Args: []ast.Expr{newID("m")}})
 	field := func(x, name string) ast.Expr {
@@ -2390,7 +2374,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 	var params []*ast.Field
 	for _, mod := range t.importedModules {
 		params = append(params, &ast.Field{
-			Names: []*ast.Ident{newID(MangleModuleField(mod))},
+			Names: []*ast.Ident{t.importNames.params[mod]},
 			Type:  t.importIfaceTypeRef(mod),
 		})
 	}
@@ -2434,8 +2418,8 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 	composite := &ast.CompositeLit{Type: t.moduleTypeName()}
 	for _, mod := range t.importedModules {
 		composite.Elts = append(composite.Elts, &ast.KeyValueExpr{
-			Key:   newID(t.fieldName(MangleModuleField(mod))),
-			Value: newID(MangleModuleField(mod)),
+			Key:   t.importNames.fields[mod],
+			Value: t.importNames.params[mod],
 		})
 	}
 	if t.opts.StepBudget {
@@ -3257,7 +3241,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 		if primaryName == "newFromSnapshotLimit" {
 			var fwd []ast.Expr
 			for _, f := range params[:len(params)-1] {
-				fwd = append(fwd, newID(f.Names[0].Name))
+				fwd = append(fwd, f.Names[0])
 			}
 			fwd = append(fwd, memLenExpr())
 			exported := &ast.FuncDecl{
@@ -3285,13 +3269,13 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 	// In multi-package mode WasiStubs, NewWASI and WASIConfig live in base/;
 	// callers outside base reference them through the `base.` prefix.
 	defaultWASICall := &ast.CallExpr{Fun: t.baseRef("NewWASI"), Args: []ast.Expr{&ast.CompositeLit{Type: t.baseRef("WASIConfig")}}}
-	wrapperArgs := t.importArgs(defaultWASICall, func(mod string) ast.Expr { return newID(MangleModuleField(mod)) })
+	wrapperArgs := t.importArgs(defaultWASICall, func(mod string) ast.Expr { return t.importNames.params[mod] })
 	for _, mod := range t.importedModules {
 		if mod == wasiModule {
 			continue
 		}
 		wrapperParams = append(wrapperParams, &ast.Field{
-			Names: []*ast.Ident{newID(MangleModuleField(mod))},
+			Names: []*ast.Ident{t.importNames.params[mod]},
 			Type:  t.importIfaceTypeRef(mod),
 		})
 	}
@@ -3324,7 +3308,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 	// still benefiting from the zero-copy-grow reservation.
 	var reserveFwdArgs []ast.Expr
 	for _, mod := range t.importedModules {
-		reserveFwdArgs = append(reserveFwdArgs, newID(MangleModuleField(mod)))
+		reserveFwdArgs = append(reserveFwdArgs, t.importNames.params[mod])
 	}
 	reserveArg := uintLit(defaultReserveCap)
 	if t.memInstanceLimit() {

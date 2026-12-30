@@ -112,6 +112,8 @@ func TestMemGrowDropEmitsOnceNotTwice(t *testing.T) {
 	sweep := func(name string, data []byte) {
 		switch {
 		case strings.HasSuffix(name, ".s"):
+			// The file's text is in the .h file it includes.
+		case strings.HasSuffix(name, ".h"):
 			asmCallsPerArch[name] = strings.Count(string(data), "CALL ·memoryGrow(SB)")
 		default:
 			pureGoCalls += strings.Count(string(data), "memoryGrow(m,")
@@ -152,6 +154,7 @@ func TestMemGrowDropEmitsOnceNotTwice(t *testing.T) {
 // (combined output, processExitedSuccessfully).
 func runGoSnippetExpectPanic(t *testing.T, generated, mainSrc string, extraFiles ...map[string][]byte) (string, bool) {
 	t.Helper()
+	buildInParallel(t)
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module gentest\n\ngo 1.25.0\n"), 0644); err != nil {
 		t.Fatal(err)

@@ -1,0 +1,234 @@
+package transpile_test
+
+import (
+	"bytes"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"maps"
+	"slices"
+	"strings"
+	"testing"
+	"unicode"
+
+	"github.com/goccy/wasm2go/internal/testfixture"
+	"github.com/goccy/wasm2go/transpile"
+)
+
+// layouts are the sizes for buildWithPackageBytes that give each kind of
+// output, and the package that has the Module then.
+var layouts = []struct {
+	name         string
+	packageBytes int
+	module       string
+}{{"one package", -1, "pkg"}, {"several packages", 0, "base"}}
+
+// Every import calls the function of the host it names: where two names are
+// one in Go, where a module has the name of something in the output, and where
+// a function is imported more than once.
+func TestImportsWithOneGoNameReachTheirFunctions(t *testing.T) {
+	const wat = `(module
+  (import "env" "f" (func $f (result i64)))
+  (import "env" "F" (func $F (result i64)))
+  (import "env" "f" (func $again (result i64)))
+  (import "env" "f" (func $other (param i64) (result i64)))
+  (import "Env" "g" (func $Env (param i64) (result i64)))
+  (import "日本" "語" (func $letters (param i64) (result i64)))
+  (import "a.b" "f" (func $dot (result i64)))
+  (import "a_x2eb" "f" (func $hex (result i64)))
+  (import "" "f" (func $empty (result i64)))
+  (import "memory" "f" (func $memory (result i64)))
+  (import "m" "f" (func $m (result i64)))
+  (memory 1)
+  (global $sum (mut i64) (i64.const 0))
+  (func $add (param i64)
+    (global.set $sum (i64.add (i64.mul (global.get $sum) (i64.const 100)) (local.get 0))))
+  (func (export "run") (result i64)
+    (global.set $sum (i64.const 0))
+    (call $add (call $f)) (call $add (call $F)) (call $add (call $again)) (call $add (call $other (i64.const 5)))
+    (call $add (call $Env (i64.const 6))) (call $add (call $letters (i64.const 7))) (call $add (call $dot))
+    (call $add (call $hex))
+    (global.get $sum))
+  (func (export "more") (result i64)
+    (global.set $sum (i64.const 0))
+    (call $add (call $empty)) (call $add (call $memory)) (call $add (call $m))
+    (global.get $sum)))`
+	const mainSrc = `package main
+
+import (
+	"fmt"
+
+	"m64test/pkg"
+	%s
+)
+
+type host int64
+
+func (h host) F(*MODULE) int64              { return int64(h) }
+func (h host) F_2(*MODULE) int64            { return int64(h) + 1 }
+func (h host) F_3(_ *MODULE, x int64) int64 { return int64(h) + x }
+func (h host) G(_ *MODULE, x int64) int64   { return int64(h) + x }
+func (h host) X語(_ *MODULE, x int64) int64  { return int64(h) + x }
+
+func main() {
+	m := pkg.New(host(10), host(20), host(30), host(40), host(50), host(60), host(70), host(80))
+	fmt.Println(%s)
+}
+`
+	for _, l := range layouts {
+		t.Run(l.name, func(t *testing.T) {
+			imports, calls := "", "m.Run(), m.More()"
+			if l.module == "base" {
+				imports, calls = `"m64test/pkg/base"`, "pkg.Run(m), pkg.More(m)"
+			}
+			src := strings.ReplaceAll(fmt.Sprintf(mainSrc, imports, calls), "MODULE", l.module+".Module")
+			dir := buildWithPackageBytes(l.packageBytes, func() string {
+				return buildMem64Bin(t, testfixture.WasmOf(t, wat), src, transpile.Options{})
+			})
+			t.Parallel()
+			if got, want := runMem64(t, dir), "1011101526374050 607080"; got != want {
+				t.Errorf("got %s, want %s", got, want)
+			}
+		})
+	}
+}
+
+// The parameter for an import module is called like the module where it hides
+// nothing that the constructor uses: not for the constructor's own name, a
+// type of its signature, or a variable of an inner scope (r and old).
+func TestNamesThatHideNothingAreKept(t *testing.T) {
+	const wat = `(module
+  (import "env" "f" (func)) (import "r" "f" (func)) (import "byte" "f" (func)) (import "int" "f" (func))
+  (import "NewWithMemory" "f" (func)) (import "old" "f" (func))
+  (memory i64 1))`
+	var src bytes.Buffer
+	if _, err := transpile.Transpile(bytes.NewReader(testfixture.WasmOf(t, wat)), &src, transpile.Options{
+		Package: "pkg", OutputImportPath: "m64test/pkg", PureOnly: true, Memory64InstanceLimit: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const params = "(env EnvImports, r RImports, byte ByteImports, int IntImports, NewWithMemory NewWithMemoryImports, old OldImports"
+	for _, constructor := range []string{"New", "NewWithMemory", "NewFromSnapshot"} {
+		if !bytes.Contains(src.Bytes(), []byte("\nfunc "+constructor+params)) {
+			t.Errorf("the parameters of %s do not begin with %s", constructor, params)
+		}
+	}
+}
+
+// A module may import from modules that are named like anything the output has:
+// a field or a method of the Module, what a constructor uses, or a keyword.
+func TestImportModulesNamedLikeTheOutput(t *testing.T) {
+	const wat = `(module
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+%s  (memory (export "memory") i64 1)
+  (table 2 funcref)
+  (tag $e)
+  (global (mut i32) (i32.const 1))
+  (global (mut f64) (f64.const nan:0x123))
+  (data (i64.const 0) "x")
+  (data "y")
+  (elem (i32.const 0) func $throws $exit)
+  (func $throws (throw $e))
+  (func $start)
+  (start $start)
+  (func (export "run")))`
+	opts := transpile.Options{Package: "pkg", OutputImportPath: "m64test/pkg", PureOnly: true, StepBudget: true, Memory64InstanceLimit: true}
+	for _, l := range layouts {
+		t.Run(l.name, func(t *testing.T) {
+			dir := buildWithPackageBytes(l.packageBytes, func() string {
+				var imports strings.Builder
+				for _, name := range outputNames(t, testfixture.WasmOf(t, fmt.Sprintf(wat, "")), opts) {
+					fmt.Fprintf(&imports, "  (import %q \"f\" (func))\n", name)
+				}
+				return buildMem64Bin(t, testfixture.WasmOf(t, fmt.Sprintf(wat, &imports)), `package main
+
+import (
+	"fmt"
+
+	_ "m64test/pkg"
+)
+
+func main() { fmt.Println("built") }
+`, opts)
+			})
+			t.Parallel()
+			if got := runMem64(t, dir); got != "built" {
+				t.Errorf("got %s", got)
+			}
+		})
+	}
+}
+
+// outputNames returns Go's keywords and the names in the translation of bin of
+// the Module's fields and methods and of what its constructors use, each also
+// with its first letter in the other case.
+func outputNames(t *testing.T, bin []byte, opts transpile.Options) []string {
+	t.Helper()
+	names := map[string]bool{}
+	add := func(name string) {
+		r := []rune(name)
+		names[string(unicode.ToUpper(r[0]))+string(r[1:])] = true
+		names[string(unicode.ToLower(r[0]))+string(r[1:])] = true
+	}
+	for tok := token.BREAK; tok <= token.VAR; tok++ {
+		add(tok.String())
+	}
+	addIdents := func(n ast.Node) {
+		ast.Inspect(n, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok {
+				add(id.Name)
+			}
+			return true
+		})
+	}
+	var buf bytes.Buffer
+	res, err := transpile.Transpile(bytes.NewReader(bin), &buf, opts)
+	if err != nil {
+		t.Fatalf("translate: %v", err)
+	}
+	sources := map[string][]byte{"gen.go": buf.Bytes()}
+	maps.Copy(sources, res.Files)
+	maps.Copy(sources, res.AuxFiles)
+	found := map[string]bool{}
+	for name, src := range sources {
+		if !strings.HasSuffix(name, ".go") || len(src) == 0 {
+			continue
+		}
+		f, err := parser.ParseFile(token.NewFileSet(), name, src, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range f.Decls {
+			switch d := d.(type) {
+			case *ast.GenDecl:
+				for _, spec := range d.Specs {
+					if ts, ok := spec.(*ast.TypeSpec); ok && ts.Name.Name == "Module" {
+						found["Module"] = true
+						for _, field := range ts.Type.(*ast.StructType).Fields.List {
+							for _, name := range field.Names {
+								add(name.Name)
+							}
+						}
+					}
+				}
+			case *ast.FuncDecl:
+				if d.Recv != nil {
+					if star, ok := d.Recv.List[0].Type.(*ast.StarExpr); ok && star.X.(*ast.Ident).Name == "Module" {
+						add(d.Name.Name)
+					}
+				} else if strings.HasPrefix(strings.ToLower(d.Name.Name), "new") {
+					found[d.Name.Name] = true
+					addIdents(d)
+				}
+			}
+		}
+	}
+	for _, want := range []string{"Module", "New", "NewWithWASIReserve", "newFromSnapshotLimit"} {
+		if !found[want] {
+			t.Fatalf("the output has no %s", want)
+		}
+	}
+	delete(names, "wasi_snapshot_preview1") // is imported already
+	return slices.Sorted(maps.Keys(names))
+}

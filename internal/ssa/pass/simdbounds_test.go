@@ -155,6 +155,28 @@ func TestCoalesceSimdBoundsLeaderNotLowest(t *testing.T) {
 	}
 }
 
+// TestCoalesceSimdBoundsLowestAddress begins the window at the lowest
+// address operand, not at the lowest byte loaded: if base is -16, base+48
+// is 32 but the load of base at offset 16 is past the memory and traps.
+func TestCoalesceSimdBoundsLowestAddress(t *testing.T) {
+	sig := ssa.FuncSig{Params: []ssa.Type{ssa.TypeI32}, Results: []ssa.Type{ssa.TypeV128}}
+	b := ssa.NewFuncBuilder("f", sig)
+	entry := b.NewBlock(ssa.BlockRet)
+	b.SetEntry(entry)
+	b.SetCurrent(entry)
+	base := b.Param(0, ssa.TypeI32)
+	l0 := simdLoad(b, b.NewValue(ssa.OpAdd32, ssa.TypeI32, base, b.Const32(48)), 0)
+	l1 := simdLoad(b, base, 16)
+	b.FinishRet(b.NewValueAux(ssa.OpSimdCall, ssa.TypeV128, "simd_i8x16_add", l0, l1))
+
+	if !CoalesceSimdBounds(b.Func()) {
+		t.Fatal("the two loads do not share a range test")
+	}
+	if rlo, span := rngWindow(t, l0); rlo != -48 || span != 48+16 {
+		t.Errorf("window = [%d, +%d), want [-48, +64)", rlo, span)
+	}
+}
+
 // TestCoalesceSimdBoundsBarrier keeps groups from crossing a store:
 // the store's own trap must stay ordered against the loads' checks.
 func TestCoalesceSimdBoundsBarrier(t *testing.T) {
@@ -214,10 +236,10 @@ func TestCoalesceSimdBoundsInterleaved(t *testing.T) {
 	if x0.Aux != "simd_v128_load_rng" || y0.Aux != "simd_v128_load_rng" {
 		t.Errorf("stream leaders are (%v, %v), want the first load of each stream", x0.Aux, y0.Aux)
 	}
-	// The window is relative to the leader's addr argument (x): the
-	// lowest access is x+2 and the group covers [x+2, x+18+16).
-	if rlo, span := rngWindow(t, x0); rlo != 2 || span != 32 {
-		t.Errorf("x window = [%d, +%d), want [2, +32)", rlo, span)
+	// The window is relative to the leader's addr argument (x), where it
+	// begins; the group covers [x, x+18+16).
+	if rlo, span := rngWindow(t, x0); rlo != 0 || span != 34 {
+		t.Errorf("x window = [%d, +%d), want [0, +34)", rlo, span)
 	}
 	if err := ssa.Verify(f); err != nil {
 		t.Fatalf("verify after coalesce: %v", err)

@@ -8,11 +8,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"unicode"
 )
 
 var (
@@ -36,11 +38,10 @@ func Wasm(t testing.TB, name string) []byte {
 	}
 
 	cacheMu.Lock()
+	defer cacheMu.Unlock()
 	if data, ok := cache[base]; ok {
-		cacheMu.Unlock()
 		return data
 	}
-	cacheMu.Unlock()
 
 	root := repoRoot()
 	watPath := filepath.Join(root, "testdata", base+".wat")
@@ -48,6 +49,23 @@ func Wasm(t testing.TB, name string) []byte {
 		t.Fatalf("testfixture: wat source not found: %s", watPath)
 	}
 
+	cache[base] = compile(t, watPath)
+	return cache[base]
+}
+
+// WasmOf compiles the module src, in the text format, for a test that makes
+// the module it needs.
+func WasmOf(t testing.TB, src string) []byte {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "module.wat")
+	if err := os.WriteFile(path, []byte(src), 0o600); err != nil {
+		t.Fatalf("testfixture: %v", err)
+	}
+	return compile(t, path)
+}
+
+func compile(t testing.TB, watPath string) []byte {
+	t.Helper()
 	flags, err := wat2wasmFlags()
 	if err != nil {
 		t.Fatalf("testfixture: %v", err)
@@ -57,15 +75,9 @@ func Wasm(t testing.TB, name string) []byte {
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		t.Fatalf("testfixture: wat2wasm %s: %v\n%s", base, err, stderr.String())
+		t.Fatalf("testfixture: wat2wasm %s: %v\n%s", filepath.Base(watPath), err, stderr.String())
 	}
-	data := stdout.Bytes()
-
-	cacheMu.Lock()
-	cache[base] = data
-	cacheMu.Unlock()
-
-	return data
+	return stdout.Bytes()
 }
 
 // wat2wasmFlags returns the flags that enable the features the fixtures
@@ -138,4 +150,63 @@ func repoRoot() string {
 		}
 		dir = parent
 	}
+}
+
+var asmDefineRe = regexp.MustCompile(`^#define (\S+) (.+)$`)
+
+// IsAsmIdentRune reports whether the assembler's lexer reads r, at index i
+// of an identifier, as part of it (cmd/asm/internal/lex's isIdentRune).
+func IsAsmIdentRune(r rune, i int) bool {
+	return unicode.IsLetter(r) || r == '_' || r == '·' || r == '∕' || (i > 0 && unicode.IsDigit(r))
+}
+
+// ExpandAsmMacros returns the text src of a generated assembly file as the
+// assembler's preprocessor reads it: each #define line left empty (so
+// every other line keeps its number) and each identifier that names a
+// macro replaced by the macro's body, in which macros are replaced in
+// turn. Comments are copied as they are. It also returns the macros. A
+// test that reads the instructions of generated assembly reads them from
+// this text: the file names the instructions it repeats by macros.
+func ExpandAsmMacros(src string) (string, map[string]string) {
+	macros := map[string]string{}
+	lines := strings.Split(src, "\n")
+	for i, ln := range lines {
+		if m := asmDefineRe.FindStringSubmatch(ln); m != nil {
+			macros[m[1]] = m[2]
+			lines[i] = ""
+		}
+	}
+	var b strings.Builder
+	for i, ln := range lines {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		code, comment := ln, ""
+		if c := strings.Index(ln, "//"); c >= 0 {
+			code, comment = ln[:c], ln[c:]
+		}
+		rs := []rune(code)
+		for j := 0; j < len(rs); {
+			if !IsAsmIdentRune(rs[j], 0) {
+				b.WriteRune(rs[j])
+				j++
+				continue
+			}
+			k := j + 1
+			for k < len(rs) && IsAsmIdentRune(rs[k], k-j) {
+				k++
+			}
+			tok := string(rs[j:k])
+			if body, ok := macros[tok]; ok {
+				// The body takes the token's place in the input, so a
+				// macro its text names is expanded in turn.
+				rs = append(rs[:j:j], append([]rune(body), rs[k:]...)...)
+				continue
+			}
+			b.WriteString(tok)
+			j = k
+		}
+		b.WriteString(comment)
+	}
+	return b.String(), macros
 }

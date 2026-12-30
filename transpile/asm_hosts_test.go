@@ -1,6 +1,7 @@
 package transpile_test
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"slices"
@@ -28,47 +29,52 @@ func main() { _ = pkg.New() }
 		mem64   bool
 	}{{"cg_memops.wasm", false}, {"cg_mem64_exact_bounds.wasm", true}} {
 		for _, multi := range []bool{false, true} {
-			dir, _ := writeProgram(t, testfixture.Wasm(t, module.fixture), transpile.Options{}, multi, mainSrc)
-			for _, host := range []struct {
-				os, arch, level string
-				reserved        bool
-			}{
-				{"linux", "amd64", "v1", true},
-				{"linux", "amd64", "v3", true},
-				{"linux", "arm64", "", true},
-				{"darwin", "amd64", "v1", true},
-				{"darwin", "arm64", "", true},
-				{"windows", "amd64", "v1", false},
-				{"windows", "amd64", "v2", false},
-				{"windows", "arm64", "", false},
-				{"freebsd", "amd64", "v1", false},
-				{"openbsd", "arm64", "", false},
-				{"linux", "386", "", false},
-			} {
-				env := append(os.Environ(), "GOOS="+host.os, "GOARCH="+host.arch, "GOAMD64="+host.level, "CGO_ENABLED=0")
-				list := exec.Command("go", "list", "-f", "{{range .GoFiles}}{{.}} {{end}}{{range .SFiles}}{{.}} {{end}}", "./pkg/...")
-				list.Dir, list.Env = dir, env
-				out, err := list.CombinedOutput()
-				if err != nil {
-					t.Fatalf("%s %v: go list: %v\n%s", module.fixture, host, err, out)
+			t.Run(fmt.Sprintf("%s/multi=%v", module.fixture, multi), func(t *testing.T) {
+				dir, _ := writeProgram(t, testfixture.Wasm(t, module.fixture), transpile.Options{}, multi, mainSrc)
+				t.Parallel()
+				for _, host := range []struct {
+					os, arch, level string
+					reserved        bool
+				}{
+					{"linux", "amd64", "v1", true},
+					{"linux", "amd64", "v3", true},
+					{"linux", "arm64", "", true},
+					{"darwin", "amd64", "v1", true},
+					{"darwin", "arm64", "", true},
+					{"windows", "amd64", "v1", false},
+					{"windows", "amd64", "v2", false},
+					{"windows", "arm64", "", false},
+					{"freebsd", "amd64", "v1", false},
+					{"openbsd", "arm64", "", false},
+					{"linux", "386", "", false},
+				} {
+					env := append(os.Environ(), "GOOS="+host.os, "GOARCH="+host.arch, "GOAMD64="+host.level, "CGO_ENABLED=0")
+					list := exec.Command("go", "list", "-f", "{{range .GoFiles}}{{.}} {{end}}{{range .SFiles}}{{.}} {{end}}", "./pkg/...")
+					list.Dir, list.Env = dir, env
+					out, err := list.CombinedOutput()
+					if err != nil {
+						t.Fatalf("%v: go list: %v\n%s", host, err, out)
+					}
+					files := strings.Fields(string(out))
+					asm := slices.Contains(files, host.arch+".s")
+					pure := slices.ContainsFunc(files, func(f string) bool {
+						return strings.HasSuffix(f, "_pure.go") && f != "alias_pure.go"
+					})
+					if want := host.arch != "386" && (host.reserved || !module.mem64); asm != want || pure == want {
+						t.Errorf("%v: assembly %v, Go bodies %v; want the assembly: %v", host, asm, pure, want)
+					}
+					// The tests that run programs build them for the system they
+					// run on. Here they are built for windows, and at v3.
+					if host.level != "v3" && (host.os != "windows" || host.level == "v2") {
+						continue
+					}
+					build := exec.Command("go", "build", "-o", os.DevNull, ".")
+					build.Dir, build.Env = dir, env
+					if out, err := build.CombinedOutput(); err != nil {
+						t.Errorf("%v: go build: %v\n%s", host, err, out)
+					}
 				}
-				files := strings.Fields(string(out))
-				asm := slices.Contains(files, host.arch+".s")
-				pure := slices.ContainsFunc(files, func(f string) bool {
-					return strings.HasSuffix(f, "_pure.go") && f != "alias_pure.go"
-				})
-				if want := host.arch != "386" && (host.reserved || !module.mem64); asm != want || pure == want {
-					t.Errorf("%s, multi=%v, %v: assembly %v, Go bodies %v; want the assembly: %v", module.fixture, multi, host, asm, pure, want)
-				}
-				if host.os != "windows" && host.level != "v3" {
-					continue
-				}
-				build := exec.Command("go", "build", "-o", os.DevNull, ".")
-				build.Dir, build.Env = dir, env
-				if out, err := build.CombinedOutput(); err != nil {
-					t.Errorf("%s, multi=%v, %v: go build: %v\n%s", module.fixture, multi, host, err, out)
-				}
-			}
+			})
 		}
 	}
 }

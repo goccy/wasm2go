@@ -335,24 +335,34 @@ func unrollOne(f *ssa.Func, sh unrollShape, k int) {
 	ssa.AddEdge(g0, g1) // TRUE: init != 0; g1.Preds[0] = g0
 
 	// --- G1 phis: one per loop phi (preds: G0, U — U's args filled after cloning),
-	// plus one carrier per liveout (the G0-edge argument is never
-	// observed: G1→E is unreachable on the first entry since init≠0). ---
-	g1Phi := make(map[*ssa.Value]*ssa.Value, len(phis)+len(liveouts))
+	// plus one carrier per liveout for its value in the last iteration, which
+	// for a loop phi is the one before its update (the G0-edge argument is
+	// never observed: G1→E is unreachable on the first entry since init≠0). ---
+	current := make([]*ssa.Value, len(phis))
+	// next maps the loop phis to their values in the next body copy.
+	next := make(map[*ssa.Value]*ssa.Value, len(b.Values))
 	for i, p := range phis {
-		g1Phi[p] = newV(g1, ssa.OpPhi, p.Type, 0, nil, inits[i], nil)
+		current[i] = newV(g1, ssa.OpPhi, p.Type, 0, nil, inits[i], nil)
+		next[p] = current[i]
 	}
-	for _, lv := range liveouts {
+	final := make([]*ssa.Value, len(liveouts))
+	for i, lv := range liveouts {
+		// The initial value of a loop phi, so that the carrier of one that
+		// never changes is as redundant as the phi.
+		var start *ssa.Value
 		if lv.Op == ssa.OpPhi {
-			continue // covered above
+			start = lv.Args[sh.preIdx]
+		} else {
+			start = typedZero(lv.Type)
 		}
-		g1Phi[lv] = newV(g1, ssa.OpPhi, lv.Type, 0, nil, typedZero(lv.Type), nil)
+		final[i] = newV(g1, ssa.OpPhi, lv.Type, 0, nil, start, nil)
 	}
 	// G1 is the unrolled loop's header with a SINGLE exit — the
 	// structured emitter turns single-exit loops into clean `for`
 	// bodies, where a two-target exit forces the flat goto form (and
 	// goto emission flattens expressions, killing tree fusion).
 	// TRUE: rem < k → leave for the tail guard. FALSE: full stride.
-	rem := g1Phi[sh.counter]
+	rem := next[sh.counter]
 	kC := newV(g1, ctrConstOp, ctrType, int64(k), nil)
 	g1.Control = newV(g1, ctrLtUOp, ssa.TypeBool, 0, nil, rem, kC)
 	ssa.AddEdge(g1, g2) // TRUE arm: tail guard (g2 plays T0)
@@ -363,59 +373,39 @@ func unrollOne(f *ssa.Func, sh unrollShape, k int) {
 	g2.Control = newV(g2, ctrNeOp, ssa.TypeBool, 0, nil, rem, zeroC1)
 
 	// --- U: k straight-line clones of the body. ---
-	running := map[*ssa.Value]*ssa.Value{}
-	for _, p := range phis {
-		running[p] = g1Phi[p]
-	}
-	mapArg := func(clones map[*ssa.Value]*ssa.Value, a *ssa.Value) *ssa.Value {
-		if a == nil {
-			return nil
+	// last maps the values of b to those of the latest copy.
+	var last map[*ssa.Value]*ssa.Value
+	for range k {
+		last = next
+		clone := func(a *ssa.Value) *ssa.Value {
+			if c, ok := last[a]; ok {
+				return c
+			}
+			return a
 		}
-		if c, ok := clones[a]; ok {
-			return c
-		}
-		if r, ok := running[a]; ok {
-			return r
-		}
-		return a
-	}
-	lastClone := map[*ssa.Value]*ssa.Value{}
-	for iter := 0; iter < k; iter++ {
-		clones := map[*ssa.Value]*ssa.Value{}
 		for _, v := range b.Values {
 			if v.Op == ssa.OpPhi {
 				continue
 			}
 			args := make([]*ssa.Value, len(v.Args))
 			for i, a := range v.Args {
-				args[i] = mapArg(clones, a)
+				args[i] = clone(a)
 			}
-			clones[v] = newV(u, v.Op, v.Type, v.AuxInt, v.Aux, args...)
+			last[v] = newV(u, v.Op, v.Type, v.AuxInt, v.Aux, args...)
 		}
+		next = make(map[*ssa.Value]*ssa.Value, len(b.Values))
 		for _, p := range phis {
-			running[p] = mapArg(clones, p.Args[sh.backIdx])
-		}
-		if iter == k-1 {
-			for _, lv := range liveouts {
-				if lv.Op == ssa.OpPhi {
-					lastClone[lv] = running[lv]
-				} else {
-					lastClone[lv] = clones[lv]
-				}
-			}
+			next[p] = clone(p.Args[sh.backIdx])
 		}
 	}
 	ssa.AddEdge(g1, u) // FALSE arm of G1: full stride
 	ssa.AddEdge(u, g1)
 	// Fill G1 phis' U-edge arguments (index 1: preds are [G0, U]).
-	for _, p := range phis {
-		g1Phi[p].Args[1] = running[p]
+	for i, p := range phis {
+		current[i].Args[1] = next[p]
 	}
-	for _, lv := range liveouts {
-		if lv.Op == ssa.OpPhi {
-			continue
-		}
-		g1Phi[lv].Args[1] = lastClone[lv]
+	for i, lv := range liveouts {
+		final[i].Args[1] = last[lv]
 	}
 
 	// --- Rewire b (the remainder loop). The G0 FALSE edge and the G2
@@ -426,8 +416,8 @@ func unrollOne(f *ssa.Func, sh unrollShape, k int) {
 	g0.Succs = append(g0.Succs, ssa.Edge{Block: b, Index: sh.preIdx})    // FALSE arm
 	g2.Succs = append(g2.Succs, ssa.Edge{Block: b, Index: len(b.Preds)}) // TRUE arm of T0
 	b.Preds = append(b.Preds, ssa.Edge{Block: g2, Index: 0})
-	for _, p := range phis {
-		p.Args = append(p.Args, g1Phi[p])
+	for i, p := range phis {
+		p.Args = append(p.Args, current[i])
 	}
 
 	// --- E: exit join. Preds are [T0 (done; the phi arguments are
@@ -436,8 +426,8 @@ func unrollOne(f *ssa.Func, sh unrollShape, k int) {
 	b.Succs[sh.exitSucc] = ssa.Edge{Block: e, Index: len(e.Preds)}
 	e.Preds = append(e.Preds, ssa.Edge{Block: b, Index: sh.exitSucc})
 	ePhi := make(map[*ssa.Value]*ssa.Value, len(liveouts))
-	for _, lv := range liveouts {
-		ePhi[lv] = newV(e, ssa.OpPhi, lv.Type, 0, nil, g1Phi[lv], lv)
+	for i, lv := range liveouts {
+		ePhi[lv] = newV(e, ssa.OpPhi, lv.Type, 0, nil, final[i], lv)
 	}
 	// E falls through to the old exit, taking over b's pred slot there.
 	e.Succs = append(e.Succs, ssa.Edge{Block: oldExit, Index: oldExitPredIdx})

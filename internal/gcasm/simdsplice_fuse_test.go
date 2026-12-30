@@ -83,11 +83,11 @@ func TestX64SpliceFusedChain(t *testing.T) {
 	for _, want := range []string{
 		"MOVQ AX, R13",  // m saved
 		"MOVL BX, R12",  // load addr
-		"ADDQ $16, R12", // constant offset immediate
+		"ADDQ $32, R12", // end of the access: constant offset plus size
 		"JCS " + x64SimdMemTrapLabel,
-		"VMOVDQU (AX)(R12*1), X0", // indexed load lands in X0
-		"PMOVSXBW X0, X0",         // extend consumes the chain
-		"MOVQ CX, X2",             // pair input stages for the VEX add
+		"VMOVDQU -16(AX)(R12*1), X0", // indexed load lands in X0
+		"PMOVSXBW X0, X0",            // extend consumes the chain
+		"MOVQ CX, X2",                // pair input stages for the VEX add
 		"PINSRQ $1, DI, X2",
 		"VPADDW X2, X0, X0",
 		"PEXTRQ $1, X0, BX", // single-root epilogue

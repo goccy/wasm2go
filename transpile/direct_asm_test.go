@@ -26,72 +26,30 @@ import (
 //   - the generated package still computes correct values, i.e. the
 //     swapped bodies are behaviorally identical to the transform's.
 func TestDirectAsmLeaf(t *testing.T) {
-	bin := testfixture.Wasm(t, "arith")
-	m, err := transpile.Parse(bytes.NewReader(bin))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var buf bytes.Buffer
-	res, err := transpile.Translate(&buf, m, transpile.Options{
-		Package:          "pkg",
-		OutputImportPath: "datest/pkg",
-		// add, sub, mul64, shifts: leaf bodies the direct emitter
-		// handles. rotl (fn5) routes through a rotate helper CALL and
-		// must fall back per function.
-		DirectAsmFuncs: []string{"fn0", "fn1", "fn2", "fn4", "fn5"},
-	})
-	if err != nil {
-		t.Fatalf("translate: %v", err)
-	}
-
-	var asmAll strings.Builder
-	for name, data := range res.Files {
-		if strings.HasSuffix(name, ".s") {
-			asmAll.WriteString("=== " + name + "\n")
-			asmAll.Write(data)
-		}
-	}
-	for _, want := range []string{"// direct-asm: fn0", "// direct-asm: fn1", "// direct-asm: fn2", "// direct-asm: fn4"} {
-		if got := strings.Count(asmAll.String(), want); got != 2 { // amd64 + arm64
-			t.Errorf("marker %q appears %d times in the bundle, want 2 (both arches)\n%s", want, got, asmAll.String())
-		}
-	}
-
-	dir := t.TempDir()
-	w := func(rel string, data []byte) {
-		p := filepath.Join(dir, rel)
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(p, data, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	w("go.mod", []byte("module datest\n\ngo 1.25.0\n"))
-	if buf.Len() > 0 {
-		w("pkg/gen.go", buf.Bytes())
-	}
-	for _, set := range []map[string][]byte{res.Files, res.Sidecars, res.AuxFiles} {
-		for name, data := range set {
-			if len(data) == 0 {
-				continue
-			}
-			w("pkg/"+name, data)
-		}
-	}
-	w("main.go", []byte(`package main
+	// add, sub, mul64, shifts: leaf bodies the direct emitter handles. rotl
+	// (fn5) routes through a rotate helper CALL and must fall back per
+	// function.
+	opts := transpile.Options{DirectAsmFuncs: []string{"fn0", "fn1", "fn2", "fn4", "fn5"}}
+	dir, asm := writeProgram(t, testfixture.Wasm(t, "arith"), opts, false, `package main
 
 import (
 	"fmt"
 
-	"datest/pkg"
+	"prog/pkg"
 )
 
 func main() {
 	m := pkg.New()
 	fmt.Println(m.Add(2, 3), m.Add(2147483647, 1), m.Sub(10, 3), m.Mul64(6, 7), m.Shifts(1, 4), m.Rotl(1, 31), m.DivS(-20, 4), m.LtU(-1, 1))
 }
-`))
+`)
+	for _, want := range []string{"// direct-asm: fn0", "// direct-asm: fn1", "// direct-asm: fn2", "// direct-asm: fn4"} {
+		for _, file := range []string{"amd64.s", "arm64.s"} {
+			if got := strings.Count(asm[file], want); got != 1 {
+				t.Errorf("marker %q appears %d times in %s, want 1\n%s", want, got, file, asm[file])
+			}
+		}
+	}
 	// Same values the asmgen driver tests pin for the arith fixture.
 	const want = "5 -2147483648 7 42 1 -2147483648 -5 0"
 	for level, out := range goRunAtCPULevels(t, dir) {
@@ -107,87 +65,37 @@ func main() {
 // values travel as [2]uint64 pairs in 16-byte slots, and the values
 // must match the wazero-verified reference the gcasm test pins.
 func TestDirectAsmSimd(t *testing.T) {
-	bin := testfixture.Wasm(t, "cg_simd.wasm")
-	m, err := transpile.Parse(bytes.NewReader(bin))
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
 	var direct []string
 	for i := 0; i < 32; i++ {
 		direct = append(direct, fmt.Sprintf("fn%d", i))
 	}
-	var buf bytes.Buffer
-	res, err := transpile.Translate(&buf, m, transpile.Options{
-		Package:          "pkg",
-		OutputImportPath: "dasimd/pkg",
-		DirectAsmFuncs:   direct,
-	})
-	if err != nil {
-		t.Fatalf("translate: %v", err)
-	}
-	var asmAll strings.Builder
-	for name, data := range res.Files {
-		if strings.HasSuffix(name, ".s") {
-			asmAll.Write(data)
-		}
-	}
-	if !strings.Contains(asmAll.String(), "// direct-asm: fn") {
-		t.Errorf("no direct-asm bodies in the bundle; every function fell back")
-	}
-	// The arm64 direct-asm bodies must contain SPLICED SIMD ops
-	// (inline WORD-encoded NEON), not marshalled helper CALLs — a
-	// silent all-CALL body would pass the value checks while losing
-	// the entire point of the splice path.
-	if arm := string(res.Files["arm64.s"]); arm != "" {
-		start := strings.Index(arm, "// direct-asm: fn")
-		if start < 0 {
-			t.Errorf("arm64.s has no direct-asm bodies")
-		} else if !strings.Contains(arm[start:], "WORD $0x") {
-			t.Errorf("arm64 direct-asm bodies contain no spliced NEON")
-		}
-		if strings.Contains(arm[start:], "CALL ·simd_") {
-			// Some ops legitimately keep the CALL (no table entry);
-			// log for visibility without failing.
-			t.Logf("arm64 direct-asm bodies still contain some simd helper CALLs (ops without splice-table entries)")
-		}
-	}
-
-	dir := t.TempDir()
-	w := func(rel string, data []byte) {
-		p := filepath.Join(dir, rel)
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(p, data, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	w("go.mod", []byte("module dasimd\n\ngo 1.25.0\n"))
-	if buf.Len() > 0 {
-		w("pkg/gen.go", buf.Bytes())
-	}
-	for _, set := range []map[string][]byte{res.Files, res.Sidecars, res.AuxFiles} {
-		for name, data := range set {
-			if len(data) == 0 {
-				continue
-			}
-			w("pkg/"+name, data)
-		}
-	}
-	w("main.go", []byte(`package main
+	dir, asm := writeProgram(t, testfixture.Wasm(t, "cg_simd.wasm"), transpile.Options{DirectAsmFuncs: direct}, false, `package main
 
 import (
 	"fmt"
 
-	"dasimd/pkg"
+	"prog/pkg"
 )
 
 func main() {
 	m := pkg.New()
 	fmt.Println(m.Intarith(-123456, 789), m.Widen(-32768, 32767), m.Memv(0), m.Shuf(0x55), m.Cmpmask(-5, 3))
 }
-`))
-	// Values verified against the wazero reference (see TestGcasmSimd).
+`)
+	// The arm64 direct-asm bodies must contain SPLICED SIMD ops
+	// (inline WORD-encoded NEON), not marshalled helper CALLs — a
+	// silent all-CALL body would pass the value checks while losing
+	// the entire point of the splice path.
+	arm := asm["arm64.s"]
+	if start := strings.Index(arm, "// direct-asm: fn"); start < 0 {
+		t.Errorf("arm64.s has no direct-asm bodies")
+	} else if !strings.Contains(arm[start:], "WORD $0x") {
+		t.Errorf("arm64 direct-asm bodies contain no spliced NEON")
+	}
+
+	// Values verified against the wazero reference (see
+	// TestGcasmSimdDifferential).
 	const want = "1646524174 2147451134 437725748 176 131342"
 	for level, out := range goRunAtCPULevels(t, dir) {
 		if got := strings.TrimSpace(out); got != want {
@@ -244,11 +152,8 @@ func canExecArm64(t *testing.T) bool {
 // backend across a range of trip counts, on amd64 and natively on
 // arm64.
 func TestDirectAsmSimdLoop(t *testing.T) {
+	t.Parallel()
 	bin := testfixture.Wasm(t, "cg_simd_loopsum")
-	m, err := transpile.Parse(bytes.NewReader(bin))
-	if err != nil {
-		t.Fatal(err)
-	}
 	translate := func(importPath string, direct []string) (string, map[string][]byte) {
 		m2, err := transpile.Parse(bytes.NewReader(bin))
 		if err != nil {
@@ -259,20 +164,23 @@ func TestDirectAsmSimdLoop(t *testing.T) {
 			Package:          importPath[strings.LastIndex(importPath, "/")+1:],
 			OutputImportPath: importPath,
 			DirectAsmFuncs:   direct,
+			// Neither applies to a loop of this shape: it stays as it is.
+			SIMDUnroll: 4,
+			FuseLoops:  true,
 		})
 		if err != nil {
 			t.Fatalf("translate %s: %v", importPath, err)
 		}
+		requireAmd64Baseline(t, res.Files)
 		return buf.String(), mergeFiles(res.Files, res.Sidecars, res.AuxFiles)
 	}
-	_ = m
 	refSrc, refFiles := translate("dasl/ref", nil)
 	dirSrc, dirFiles := translate("dasl/dir", []string{"fn0"})
 
 	// The direct bundle's arm64 body must be a spliced, coalesced
 	// loop: the marker proves direct-asm fired, R19 proves a carry
 	// got a splice-safe register home.
-	arm := string(dirFiles["arm64.s"])
+	arm, _ := testfixture.ExpandAsmMacros(string(dirFiles["arm64.h"]))
 	start := strings.Index(arm, "// direct-asm: fn0")
 	if start < 0 {
 		t.Fatalf("fn0 fell back; no direct-asm body in arm64.s")
@@ -392,7 +300,7 @@ func TestDirectAsmExc(t *testing.T) {
 	// an exc op the emitters no longer cover.
 	var asmAll strings.Builder
 	for name, data := range dirFiles {
-		if strings.HasSuffix(name, ".s") {
+		if strings.HasSuffix(name, ".h") {
 			asmAll.Write(data)
 		}
 	}
@@ -519,6 +427,7 @@ func mergeFiles(sets ...map[string][]byte) map[string][]byte {
 // TestDirectAsmDeterministic: translating a module again gives the same
 // direct-asm bodies, and they satisfy go vet, on amd64 and arm64.
 func TestDirectAsmDeterministic(t *testing.T) {
+	t.Parallel()
 	bin := testfixture.Wasm(t, "cg_atomics_rmw_m64.wasm")
 	var direct []string
 	for i := range 64 {

@@ -8,65 +8,11 @@ import (
 	"regexp"
 	"strings"
 	"testing"
-	"unicode"
 
 	"github.com/goccy/wasm2go/internal/codegen"
 	"github.com/goccy/wasm2go/internal/testfixture"
 	"github.com/goccy/wasm2go/internal/wasm"
 )
-
-var asmDefineRe = regexp.MustCompile(`^#define (\S+) (\S+)$`)
-
-// isAsmIdentRune reports whether the assembler's lexer reads r, at index i
-// of an identifier, as part of it (cmd/asm/internal/lex's isIdentRune).
-func isAsmIdentRune(r rune, i int) bool {
-	return unicode.IsLetter(r) || r == '_' || r == '·' || r == '∕' || (i > 0 && unicode.IsDigit(r))
-}
-
-// expandAsmMacros returns src as the assembler's preprocessor reads it:
-// each #define line left empty (so every other line keeps its number) and
-// each identifier that names a macro replaced by the macro's body.
-// Comments are copied as they are. It also returns the macros.
-func expandAsmMacros(src string) (string, map[string]string) {
-	macros := map[string]string{}
-	lines := strings.Split(src, "\n")
-	for i, ln := range lines {
-		if m := asmDefineRe.FindStringSubmatch(ln); m != nil {
-			macros[m[1]] = m[2]
-			lines[i] = ""
-		}
-	}
-	var b strings.Builder
-	for i, ln := range lines {
-		if i > 0 {
-			b.WriteByte('\n')
-		}
-		code, comment := ln, ""
-		if c := strings.Index(ln, "//"); c >= 0 {
-			code, comment = ln[:c], ln[c:]
-		}
-		rs := []rune(code)
-		for j := 0; j < len(rs); {
-			if !isAsmIdentRune(rs[j], 0) {
-				b.WriteRune(rs[j])
-				j++
-				continue
-			}
-			k := j + 1
-			for k < len(rs) && isAsmIdentRune(rs[k], k-j) {
-				k++
-			}
-			tok := string(rs[j:k])
-			if body, ok := macros[tok]; ok {
-				tok = body
-			}
-			b.WriteString(tok)
-			j = k
-		}
-		b.WriteString(comment)
-	}
-	return b.String(), macros
-}
 
 // macroBundleTree returns the files the gcasm backend writes for a
 // fixture translated into multi-package output under the chunk byte
@@ -98,7 +44,7 @@ func macroBundleTree(t *testing.T, fixture, importPath string, chunkBytes int) m
 }
 
 // macroShapeRe matches an identifier of the shape asmMacros reserves for
-// its macros; it is applied to text expandAsmMacros returns.
+// its macros; it is applied to text testfixture.ExpandAsmMacros returns.
 var macroShapeRe = regexp.MustCompile(`(^|[^A-Za-z0-9_·∕])([A-Z][a-z][A-Za-z0-9_]*)`)
 
 // TestAsmMacrosAssembleSame: each .s file of a multi-package bundle
@@ -135,11 +81,13 @@ func TestAsmMacrosAssembleSame(t *testing.T) {
 	} {
 		tree := macroBundleTree(t, tc.fixture, importPath, tc.chunkBytes)
 		for name, data := range tree {
-			arch := strings.TrimSuffix(filepath.Base(name), ".s")
-			if !strings.HasSuffix(name, ".s") || (arch != "amd64" && arch != "arm64") {
+			// The body of an assembly file is in the file it includes.
+			arch := strings.TrimSuffix(filepath.Base(name), ".h")
+			if !strings.HasSuffix(name, ".h") || (arch != "amd64" && arch != "arm64") {
 				continue
 			}
-			expanded, macros := expandAsmMacros(string(data))
+			stub := tree[strings.TrimSuffix(name, ".h")+".s"]
+			expanded, macros := testfixture.ExpandAsmMacros(string(data))
 			for _, line := range strings.Split(expanded, "\n") {
 				if c := strings.Index(line, "//"); c >= 0 {
 					line = line[:c]
@@ -151,9 +99,14 @@ func TestAsmMacrosAssembleSame(t *testing.T) {
 			if len(macros) == 0 {
 				continue
 			}
-			for k := range macros {
-				used[k[:2]] = true
+			for k, body := range macros {
+				if isSymbolMacroBody(body) {
+					used[k[:2]] = true
+					continue
+				}
+				used["instruction"] = true
 			}
+			assertInstructionMacrosStandAlone(t, tc.fixture+"/"+name, string(data), macros)
 			pkgPath := importPath
 			if d := filepath.Dir(name); d != "." {
 				pkgPath += "/" + d
@@ -162,7 +115,10 @@ func TestAsmMacrosAssembleSame(t *testing.T) {
 			for i, text := range []string{string(data), expanded} {
 				dir := t.TempDir()
 				src := filepath.Join(dir, arch+".s")
-				if err := os.WriteFile(src, []byte(text), 0o644); err != nil {
+				if err := os.WriteFile(src, stub, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, arch+".h"), []byte(text), 0o644); err != nil {
 					t.Fatal(err)
 				}
 				obj := filepath.Join(dir, "out.o")
@@ -181,10 +137,124 @@ func TestAsmMacrosAssembleSame(t *testing.T) {
 			}
 		}
 	}
-	for _, stem := range []string{"Fn", "Hp", "To", "Tb", "Ts", "Ty", "Ls", "Po"} {
+	for _, stem := range []string{"Fn", "Hp", "To", "Tb", "Ts", "Ty", "Ls", "Po", "instruction"} {
 		if !used[stem] {
 			t.Errorf("no file names a symbol by a %s macro; the fixtures no longer exercise it", stem)
 		}
+	}
+}
+
+// isSymbolMacroBody reports whether a macro's body is a symbol (·gcasmH0,
+// runtime·arm64HasATOMICS, github·com∕user∕mod∕p3·Fn12) and not an
+// instruction: a symbol is one identifier that holds a "·", and no
+// instruction is (a mnemonic holds none, and an operand follows a
+// space or a tab).
+func isSymbolMacroBody(body string) bool {
+	return strings.Contains(body, "·") && !strings.ContainsAny(body, " \t")
+}
+
+// lexerIdentifiers returns every identifier the assembler's lexer could
+// read in text, found without asmIdentifiers, which the generator uses:
+// from each character that can start an identifier, the longest run of
+// identifier characters. (An identifier that starts inside a longer run
+// is one the lexer reads only after a number; taking those too costs
+// nothing here.)
+func lexerIdentifiers(text string) map[string]bool {
+	set := map[string]bool{}
+	rs := []rune(text)
+	for j := range rs {
+		if !testfixture.IsAsmIdentRune(rs[j], 0) {
+			continue
+		}
+		k := j + 1
+		for k < len(rs) && testfixture.IsAsmIdentRune(rs[k], k-j) {
+			k++
+		}
+		set[string(rs[j:k])] = true
+	}
+	return set
+}
+
+// assertInstructionMacrosStandAlone fails if the name of an instruction
+// macro of the file src stands anywhere but where compactAsm writes it:
+// as a whole instruction of a body (a line, or a part of one between
+// semicolons). A name inside an instruction, in a label, on a TEXT or
+// DATA line or in another macro's body would be an identifier of the file
+// that the preprocessor replaces by the macro's instruction. This is what
+// comparing the objects cannot show: ExpandAsmMacros replaces such an
+// identifier as the preprocessor does.
+func assertInstructionMacrosStandAlone(t *testing.T, file, src string, macros map[string]string) {
+	t.Helper()
+	instr := map[string]bool{}
+	for k, body := range macros {
+		if !isSymbolMacroBody(body) {
+			instr[k] = true
+		}
+	}
+	for k, body := range macros {
+		for id := range lexerIdentifiers(body) {
+			if instr[id] {
+				t.Errorf("%s: the body of macro %s holds the instruction macro %s", file, k, id)
+			}
+		}
+	}
+	for _, line := range strings.Split(src, "\n") {
+		if strings.HasPrefix(line, "#define ") {
+			continue
+		}
+		for _, part := range strings.Split(line, ";") {
+			if instr[part] {
+				continue
+			}
+			for id := range lexerIdentifiers(part) {
+				if instr[id] {
+					t.Errorf("%s: %q holds the instruction macro %s", file, part, id)
+				}
+			}
+		}
+	}
+}
+
+// TestInstructionMacrosExpandToSpelled: the instruction macros compactAsm
+// defines stand for the instructions they replace. The assembly of each
+// fixture's bundle, with its macros expanded and one instruction to a
+// line again, is compacted with and without instruction macros; with its
+// macros expanded, the first text is the second. (Comparing a file's
+// object with the object of its own expansion, as
+// TestAsmMacrosAssembleSame does, cannot show a macro that is defined as
+// another instruction.)
+func TestInstructionMacrosExpandToSpelled(t *testing.T) {
+	const importPath = "github.com/gentest/pkg"
+	named := 0
+	for _, fixture := range []string{"cg_indirect", "cg_memops", "cg_numerics", "cg_mem64"} {
+		for name, data := range macroBundleTree(t, fixture, importPath, 64) {
+			if !strings.HasSuffix(name, ".h") {
+				continue
+			}
+			expanded, _ := testfixture.ExpandAsmMacros(string(data))
+			var lines []string
+			for _, line := range strings.Split(strings.TrimLeft(expanded, "\n"), "\n") {
+				if line == "" || strings.HasPrefix(line, "TEXT ") || strings.HasPrefix(line, "DATA ") || strings.HasPrefix(line, "GLOBL ") || strings.Contains(line, "//") {
+					lines = append(lines, line)
+					continue
+				}
+				for _, instr := range strings.Split(line, ";") {
+					lines = append(lines, "\t"+instr)
+				}
+			}
+			text := strings.Join(lines, "\n")
+			spelled := compactAsm(text, nil)
+			macros := asmMacros{}
+			compacted := compactAsm(text, macros)
+			named += len(macros)
+			got, _ := testfixture.ExpandAsmMacros(macros.defines() + compacted)
+			if got = strings.TrimLeft(got, "\n"); got != spelled {
+				t.Errorf("%s/%s: the text with its instruction macros expanded is not the text without them", fixture, name)
+			}
+		}
+	}
+	if named == 0 {
+		t.Error("no instruction macro is defined; the fixtures no longer exercise them")
 	}
 }
 

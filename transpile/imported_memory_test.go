@@ -16,6 +16,7 @@ import (
 // and a function import declared after the memory import is bound to
 // its own import. GrowMemory sizes it and ReleaseMemory gives it back.
 func TestImportedMemoryIsBackedByTheModule(t *testing.T) {
+	t.Parallel()
 	entry := []string{"load", "pages", "sum", "word_addr", "counter", "bump"}
 	for _, c := range []struct {
 		name string

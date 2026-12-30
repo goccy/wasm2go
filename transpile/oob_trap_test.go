@@ -75,6 +75,7 @@ func runOOBPrograms(t *testing.T, fixture, mainSrc string, fns []int, direct boo
 					directNames = names
 				}
 				dir := buildOOBProgram(t, bin, multi, pure, mainSrc, directNames)
+				t.Parallel()
 				if !pure {
 					requireAsmBodies(t, dir, names, direct)
 				}
@@ -95,7 +96,7 @@ func requireAsmBodies(t *testing.T, dir string, names []string, direct bool) {
 	t.Helper()
 	var asm strings.Builder
 	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() || filepath.Ext(path) != ".s" {
+		if err != nil || d.IsDir() || filepath.Ext(path) != ".h" {
 			return err
 		}
 		data, err := os.ReadFile(path)
@@ -122,7 +123,7 @@ func requireAsmBodies(t *testing.T, dir string, names []string, direct bool) {
 func buildOOBProgram(t *testing.T, bin []byte, multi, pure bool, mainSrc string, direct []string) string {
 	t.Helper()
 	if multi {
-		t.Cleanup(transpile.SetMultiPackageThreshold(0))
+		defer transpile.SetMultiPackageThreshold(0)()
 	}
 	m, err := transpile.Parse(bytes.NewReader(bin))
 	if err != nil {
@@ -143,6 +144,7 @@ func buildOOBProgram(t *testing.T, bin []byte, multi, pure bool, mainSrc string,
 	if err != nil {
 		t.Fatalf("translate: %v", err)
 	}
+	requireAmd64Baseline(t, res.Files)
 	dir := t.TempDir()
 	write := func(rel string, data []byte) {
 		p := filepath.Join(dir, rel)

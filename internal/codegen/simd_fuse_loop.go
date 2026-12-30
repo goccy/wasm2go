@@ -124,7 +124,7 @@ func matchCountdownLoop(sc *simdScalarizer, f *ast.ForStmt) (*countdownLoop, boo
 		return nil, false
 	}
 	wide := false
-	if _, cok, w := loopConstValue(bin.Y); cok {
+	if _, cok, w := loopConstValue(sc.definition(bin.Y)); cok {
 		wide = w
 	} else if _, iok := bin.Y.(*ast.Ident); !iok {
 		return nil, false
@@ -277,6 +277,17 @@ func matchEqZero(e ast.Expr, wide bool) (id *ast.Ident, isWide, ok bool) {
 // drive matchCountdownLoop without a scalarizer.
 func (sc *simdScalarizer) wideCounters() bool {
 	return sc != nil && sc.em != nil && sc.em.mem64
+}
+
+// definition returns what a local of one assignment is assigned, and any
+// other expression as it is. Nil-safe, as wideCounters.
+func (sc *simdScalarizer) definition(e ast.Expr) ast.Expr {
+	if id, ok := e.(*ast.Ident); ok && sc != nil {
+		if def := sc.defBind[id.Name]; def != nil {
+			return def.Rhs[0]
+		}
+	}
+	return e
 }
 
 // loopReject logs a fused-loop upgrade refusal under Options.FuseDebug
@@ -643,7 +654,7 @@ func identUses(stmts []ast.Stmt) map[string]int {
 func (sc *simdScalarizer) tryFuseLoop(f *ast.ForStmt, prelude *[]ast.Stmt) (ast.Stmt, bool) {
 	// Opt-in while the splicer support matures; the retranspile
 	// pipeline enables it explicitly.
-	if sc.em.t == nil || !sc.em.t.opts.FuseLoops {
+	if sc.em.t == nil || !sc.em.t.opts.FuseLoops || !sc.em.t.simdBoundsMemOK() {
 		return sc.loopReject("L421")
 	}
 	cl, ok := matchCountdownLoop(sc, f)

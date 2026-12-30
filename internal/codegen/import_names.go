@@ -1,0 +1,177 @@
+package codegen
+
+import (
+	"fmt"
+	"go/ast"
+	"go/token"
+	"slices"
+
+	"github.com/goccy/wasm2go/internal/wasm"
+)
+
+// The names of imports are any strings. A Go name made of one is changed
+// where another import, or something the generated package has of its own, has
+// that name.
+
+// nameSpace holds the names taken in a scope.
+type nameSpace map[string]bool
+
+// unique takes name, or name with the first number that makes it a name not
+// taken yet, and returns it.
+func (ns nameSpace) unique(name string) string {
+	u := name
+	for n := 2; ns[u]; n++ {
+		u = fmt.Sprintf("%s_%d", name, n)
+	}
+	ns[u] = true
+	return u
+}
+
+// importNames are the Go names of what the module imports.
+type importNames struct {
+	// ifaces, fields and params have, for each import module, the names of
+	// its interface, and of the Module's field and the constructors'
+	// parameter that hold the host's implementation. Each field and
+	// parameter is one node of the syntax tree wherever it stands, whose
+	// name is final when resolveImportNames has run.
+	ifaces         map[string]string
+	fields, params map[string]*ast.Ident
+	// methods has the interfaces' methods.
+	methods map[importKey]string
+}
+
+// importKey is what makes two function imports the same: a module can import
+// a function more than once, and may give it another type then.
+type importKey struct {
+	module, name, params, results string
+}
+
+func (t *translator) importKey(imp wasm.Import) importKey {
+	key := importKey{module: servingModule(imp.Module), name: imp.Name}
+	if !servedByWASI(imp.Module) { // whose functions have one type each
+		ft := t.mod.Types[imp.TypeIdx]
+		key.params, key.results = string(ft.Params), string(ft.Results)
+	}
+	return key
+}
+
+// nameImports sets t.importNames.
+func (t *translator) nameImports() {
+	n := importNames{ifaces: map[string]string{}, fields: map[string]*ast.Ident{}, params: map[string]*ast.Ident{}, methods: map[importKey]string{}}
+	ifaces, methods := nameSpace{}, map[string]nameSpace{}
+	for _, mod := range t.importedModules {
+		id := MangleID(mod)
+		// The assembly bundle finds the interfaces by the end of their names.
+		n.ifaces[mod] = ifaces.unique(capitalize(id)) + "Imports"
+		n.fields[mod], n.params[mod] = newID(t.fieldName(id)), newID(id)
+		methods[mod] = nameSpace{}
+	}
+	for _, imp := range t.mod.Imports {
+		if imp.Kind != wasm.ImportFunc || importHandledInternally(imp) {
+			continue
+		}
+		key := t.importKey(imp)
+		if _, ok := n.methods[key]; !ok {
+			n.methods[key] = methods[key.module].unique(t.importMethodStem(imp))
+		}
+	}
+	t.importNames = n
+}
+
+// addVariable adds to idents those in scope that are the variable v, which
+// scope declares after it has evaluated the values.
+func addVariable(idents map[*ast.Ident]bool, scope ast.Node, v *ast.Ident, values []ast.Expr) {
+	ast.Inspect(scope, func(n ast.Node) bool {
+		if e, ok := n.(ast.Expr); ok && slices.Contains(values, e) {
+			return false
+		}
+		if id, ok := n.(*ast.Ident); ok && id.Name == v.Name {
+			idents[id] = true
+		}
+		return true
+	})
+}
+
+// resolveImportNames changes the names of the fields and of the parameters
+// that hold the implementations of the import modules where something else has
+// them. decls have the Module, its methods and its constructors.
+func (t *translator) resolveImportNames(decls []ast.Decl) {
+	fields, params := nameSpace{"_": true}, nameSpace{"_": true}
+	if t.opts.StepBudget {
+		for _, method := range []string{"Interrupt", "SetStepLimit", "Steps"} { // of steps.go.txt
+			fields[method] = true
+		}
+	}
+	imported := map[*ast.Ident]bool{}
+	for _, mod := range t.importedModules {
+		imported[t.importNames.fields[mod]], imported[t.importNames.params[mod]] = true, true
+	}
+	// constructor takes the names of a constructor's other parameters, and
+	// those its body uses that a parameter of the same name would hide.
+	constructor := func(fd *ast.FuncDecl) {
+		for _, p := range fd.Type.Params.List {
+			if name := p.Names[0]; !imported[name] {
+				params[name.Name] = true
+			}
+		}
+		visible := map[*ast.Ident]bool{} // whatever the parameters are called
+		ast.Inspect(fd.Body, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.SelectorExpr:
+				visible[n.Sel] = true
+			case *ast.IfStmt:
+				if init, ok := n.Init.(*ast.AssignStmt); ok && init.Tok == token.DEFINE {
+					for _, v := range init.Lhs {
+						addVariable(visible, n, v.(*ast.Ident), init.Rhs)
+					}
+				}
+			case *ast.FuncLit:
+				for _, p := range n.Type.Params.List {
+					for _, v := range p.Names {
+						addVariable(visible, n, v, nil)
+					}
+				}
+			case *ast.Ident:
+				if !imported[n] && !visible[n] {
+					params[n.Name] = true
+				}
+			}
+			return true
+		})
+	}
+	for _, d := range decls {
+		switch d := d.(type) {
+		case *ast.GenDecl:
+			for _, spec := range d.Specs {
+				if ts, ok := spec.(*ast.TypeSpec); ok && ts.Name.Name == "Module" {
+					for _, f := range ts.Type.(*ast.StructType).Fields.List {
+						for _, name := range f.Names {
+							if !imported[name] {
+								fields[name.Name] = true
+							}
+						}
+					}
+				}
+			}
+		case *ast.FuncDecl:
+			if d.Recv != nil {
+				if star, ok := d.Recv.List[0].Type.(*ast.StarExpr); ok {
+					if id, ok := star.X.(*ast.Ident); ok && id.Name == "Module" {
+						fields[d.Name.Name] = true
+					}
+				}
+				continue
+			}
+			for _, p := range d.Type.Params.List {
+				if len(p.Names) > 0 && imported[p.Names[0]] {
+					constructor(d)
+					break
+				}
+			}
+		}
+	}
+	for _, mod := range t.importedModules {
+		field, param := t.importNames.fields[mod], t.importNames.params[mod]
+		field.Name, param.Name = fields.unique(field.Name), params.unique(param.Name)
+	}
+}

@@ -402,7 +402,7 @@ func TestX64LoopHoistsRangeChecks(t *testing.T) {
 	pre, body := asm[:loopStart], asm[loopStart:]
 	// The prologue computes iters-1, scales by the stride, and checks
 	// once (guarded against the zero-iteration entry).
-	for _, want := range []string{"SHRQ $2, R12", "JZ gcasmfxh9_0", "IMUL3Q $34, R12, R12", "gcasmfxh9_0:"} {
+	for _, want := range []string{"JCS gcasmfxh9", "SHRQ $2, AX", "SUBQ $1, AX", "IMUL3Q $34, AX, AX", "gcasmfxh9:"} {
 		if !strings.Contains(pre, want) {
 			t.Errorf("prologue missing %q:\n%s", want, pre)
 		}
@@ -475,9 +475,9 @@ func TestX64LoopHoistsChecksFloorForm(t *testing.T) {
 		t.Fatalf("no loop label:\n%s", asm)
 	}
 	pre, body := asm[:loopStart], asm[loopStart:]
-	// iters-1 = counter - (thresh+1), clamped at zero, scaled by the
-	// bump, plus both chain terms and the widest end offset (8+16).
-	for _, want := range []string{"SUBQ $2, R12", "JGE gcasmfxh7_", "XORL R12, R12", "IMUL3Q $136, R12, R12", "ADDQ $24, R12"} {
+	// iters-1 = (counter-1) - thresh, scaled by the bump and left out if
+	// negative, plus both chain terms and the widest end offset (8+16).
+	for _, want := range []string{"LEAL -1(DI), AX", "SUBL $1, AX", "JLT gcasmfxh7_0", "IMUL3Q $136, AX, AX", "ADDQ $24, R12"} {
 		if !strings.Contains(pre, want) {
 			t.Errorf("prologue missing %q:\n%s", want, pre)
 		}

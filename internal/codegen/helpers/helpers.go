@@ -3895,8 +3895,7 @@ func simdEA64(m *Module, addr int64, offset int64, size uint64) uint64 {
 
 // The simd_m64_* family: the OpSimdMemCall helpers for a memory64
 // module. Same lane semantics as the simd_v128_* family, u64
-// addressing, always called (never rewritten to the pair/splice
-// forms, which assume 32-bit addresses).
+// addressing.
 
 //go:noinline
 func simd_m64_v128_load(m *Module, addr int64, offset int64) [2]uint64 {
@@ -3913,9 +3912,8 @@ func simd_m64_v128_load(m *Module, addr int64, offset int64) [2]uint64 {
 //
 //go:noinline
 func simd_m64_v128_load_rng(m *Module, addr int64, offset int64, rlo int64, span int64) [2]uint64 {
-	// addr is a valid guest pointer (< the 2^48 hard cap, so
-	// non-negative as int64); rlo is a small signed window start and
-	// span a small positive length, so the signed sum cannot overflow.
+	// An addr of 2^63 or more is past all memory. With a small rlo, start
+	// is negative or still past it; else start plus span cannot wrap.
 	start := addr + rlo
 	if start < 0 || uint64(start)+uint64(span) > m.memSize.Load() {
 		wasm_trap_simd_oob()

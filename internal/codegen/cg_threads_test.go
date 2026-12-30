@@ -182,6 +182,7 @@ func filesWithAux(res codegen.Result) map[string][]byte {
 
 func runGoSnippetThreads(t *testing.T, generated, mainSrc string, sidecars map[string][]byte, auxFiles map[string][]byte, race bool) string {
 	t.Helper()
+	buildInParallel(t)
 	dir := writeGoSnippet(t, generated, mainSrc, sidecars, auxFiles)
 	runArgs := []string{"run"}
 	if race {

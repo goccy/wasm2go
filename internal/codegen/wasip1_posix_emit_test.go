@@ -69,6 +69,7 @@ func translateImport(mod, name string) error {
 // fd_dup2, ...); a function wasip1_posix_extension does not have is refused
 // under it.
 func TestImportsAreServedUnderTheirModuleOnly(t *testing.T) {
+	var served [][2]string
 	for _, c := range []struct {
 		mod, name string
 		ok        bool
@@ -103,14 +104,15 @@ func TestImportsAreServedUnderTheirModuleOnly(t *testing.T) {
 		{"wasip1_posix_extension", "path_filestat_mode", false},
 		{"wasip1_posix_extension", "fd_write", false},
 	} {
-		err := translateImport(c.mod, c.name)
-		if c.ok && err != nil {
-			t.Errorf("import %s.%s: %v", c.mod, c.name, err)
-		}
-		if !c.ok && err == nil {
+		if c.ok {
+			served = append(served, [2]string{c.mod, c.name})
+		} else if err := translateImport(c.mod, c.name); err == nil {
 			t.Errorf("import %s.%s translated; want it refused", c.mod, c.name)
 		}
 	}
+	// One module imports all that are served: a translation holds the whole
+	// native WASI, whatever it imports of it.
+	translatedImports(t, served...)
 }
 
 // translatedImports translates a module that imports the given functions,
@@ -145,15 +147,10 @@ func interfaceMethods(t *testing.T, src, iface, method string) int {
 }
 
 // A function imported under both wasip1_posix_extension and wasi_snapshot_preview1
-// is one method of the interface; two imports of another module whose
-// names make the same method name stay two.
+// is one method of the interface.
 func TestOneMethodForAnImportOfBothWASIModules(t *testing.T) {
 	src := translatedImports(t, [2]string{"wasi_snapshot_preview1", "pipe"}, [2]string{"wasip1_posix_extension", "pipe"})
 	if n := interfaceMethods(t, src, "Wasi_snapshot_preview1Imports", "Pipe"); n != 1 {
 		t.Errorf("pipe imported under both modules is %d methods, want 1", n)
-	}
-	src = translatedImports(t, [2]string{"env", "foo"}, [2]string{"env", "Foo"})
-	if n := interfaceMethods(t, src, "EnvImports", "Foo"); n != 2 {
-		t.Errorf("env.foo and env.Foo are %d methods, want 2", n)
 	}
 }

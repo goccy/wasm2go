@@ -13,6 +13,7 @@ import (
 // host (CI runs this test with GOARCH=386 too), and with the instance limit
 // the memory is the size asked for.
 func TestSharedMem64AboveHostInt(t *testing.T) {
+	t.Parallel()
 	const want = `memory 131072
 load8 7`
 	for _, backend := range []string{"pure", "asm"} {

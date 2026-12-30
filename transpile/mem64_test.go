@@ -31,7 +31,12 @@ func buildMem64With(t *testing.T, fixture, mainBody string, opts transpile.Optio
 // options (Package and OutputImportPath are set here).
 func buildMem64Main(t *testing.T, fixture, mainSrc string, opts transpile.Options) string {
 	t.Helper()
-	bin := testfixture.Wasm(t, fixture)
+	return buildMem64Bin(t, testfixture.Wasm(t, fixture), mainSrc, opts)
+}
+
+// buildMem64Bin is buildMem64Main with the module itself.
+func buildMem64Bin(t *testing.T, bin []byte, mainSrc string, opts transpile.Options) string {
+	t.Helper()
 	m, err := transpile.Parse(bytes.NewReader(bin))
 	if err != nil {
 		t.Fatal(err)
@@ -42,6 +47,7 @@ func buildMem64Main(t *testing.T, fixture, mainSrc string, opts transpile.Option
 	if err != nil {
 		t.Fatalf("translate: %v", err)
 	}
+	requireAmd64Baseline(t, res.Files)
 	dir := t.TempDir()
 	w := func(rel string, data []byte) {
 		p := filepath.Join(dir, rel)
@@ -86,6 +92,7 @@ func runMem64(t *testing.T, dir string) string {
 // hand from the fixture — wazero has no memory64 support to diff
 // against.
 func TestMem64Semantics(t *testing.T) {
+	t.Parallel()
 	dir := buildMem64(t, "cg_mem64.wasm", `	m := pkg.New()
 	fmt.Println(m.Rw(100, 0x1122334455667788))
 	fmt.Println(m.Rw8(200, -1))
@@ -190,34 +197,21 @@ func TestMem64BeyondFourGiB(t *testing.T) {
 //
 // It runs both as single-file output and as multi-package output, where
 // the exports are free functions of the main package: the multi-package
-// run checks that wasm64 multi-package output with WASI runs.
+// run checks that wasm64 multi-package output with WASI runs. That output
+// also builds for every system the native WASI has files of, whatever the
+// host is: each of those files reaches the output.
 func TestMem64Wasip1Hello(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		threshold int
-		mainBody  string
-		imports   []string
-	}{
-		{"single-file", -1, "m := pkg.NewWithWASI(pkg.NewWASI(pkg.HostWASIConfig()))\n\tm.Start()", nil},
-		{"multi-package", 0, "pkg.Start(pkg.NewWithWASI(base.NewWASI(base.HostWASIConfig())))", []string{"m64wasi/pkg/base"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			defer transpile.SetMultiPackageThreshold(tc.threshold)()
-			got := runMem64Wasip1(t, "../testdata/wasip1_mem64_hello.wasm", tc.mainBody, tc.imports...)
-			want := "hello wasm64: sizeof(void*)=8 sizeof(size_t)=8\nmalloc(67108864) ok, p[last]=-91"
-			if got != want {
-				t.Errorf("wasip1 mem64 output:\ngot:  %q\nwant: %q", got, want)
-			}
-		})
+	const want = "hello wasm64: sizeof(void*)=8 sizeof(size_t)=8\nmalloc(67108864) ok, p[last]=-91"
+	dir := buildWithPackageBytes(0, func() string {
+		return writeMem64Wasip1(t, "../testdata/wasip1_mem64_hello.wasm", "pkg.Start(pkg.NewWithWASI(base.NewWASI(base.HostWASIConfig())))", "m64wasi/pkg/base")
+	})
+	t.Parallel()
+	if got := runMem64(t, dir); got != want {
+		t.Errorf("multi-package output:\ngot:  %q\nwant: %q", got, want)
 	}
-}
-
-// The multi-package output with WASI builds for every system the native
-// WASI has files of, whatever the host is: each of those files reaches the
-// output.
-func TestMem64Wasip1MultiPackageBuildsForEachSystem(t *testing.T) {
-	defer transpile.SetMultiPackageThreshold(0)()
-	dir := writeMem64Wasip1(t, "../testdata/wasip1_mem64_hello.wasm", "pkg.Start(pkg.NewWithWASI(base.NewWASI(base.HostWASIConfig())))", "m64wasi/pkg/base")
+	if got := runMem64Wasip1(t, "../testdata/wasip1_mem64_hello.wasm", "m := pkg.NewWithWASI(pkg.NewWASI(pkg.HostWASIConfig()))\n\tm.Start()"); got != want {
+		t.Errorf("single-file output:\ngot:  %q\nwant: %q", got, want)
+	}
 	for _, target := range [][]string{
 		{"GOOS=linux", "GOARCH=amd64"},
 		{"GOOS=linux", "GOARCH=arm64"},
@@ -276,6 +270,7 @@ func TestMem64Wasip1MultiPackageBuildsForEachSystem(t *testing.T) {
 //		return 0;
 //	}
 func TestMem64Wasip1CppException(t *testing.T) {
+	t.Parallel()
 	// The wasm imports the env.__cpp_exception tag alongside wasi, so
 	// the constructor takes an (unused, tag-only) env interface too.
 	got := runMem64Wasip1(t, "../testdata/wasip1_mem64_cpp_eh.wasm",
