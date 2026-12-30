@@ -37,7 +37,6 @@ import (
 //     code growth structurally and makes recursion impossible;
 //   - no try (EH) in the callee, and the CALLER must not be in
 //     mutable-locals mode (its local indices would collide);
-//   - ≤1 result (same limit as handleCall);
 //   - size caps, all env-tunable for experiments (see below).
 
 // inline policy caps. Chosen from the SpiderMonkey cpubench hot set
@@ -197,7 +196,7 @@ func scanBodyForInline(body []byte, a *inlineAnalysis, info *fnInlineInfo) error
 
 // shouldInline reports whether the direct call to funcIdx should be
 // inlined at this call site.
-func (ls *lowerState) shouldInline(funcIdx uint32, ft wasm.FuncType) bool {
+func (ls *lowerState) shouldInline(funcIdx uint32) bool {
 	// Depth 1 only: a call inside an inline frame stays a call. This
 	// is what makes non-leaf inlining terminate — without it, two
 	// small functions calling each other expand forever.
@@ -213,9 +212,6 @@ func (ls *lowerState) shouldInline(funcIdx uint32, ft wasm.FuncType) bool {
 	// Refusing such callees also keeps the check-and-branch out of spliced
 	// bodies entirely.
 	if ls.mayThrowCall(funcIdx) {
-		return false
-	}
-	if len(ft.Results) > 1 {
 		return false
 	}
 	if ls.inlineInfo == nil {

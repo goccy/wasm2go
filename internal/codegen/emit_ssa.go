@@ -10,6 +10,7 @@ import (
 
 	"github.com/goccy/wasm2go/internal/emit"
 	"github.com/goccy/wasm2go/internal/ssa"
+	"github.com/goccy/wasm2go/internal/wasm"
 )
 
 // ssaEmitter carries the codegen state needed during SSA emission
@@ -670,7 +671,7 @@ func (em *ssaEmitter) emitBlockInto(blk *ssa.Block, out *[]ast.Stmt, ec *emitCtx
 	}
 	for i := 0; i < valuesEnd; i++ {
 		v := blk.Values[i]
-		if v.Op == ssa.OpPhi {
+		if v.Op == ssa.OpPhi || v.Op == ssa.OpSelect { // assigned on the edges, and with its tuple
 			continue
 		}
 		if pre, err := em.valuePrelude(v, ec.emitExpr); err != nil {
@@ -1245,6 +1246,28 @@ func (em *ssaEmitter) emitOp(v *ssa.Value, emit func(*ssa.Value) (ast.Expr, erro
 	return nil, fmt.Errorf("ssa emit: unsupported op %v", v.Op)
 }
 
+// tupleVars returns the variables of the results of call, which has several:
+// those of its projections, which are in its block, and _ for a result
+// nothing reads.
+func (em *ssaEmitter) tupleVars(call *ssa.Value) []ast.Expr {
+	var ft wasm.FuncType
+	if call.Op == ssa.OpCallIndirect {
+		ft = em.t.mod.Types[call.AuxInt]
+	} else {
+		ft = em.t.mod.FuncTypeOf(uint32(call.AuxInt))
+	}
+	vars := make([]ast.Expr, len(ft.Results))
+	for i := range vars {
+		vars[i] = newID("_")
+	}
+	for _, v := range call.Block.Values {
+		if v.Op == ssa.OpSelect && v.Args[0] == call {
+			vars[v.AuxInt] = newID(varNameForValue(v))
+		}
+	}
+	return vars
+}
+
 // emitSideEffectStmt dispatches a side-effecting SSA value to its
 // statement form: inline memory store, global assignment, or call
 // statement.
@@ -1273,6 +1296,9 @@ func (em *ssaEmitter) emitSideEffectStmt(v *ssa.Value, emit func(*ssa.Value) (as
 		expr, err := em.emitOp(v, emit)
 		if err != nil {
 			return nil, err
+		}
+		if v.Type == ssa.TypeTuple {
+			return &ast.AssignStmt{Tok: token.ASSIGN, Lhs: em.tupleVars(v), Rhs: []ast.Expr{expr}}, nil
 		}
 		return &ast.ExprStmt{X: expr}, nil
 	case ssa.OpUnreachable:

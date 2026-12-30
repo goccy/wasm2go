@@ -299,6 +299,9 @@ type Result struct {
 	// letting the asm bundle transform its body like a translated
 	// function.
 	OutlinedSigs map[string]OutlinedSig
+	// GoBodies has the indexes of the functions that call one with several
+	// results: the asm bundle keeps their Go bodies on every GOARCH.
+	GoBodies map[uint32]bool
 	// DirectAsmSSA maps function names listed in Options.DirectAsmFuncs
 	// to their retained finalized SSA, for the asm bundle to emit via
 	// internal/asmgen. Names the translator never saw (or whose SSA is
@@ -376,6 +379,7 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 		imports:      map[string]string{},
 		helpers:      map[string]bool{},
 		sidecars:     map[string][]byte{},
+		goBodies:     map[uint32]bool{},
 		multiPackage: autoMultiPackage,
 	}
 	if err := validateMemory64Limit(m, opts); err != nil {
@@ -699,6 +703,7 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	res.FusedLoops = t.FusedLoops()
 	res.Outlined = t.outlinedByChunk
 	res.OutlinedSigs = t.outlinedSigs
+	res.GoBodies = t.goBodies
 	res.DirectAsmSSA = t.directAsmSSA
 	if len(t.directAsmSSA) > 0 {
 		res.DirectAsmGlobals = t.moduleGlobalOffsets()
@@ -1002,6 +1007,8 @@ type translator struct {
 	curOutlineFunc uint32
 	// outlinedSigs collects extraction signatures for Result.OutlinedSigs.
 	outlinedSigs map[string]OutlinedSig
+	// goBodies collects Result.GoBodies.
+	goBodies map[uint32]bool
 	// directAsmSet is the Options.DirectAsmFuncs opt-in as a set;
 	// directAsmSSA collects the retained SSA for Result.DirectAsmSSA.
 	directAsmSet map[string]bool
@@ -3398,6 +3405,11 @@ func (t *translator) emitOneDefinedFunction(funcIdx uint32) ([]ast.Decl, error) 
 		Type: t.funcSignature(ft, true /*withModuleParam*/),
 		Body: body,
 	}
+	if t.goBodies[funcIdx] && !t.opts.PureOnly {
+		// gc must not copy the call that needs a Go body into a function
+		// that the asm bundle transforms.
+		fd.Doc = &ast.CommentGroup{List: []*ast.Comment{{Text: "//go:noinline"}}}
+	}
 	shortenNames(fd)
 	out := []ast.Decl{fd}
 	outlined, err := t.emitOutlinedDecls()
@@ -3585,6 +3597,11 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32, fn wasm.Function) (*ast.B
 	// surface the verify failure so the SSA bug is fixed at its source.
 	if err := ssa.Verify(ssaFn); err != nil {
 		return nil, fmt.Errorf("%w: post-opt verify: %w", lower.ErrSSAUnsupported, err)
+	}
+	for _, b := range ssaFn.Blocks {
+		if slices.ContainsFunc(b.Values, func(v *ssa.Value) bool { return v.Type == ssa.TypeTuple }) {
+			t.goBodies[funcIdx] = true
+		}
 	}
 	t.retainDirectAsm(ssaFn, t.mod.Types[fn.TypeIdx])
 	body, err := newSSAEmitter(t).emitFuncBody(ssaFn)

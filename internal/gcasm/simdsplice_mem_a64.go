@@ -39,6 +39,9 @@ type Config struct {
 	// iteration steps a fused loop's fast lane emits per branch.
 	// 0 or 1 means no in-splice unrolling; 2..8 unroll.
 	FuseLoopUnroll int
+	// GoBodies has the indexes of the functions that keep their Go bodies
+	// because the transform cannot marshal a call in them.
+	GoBodies map[uint32]bool
 	// DirectAsm maps function names to the finalized SSA the
 	// translator retained for direct emission via internal/asmgen;
 	// those functions' asm bodies replace the listing transform per

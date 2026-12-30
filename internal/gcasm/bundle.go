@@ -206,7 +206,7 @@ func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importP
 		}
 	}
 	isFallbackSig := func(idx uint32) bool {
-		if duffIdx[idx] {
+		if duffIdx[idx] || cfg.GoBodies[idx] {
 			return true
 		}
 		ft := mod.FuncTypeOf(idx)
@@ -829,6 +829,9 @@ func buildPkg(
 			idx, err := strconv.ParseUint(m[1], 10, 32)
 			if err != nil {
 				return nil, false, 0, "", false
+			}
+			if len(mod.FuncTypeOf(uint32(idx)).Results) > 1 {
+				return nil, false, 0, "", false // cfg.GoBodies has its callers
 			}
 			params, _, hasRes, res := fnKinds(uint32(idx))
 			if cpkg == selfPath {
@@ -1454,8 +1457,12 @@ func buildPkg(
 			fmt.Fprintf(&sb, ", l%d %s", i, goTypeName(wasmKind(pk)))
 		}
 		sb.WriteString(")")
-		if len(ft.Results) == 1 {
-			fmt.Fprintf(&sb, " (r0 %s)", goTypeName(wasmKind(ft.Results[0])))
+		var results []string
+		for i, r := range ft.Results {
+			results = append(results, fmt.Sprintf("r%d %s", i, goTypeName(wasmKind(r))))
+		}
+		if len(results) > 0 {
+			fmt.Fprintf(&sb, " (%s)", strings.Join(results, ", "))
 		}
 		return sb.String(), nil
 	}

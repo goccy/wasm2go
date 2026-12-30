@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/goccy/wasm2go/internal/ssa"
@@ -210,6 +211,10 @@ type ctrlFrame struct {
 	// resultCount: arity of values the block produces at fall-through
 	// (result-arity, not param-arity).
 	resultCount int
+	// entryParams, for loop and if frames, holds the block's parameters,
+	// the operands it starts with above stackHeightAtEntry. The else
+	// branch starts with them again, and a branch to a loop brings new ones.
+	entryParams []*ssa.Value
 	// stackHeightAtEntry is the operand-stack height at the moment the
 	// frame opened, AFTER popping any block-type parameters. End / br
 	// truncate the stack back to this height + resultCount values.
@@ -269,14 +274,10 @@ const (
 // br_if / br_table) targeting this frame carries. For a block or if the
 // branch goes to the post-block, so the arity is the result arity. For a
 // loop the branch goes to the HEADER, which re-consumes the loop's
-// PARAMETERS, so the arity is the loop's param count — currently always 0
-// because decodeBlockResults only accepts inline value-type blocktypes
-// (which have no params). When function-type-index blocktypes (which can
-// carry params) are supported, store the loop's param count on the frame
-// and return it here.
+// PARAMETERS, so the arity is the loop's param count.
 func (f *ctrlFrame) branchArity() int {
 	if f.kind == ctrlLoop {
-		return 0
+		return len(f.entryParams)
 	}
 	return f.resultCount
 }
@@ -951,21 +952,17 @@ func (ls *lowerState) handleFCOp(r *wasm.InstrReader) error {
 // new scope whose `br 0` target is the post-block; the body runs in the
 // same SSA basic block until something branches.
 func (ls *lowerState) handleBlock(r *wasm.InstrReader) error {
-	bt, err := r.ReadS33()
+	bt, params, err := ls.blockType(r)
 	if err != nil {
 		return err
-	}
-	results, err := decodeBlockResults(bt)
-	if err != nil {
-		return fmt.Errorf("%w: block blocktype %v: %w", ErrSSAUnsupported, bt, err)
 	}
 	postBlk := ls.b.NewBlock(ssa.BlockPlain)
 	ls.ctrl = append(ls.ctrl, &ctrlFrame{
 		kind:               ctrlBlock,
 		target:             postBlk,
 		fallthrough_:       postBlk,
-		resultCount:        len(results),
-		stackHeightAtEntry: len(ls.stack),
+		resultCount:        len(bt.Results),
+		stackHeightAtEntry: len(ls.stack) - len(params),
 	})
 	return nil
 }
@@ -975,15 +972,12 @@ func (ls *lowerState) handleBlock(r *wasm.InstrReader) error {
 // back-branch (br targeting depth 0). To support back-edges with
 // SSA-correct local values we install Braun-style "incomplete phis" at
 // the header: one per local, initially carrying the entry-edge value;
-// further args are appended as branches into the header land.
+// further args are appended as branches into the header land. The loop's
+// parameters get such phis too, after those of the locals.
 func (ls *lowerState) handleLoop(r *wasm.InstrReader) error {
-	bt, err := r.ReadS33()
+	bt, params, err := ls.blockType(r)
 	if err != nil {
 		return err
-	}
-	results, err := decodeBlockResults(bt)
-	if err != nil {
-		return fmt.Errorf("%w: loop blocktype %v: %w", ErrSSAUnsupported, bt, err)
 	}
 
 	header := ls.b.NewBlock(ssa.BlockPlain)
@@ -997,13 +991,12 @@ func (ls *lowerState) handleLoop(r *wasm.InstrReader) error {
 
 	// Move into header. Install one incomplete-phi value per local
 	// (Args initially just the entry-edge value; appended as more
-	// preds arrive). Stack values at this point belong to the
-	// surrounding scope and stay as-is.
+	// preds arrive). Stack values below the loop's parameters belong to
+	// the surrounding scope and stay as-is.
 	ls.b.SetCurrent(header)
 	// In mutable-locals mode (try functions) locals live in mutable Go vars,
 	// not SSA values, so the loop header needs no local phis — the back-edge
-	// carries them through the vars. (Loops carry no stack params today, so
-	// the header then needs no phis at all.)
+	// carries them through the vars.
 	if !ls.mutableLocals {
 		headerPhis := make([]*ssa.Value, len(ls.locals))
 		for i, v := range ls.locals {
@@ -1012,15 +1005,52 @@ func (ls *lowerState) handleLoop(r *wasm.InstrReader) error {
 		}
 		ls.locals = headerPhis
 	}
+	height := len(ls.stack) - len(params)
+	ls.stack = ls.stack[:height]
+	for _, v := range params {
+		ls.push(ls.b.NewValue(ssa.OpPhi, v.Type, v))
+	}
 
 	ls.ctrl = append(ls.ctrl, &ctrlFrame{
 		kind:               ctrlLoop,
 		target:             header,
 		fallthrough_:       postBlk,
-		resultCount:        len(results),
-		stackHeightAtEntry: len(ls.stack),
+		resultCount:        len(bt.Results),
+		entryParams:        params,
+		stackHeightAtEntry: height,
 	})
 	return nil
+}
+
+// blockType reads a block type. params are the operands the block takes,
+// which stay on the stack.
+func (ls *lowerState) blockType(r *wasm.InstrReader) (bt wasm.FuncType, params []*ssa.Value, err error) {
+	t, err := r.ReadS33()
+	if err != nil {
+		return bt, nil, err
+	}
+	switch t {
+	case -0x40: // no parameter and no result
+	case -0x01: // i32 (encoded as 0x7f → s33 -1)
+		bt.Results = []wasm.ValType{wasm.ValI32}
+	case -0x02:
+		bt.Results = []wasm.ValType{wasm.ValI64}
+	case -0x03:
+		bt.Results = []wasm.ValType{wasm.ValF32}
+	case -0x04:
+		bt.Results = []wasm.ValType{wasm.ValF64}
+	case -0x05: // v128 (encoded as 0x7b → s33 -5)
+		bt.Results = []wasm.ValType{wasm.ValV128}
+	default: // the index of a function type
+		if t < 0 || t >= int64(len(ls.mod.Types)) {
+			return bt, nil, fmt.Errorf("%w: block type %d", ErrSSAUnsupported, t)
+		}
+		bt = ls.mod.Types[t]
+	}
+	if len(ls.stack) < len(bt.Params) {
+		return bt, nil, fmt.Errorf("block with %d parameters: stack underflow (have %d)", len(bt.Params), len(ls.stack))
+	}
+	return bt, append(params, ls.stack[len(ls.stack)-len(bt.Params):]...), nil
 }
 
 // handleTry opens an EH try region. The protected body starts in a fresh
@@ -1028,15 +1058,11 @@ func (ls *lowerState) handleLoop(r *wasm.InstrReader) error {
 // and `br N` targeting this frame go to the post block. A try implies
 // mutable-locals mode (set in LowerFunction), so locals are not phi'd here.
 func (ls *lowerState) handleTry(r *wasm.InstrReader) error {
-	bt, err := r.ReadS33()
+	bt, params, err := ls.blockType(r)
 	if err != nil {
 		return err
 	}
-	results, err := decodeBlockResults(bt)
-	if err != nil {
-		return fmt.Errorf("%w: try blocktype %v: %w", ErrSSAUnsupported, bt, err)
-	}
-	ls.handleTryBranch(len(results))
+	ls.handleTryBranch(len(params), len(bt.Results))
 	return nil
 }
 
@@ -1233,7 +1259,7 @@ func (ls *lowerState) handleBr(r *wasm.InstrReader) error {
 	// For loops, `br 0` is a back-edge into the header phi. Each
 	// header local phi gets one more incoming arg = current value.
 	if frame.kind == ctrlLoop {
-		ls.appendLoopBackArgs(frame.target)
+		ls.appendLoopBackArgs(frame)
 	}
 	cur := ls.b.Current()
 	cur.Kind = ssa.BlockPlain
@@ -1265,7 +1291,7 @@ func (ls *lowerState) handleBrIf(r *wasm.InstrReader) error {
 	// Snapshot for the taken edge.
 	ls.recordIncoming(frame.target, frame.branchArity())
 	if frame.kind == ctrlLoop {
-		ls.appendLoopBackArgs(frame.target)
+		ls.appendLoopBackArgs(frame)
 	}
 
 	cur := ls.b.Current()
@@ -1375,7 +1401,7 @@ func (ls *lowerState) handleBrTable(r *wasm.InstrReader) error {
 			succIdx[frame.target] = si
 			ls.recordIncoming(frame.target, 0)
 			if frame.kind == ctrlLoop {
-				ls.appendLoopBackArgs(frame.target)
+				ls.appendLoopBackArgs(frame)
 			}
 			ssa.AddEdge(cur, frame.target)
 			cur.TableCases = append(cur.TableCases, nil)
@@ -1397,7 +1423,7 @@ func (ls *lowerState) handleBrTable(r *wasm.InstrReader) error {
 		cont := ls.b.NewBlock(ssa.BlockPlain)
 		ls.recordIncoming(frame.target, frame.branchArity())
 		if frame.kind == ctrlLoop {
-			ls.appendLoopBackArgs(frame.target)
+			ls.appendLoopBackArgs(frame)
 		}
 		eq := ls.b.NewValue(ssa.OpEq32, ssa.TypeBool, sel, ls.b.Const32(int32(i)))
 		cur := ls.b.Current()
@@ -1412,7 +1438,7 @@ func (ls *lowerState) handleBrTable(r *wasm.InstrReader) error {
 	frame := ls.ctrl[len(ls.ctrl)-1-int(defaultDepth)]
 	ls.recordIncoming(frame.target, frame.branchArity())
 	if frame.kind == ctrlLoop {
-		ls.appendLoopBackArgs(frame.target)
+		ls.appendLoopBackArgs(frame)
 	}
 	cur := ls.b.Current()
 	cur.Kind = ssa.BlockPlain
@@ -1636,22 +1662,16 @@ func (ls *lowerState) handleMemoryOp(op byte, r *wasm.InstrReader) error {
 // handleCall lowers `call <funcidx>`. The callee may be an imported
 // function or a defined one; both lower to OpCallImport / OpCallDirect
 // respectively, with the function index as AuxInt.
-//
-// Multi-result returns (≥2) are not supported yet; OpSelect projection
-// from a tuple value would be the way to handle them.
 func (ls *lowerState) handleCall(r *wasm.InstrReader) error {
 	funcIdx, err := r.ReadU32()
 	if err != nil {
 		return err
 	}
 	ft := ls.mod.FuncTypeOf(funcIdx)
-	if len(ft.Results) > 1 {
-		return fmt.Errorf("%w: multi-result call (%d results)", ErrSSAUnsupported, len(ft.Results))
-	}
 	// Small leaf callees are spliced in instead of called (see
 	// inline.go): the call — and on gcasm its ABI0 marshalling and any
 	// cross-chunk forwarder — disappears entirely.
-	if ls.shouldInline(funcIdx, ft) {
+	if ls.shouldInline(funcIdx) {
 		return ls.lowerInlineCall(funcIdx, ft)
 	}
 	// Pop args from stack in reverse order.
@@ -1663,30 +1683,40 @@ func (ls *lowerState) handleCall(r *wasm.InstrReader) error {
 	ls.stack = ls.stack[:argStart]
 
 	isImport := funcIdx < ls.mod.NumImportedFuncs
-	var op ssa.Op
-	var resType ssa.Type
-	if len(ft.Results) == 1 {
-		resType = toSSAType(ft.Results[0])
-		if resType == ssa.TypeInvalid {
-			return fmt.Errorf("%w: call result type %v unsupported", ErrSSAUnsupported, ft.Results[0])
-		}
-	} else {
-		resType = ssa.TypeMem // sentinel for void-returning call's value placeholder
-	}
+	op := ssa.OpCallDirect
 	if isImport {
 		op = ssa.OpCallImport
-	} else {
-		op = ssa.OpCallDirect
 	}
-	v := ls.b.NewValueAuxInt(op, resType, int64(funcIdx), args...)
-	if len(ft.Results) == 1 {
-		ls.push(v)
+	if err := ls.pushCall(op, funcIdx, args, ft.Results); err != nil {
+		return err
 	}
 	// A callee that can leave an exception pending needs the check-and-
 	// branch right here, before the result is consumed: on the exception
 	// path the result is undefined. Host imports never raise.
 	if !isImport && ls.mayThrowCall(funcIdx) {
 		ls.emitExcCheck()
+	}
+	return nil
+}
+
+// pushCall adds the call op of the function or type idx, and pushes its
+// results. The type of the call is that of its result, a tuple for several,
+// and TypeMem, the type of a value that is only a statement, for none.
+func (ls *lowerState) pushCall(op ssa.Op, idx uint32, args []*ssa.Value, results []wasm.ValType) error {
+	types := toSSATypes(results)
+	if i := slices.Index(types, ssa.TypeInvalid); i >= 0 {
+		return fmt.Errorf("%w: call result type %v unsupported", ErrSSAUnsupported, results[i])
+	}
+	switch len(types) {
+	case 0:
+		ls.b.NewValueAuxInt(op, ssa.TypeMem, int64(idx), args...)
+	case 1:
+		ls.push(ls.b.NewValueAuxInt(op, types[0], int64(idx), args...))
+	default:
+		tuple := ls.b.NewValueAuxInt(op, ssa.TypeTuple, int64(idx), args...)
+		for i, t := range types {
+			ls.push(ls.b.NewValueAuxInt(ssa.OpSelect, t, int64(i), tuple))
+		}
 	}
 	return nil
 }
@@ -1731,9 +1761,6 @@ func (ls *lowerState) handleCallIndirect(r *wasm.InstrReader) error {
 	}
 	_ = tableIdx
 	ft := ls.mod.Types[typeIdx]
-	if len(ft.Results) > 1 {
-		return fmt.Errorf("%w: multi-result call_indirect", ErrSSAUnsupported)
-	}
 	if len(ls.stack) < 1+len(ft.Params) {
 		return fmt.Errorf("call_indirect: stack underflow")
 	}
@@ -1746,15 +1773,8 @@ func (ls *lowerState) handleCallIndirect(r *wasm.InstrReader) error {
 	args = append(args, ls.stack[argStart:]...)
 	ls.stack = ls.stack[:argStart]
 
-	var resType ssa.Type
-	if len(ft.Results) == 1 {
-		resType = toSSAType(ft.Results[0])
-	} else {
-		resType = ssa.TypeMem
-	}
-	v := ls.b.NewValueAuxInt(ssa.OpCallIndirect, resType, int64(typeIdx), args...)
-	if len(ft.Results) == 1 {
-		ls.push(v)
+	if err := ls.pushCall(ssa.OpCallIndirect, typeIdx, args, ft.Results); err != nil {
+		return err
 	}
 	if ls.mayThrowIndirect(typeIdx) {
 		ls.emitExcCheck()
@@ -1787,26 +1807,18 @@ func (ls *lowerState) globalType(idx uint32) ssa.Type {
 }
 
 // appendLoopBackArgs extends each phi at the loop header with the
-// current per-local value, recording the back-edge contribution.
-func (ls *lowerState) appendLoopBackArgs(header *ssa.Block) {
-	if ls.mutableLocals {
-		return // no local phis in mutable-locals mode
+// current value of its local or loop parameter, recording the back-edge
+// contribution. The phis are the header's first, in the order handleLoop
+// installed them.
+func (ls *lowerState) appendLoopBackArgs(loop *ctrlFrame) {
+	var args []*ssa.Value
+	if !ls.mutableLocals { // no local phis in mutable-locals mode
+		args = append(args, ls.locals...)
 	}
-	for i, v := range ls.locals {
-		// Find the phi for local i at the header. We installed them
-		// at handleLoop in the same order, so it's the i'th OpPhi
-		// in header.Values.
-		nFound := 0
-		for _, candidate := range header.Values {
-			if candidate.Op != ssa.OpPhi {
-				continue
-			}
-			if nFound == i {
-				candidate.Args = append(candidate.Args, v)
-				break
-			}
-			nFound++
-		}
+	args = append(args, ls.stack[len(ls.stack)-len(loop.entryParams):]...)
+	for i, v := range args {
+		phi := loop.target.Values[i]
+		phi.Args = append(phi.Args, v)
 	}
 }
 
@@ -1814,16 +1826,11 @@ func (ls *lowerState) appendLoopBackArgs(header *ssa.Block) {
 // inherit the locals + stack-below-cond snapshot at entry; the join at
 // `end` reconciles via phi when a local or stack-result diverges.
 func (ls *lowerState) handleIf(r *wasm.InstrReader) error {
-	// blocktype: s33; 0x40 (empty) or a value type encoded as a negative.
-	bt, err := r.ReadS33()
+	cond, err := ls.pop()
 	if err != nil {
 		return err
 	}
-	results, err := decodeBlockResults(bt)
-	if err != nil {
-		return fmt.Errorf("%w: if blocktype %v: %w", ErrSSAUnsupported, bt, err)
-	}
-	cond, err := ls.pop()
+	bt, params, err := ls.blockType(r)
 	if err != nil {
 		return err
 	}
@@ -1847,8 +1854,9 @@ func (ls *lowerState) handleIf(r *wasm.InstrReader) error {
 		target:             postBlk,
 		fallthrough_:       postBlk,
 		elseBlk:            elseBlk,
-		resultCount:        len(results),
-		stackHeightAtEntry: len(ls.stack),
+		resultCount:        len(bt.Results),
+		entryParams:        params,
+		stackHeightAtEntry: len(ls.stack) - len(params),
 		entryLocals:        append([]*ssa.Value(nil), ls.locals...),
 	})
 
@@ -1875,9 +1883,9 @@ func (ls *lowerState) handleElse() error {
 		cur.Kind = ssa.BlockPlain
 		ssa.AddEdge(cur, f.target)
 	}
-	ls.stack = ls.stack[:f.stackHeightAtEntry]
-	// The else-branch starts from the if-entry locals, NOT the
-	// then-branch's mutated state.
+	// The else-branch starts from the if-entry operands and locals, NOT
+	// the then-branch's mutated state.
+	ls.stack = append(ls.stack[:f.stackHeightAtEntry], f.entryParams...)
 	ls.locals = append([]*ssa.Value(nil), f.entryLocals...)
 	f.haveElse = true
 	ls.unreachable = false
@@ -1937,37 +1945,24 @@ func (ls *lowerState) handleEnd() (bool, error) {
 			ls.recordIncoming(f.target, f.resultCount)
 		}
 		// If no else was seen, the else-block is an immediate
-		// fall-through with no extra values: it inherits the entry
-		// snapshot and just bridges to post. Add an edge from elseBlk
-		// to post mirroring the original locals + (whatever results
-		// the fall-through carries from the entry stack).
+		// fall-through: it is empty and just bridges to post. The
+		// if-cond was false, so nothing in the then-branch ran: the
+		// edge carries the if-ENTRY locals, and the block's parameters
+		// as its results (their types are the same, or an else is
+		// required). To record it, we momentarily switch to elseBlk
+		// and to that state.
 		if !f.haveElse {
-			// Build a "synthetic" entry-state edge: the else block
-			// is empty and falls through to post. The locals & stack
-			// at entry to the else are the same as at entry to the
-			// if (which were snapshotted on the then-edge as
-			// f.stackHeightAtEntry).
-			//
-			// To synthesise this, we momentarily switch current to
-			// elseBlk and snapshot. The stack at this point has
-			// resultCount values only if the if produces results
-			// without an else, which is illegal per wasm spec (if
-			// produces results, an else is required). So
-			// resultCount must be 0 here.
-			if f.resultCount != 0 {
-				return false, fmt.Errorf("%w: if without else cannot have block results", ErrSSAUnsupported)
+			if f.resultCount != len(f.entryParams) {
+				return false, fmt.Errorf("%w: if without else has %d parameters and %d results",
+					ErrSSAUnsupported, len(f.entryParams), f.resultCount)
 			}
-			// The implicit else edge carries the if-ENTRY locals
-			// (the if-cond was false, so nothing in the then-branch
-			// ran). Snapshot from f.entryLocals, not ls.locals which
-			// still holds the then-branch's mutations.
-			savedLocals := ls.locals
+			savedLocals, savedStack := ls.locals, ls.stack
 			prev := ls.b.Current()
-			ls.locals = append([]*ssa.Value(nil), f.entryLocals...)
+			ls.locals, ls.stack = f.entryLocals, f.entryParams
 			ls.b.SetCurrent(f.elseBlk)
-			ls.recordIncoming(f.target, 0)
+			ls.recordIncoming(f.target, f.resultCount)
 			ls.b.SetCurrent(prev)
-			ls.locals = savedLocals
+			ls.locals, ls.stack = savedLocals, savedStack
 		}
 		// Wire elseBlk → postBlk for the no-else case AND elseBlk's
 		// natural fall-through to post when else IS present.
@@ -2193,29 +2188,6 @@ func (ls *lowerState) resolveIncoming(target *ssa.Block, resultCount, baseHeight
 	// unreachable-branch leftovers), then push the merged results.
 	ls.stack = append(ls.stack[:baseHeight:baseHeight], mergedStack...)
 	return nil
-}
-
-// decodeBlockResults parses a wasm block-type s33 byte. Returns the
-// list of result types. Empty block (0x40) → no results. Single
-// inline value type → one-element slice. Function-type-index encoding
-// (positive s33) is rejected here; that's a future feature.
-func decodeBlockResults(bt int64) ([]wasm.ValType, error) {
-	if bt == -0x40 || bt == 0x40 {
-		return nil, nil
-	}
-	switch bt {
-	case -0x01: // i32 (encoded as 0x7f → s33 -1)
-		return []wasm.ValType{wasm.ValI32}, nil
-	case -0x02:
-		return []wasm.ValType{wasm.ValI64}, nil
-	case -0x03:
-		return []wasm.ValType{wasm.ValF32}, nil
-	case -0x04:
-		return []wasm.ValType{wasm.ValF64}, nil
-	case -0x05: // v128 (encoded as 0x7b → s33 -5)
-		return []wasm.ValType{wasm.ValV128}, nil
-	}
-	return nil, fmt.Errorf("blocktype %v not supported (function-type-index encoding)", bt)
 }
 
 // push / pop wrap the operand stack with error reporting.
