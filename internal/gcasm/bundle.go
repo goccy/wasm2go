@@ -213,7 +213,11 @@ func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importP
 		if len(ft.Results) > 1 {
 			return true
 		}
+		// A v128 is passed and returned on the stack.
 		params, _, hasRes, res := fnKinds(idx)
+		if res == ArgV128 {
+			return true
+		}
 		args, _, err := AssignABIInternal(params, hasRes, res)
 		if err != nil {
 			return true
@@ -322,8 +326,7 @@ func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importP
 	// fills every itab slot with runtime.unreachableMethod. Method
 	// EXPRESSIONS pin the names. Emitted next to each file that
 	// declares a *Imports interface.
-	ifaceRe := regexp.MustCompile(`(?ms)^type (\w+Imports) interface \{\n(.*?)^\}`)
-	methRe := regexp.MustCompile(`(?m)^\t(\w+)\(([^)]*)\)`)
+	ifaceRe := regexp.MustCompile(`(?ms)^type (\w+Imports) (interface \{\n.*?^\})`)
 	keepByDir := map[string][]string{}
 	for name, data := range pure {
 		if !strings.HasSuffix(name, ".go") {
@@ -334,24 +337,27 @@ func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importP
 			d = ""
 		}
 		for _, im := range ifaceRe.FindAllStringSubmatch(string(data), -1) {
-			decl := fmt.Sprintf("(%s)(nil)", im[1])
-			for _, mm := range methRe.FindAllStringSubmatch(im[2], -1) {
-				nargs := 0
-				if strings.TrimSpace(mm[2]) != "" {
-					nargs = strings.Count(mm[2], ",") + 1
-				}
-				args := make([]string, nargs)
-				for i := range args {
-					// Every import parameter is m/int32/int64 —
-					// untyped 0 (or nil for *Module) converts.
-					if i == 0 {
-						args[i] = "nil"
-					} else {
-						args[i] = "0"
+			iface, err := parser.ParseExpr(im[2])
+			if err != nil {
+				return nil, nil, fmt.Errorf("gcasm bundle: interface %s: %w", im[1], err)
+			}
+			for _, method := range iface.(*ast.InterfaceType).Methods.List {
+				var args []string
+				for _, param := range method.Type.(*ast.FuncType).Params.List {
+					// The module, a v128, or a number, to which 0 converts.
+					arg := "0"
+					switch kind, ok := exprKind(param.Type); {
+					case ok && kind == ArgPtr:
+						arg = "nil"
+					case ok && kind == ArgV128:
+						arg = goTypeName(kind) + "{}"
+					}
+					for range max(len(param.Names), 1) {
+						args = append(args, arg)
 					}
 				}
 				keepByDir[d] = append(keepByDir[d],
-					fmt.Sprintf("%s.%s(%s)", decl, mm[1], strings.Join(args, ", ")))
+					fmt.Sprintf("(%s)(nil).%s(%s)", im[1], method.Names[0].Name, strings.Join(args, ", ")))
 			}
 		}
 	}
@@ -431,6 +437,8 @@ func wasmKind(v wasm.ValType) ArgKind {
 		return ArgF32
 	case wasm.ValF64:
 		return ArgF64
+	case wasm.ValV128:
+		return ArgV128
 	default:
 		return ArgI32
 	}
@@ -439,10 +447,10 @@ func wasmKind(v wasm.ValType) ArgKind {
 // abi0ArgBytes is the ABI0 stack-argument byte count of a wasm
 // signature carried behind the module pointer: m at +0, then each
 // parameter at its natural size and alignment (4 for i32/f32, 8 for
-// i64/f64), then — when there is a result — the result section at the
-// next pointer-aligned offset. This is the "-N" the TEXT directive of
-// the fn's own asm body carries, which the gc toolchain checks against
-// the Go declaration.
+// i64/f64 and each half of a v128), then — when there is a result — the
+// result section at the next pointer-aligned offset. This is the "-N"
+// the TEXT directive of the fn's own asm body carries, which the gc
+// toolchain checks against the Go declaration.
 func abi0ArgBytes(ft wasm.FuncType) int {
 	off := 8
 	add := func(v wasm.ValType) {
@@ -452,6 +460,9 @@ func abi0ArgBytes(ft wasm.FuncType) int {
 		}
 		off = (off + sz - 1) &^ (sz - 1)
 		off += sz
+		if v == wasm.ValV128 {
+			off += sz
+		}
 	}
 	for _, p := range ft.Params {
 		add(p)

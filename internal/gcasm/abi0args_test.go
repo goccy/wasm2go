@@ -11,7 +11,7 @@ import (
 // $304-24, $16-36, $448-56), so the trampolines' frames match what the
 // Go declarations promise.
 func TestABI0ArgBytes(t *testing.T) {
-	i32, i64, f32 := wasm.ValI32, wasm.ValI64, wasm.ValF32
+	i32, i64, f32, v128 := wasm.ValI32, wasm.ValI64, wasm.ValF32, wasm.ValV128
 	cases := []struct {
 		name    string
 		params  []wasm.ValType
@@ -25,6 +25,7 @@ func TestABI0ArgBytes(t *testing.T) {
 		{"(m, i64, i32, i32, i64, i64, i64) i64", []wasm.ValType{i64, i32, i32, i64, i64, i64}, []wasm.ValType{i64}, 56},
 		{"(m, i32) i64: i64 result aligns past the i32", []wasm.ValType{i32}, []wasm.ValType{i64}, 24},
 		{"(m, i32, i64): i64 param aligns to 8", []wasm.ValType{i32, i64}, nil, 24},
+		{"(m, i32, v128) v128: 16 bytes, aligned to 8", []wasm.ValType{i32, v128}, []wasm.ValType{v128}, 48},
 	}
 	for _, c := range cases {
 		if got := abi0ArgBytes(wasm.FuncType{Params: c.params, Results: c.results}); got != c.want {

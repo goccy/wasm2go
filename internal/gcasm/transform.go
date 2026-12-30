@@ -1243,6 +1243,7 @@ func abi0ArgSize(params []ArgKind, hasRes bool, res ArgKind) int {
 var (
 	spOffRe  = regexp.MustCompile(`(^|[\s,(])(-?\d+)\(SP\)`)
 	bareSPRe = regexp.MustCompile(`(^|[\s,])\(SP\)`)
+	copySPRe = regexp.MustCompile(`^MOVQ\tSP, `)
 )
 
 // rewriteSPOffsets collapses named slots to bare offsets, rewrites
@@ -1254,6 +1255,10 @@ func rewriteSPOffsets(txt string, capturedFrame, delta int, args []RegAssignment
 	// shift below sees it (it slipped through once as an unshifted
 	// outgoing stack-arg store that collided with the marshal area).
 	txt = bareSPRe.ReplaceAllString(txt, "${1}0(SP)")
+	if delta != 0 {
+		// So does its address: a copy of the register.
+		txt = copySPRe.ReplaceAllString(txt, "LEAQ\t0(SP), ")
+	}
 	txt = namedSlotRe.ReplaceAllStringFunc(txt, func(m string) string {
 		sub := namedSlotRe.FindStringSubmatch(m)
 		if sub[1] == "" {

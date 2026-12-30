@@ -38,12 +38,12 @@ var (
 	a64NamedSlotRe = regexp.MustCompile(a64SlotNamePat + `(?:([+\-]\d+))?\(SP\)`)
 	// FP-relative arg reference: `pkg.name(FP)` / `pkg.name+N(FP)`.
 	a64FPRe = regexp.MustCompile(a64SlotNamePat + `(?:([+\-]\d+))?\(FP\)`)
-	// Hardware-SP reference with a plain numeric offset: `N(RSP)`. gc
-	// emits these for ABIInternal outgoing stack-args it spills below a
-	// call (e.g. `MOVW R16, 8(RSP)`); base+index memory ops like
-	// `(R4)(R20)` never contain `(RSP)` so this only matches real SP
-	// slots. The leading boundary avoids matching a register name.
-	a64HWSPRe = regexp.MustCompile(`(^|[\s,(])(\d+)\(RSP\)`)
+	// Hardware-SP reference with a plain numeric offset, `N(RSP)`, that
+	// is stored to. gc emits these for ABIInternal outgoing stack-args it
+	// spills below a call (e.g. `MOVW R16, 8(RSP)`); base+index memory ops
+	// like `(R4)(R20)` never contain `(RSP)` so this only matches real SP
+	// slots. A load, of a result of a call, ends in its register.
+	a64HWSPRe = regexp.MustCompile(`, (\d+)\(RSP\)$`)
 	// runtime symbol (call or data).
 	a64RuntimeRe = regexp.MustCompile(`\bruntime\.([A-Za-z0-9_]+)\(SB\)`)
 )
@@ -338,6 +338,12 @@ func TransformARM64(fn *Fn, opts TransformOptions) (string, error) {
 				// arm64 ABI0 outgoing args start at RSP+8 (RSP+0 holds
 				// the saved LR), so every marshalled slot is offset +8.
 				cargs, cres := assignARM64(params, hasRes, res2)
+				if hasRes {
+					// A result on the stack goes where gc has it, not
+					// maxOut above, as the callee of an indirect call
+					// leaves it: the loads are the same for both.
+					cres.SeqOf -= maxOut
+				}
 				// A SIMD helper call is spliced inline instead of
 				// marshalled: the op body replaces the call entirely.
 				// See simdsplice_a64.go.
@@ -627,8 +633,8 @@ func a64RewriteSlots(txt string, local, delta int, args []RegAssignment, opts Tr
 	// stack-spilled outgoing args at hardware `N(RSP)` in the low frame
 	// (the first at 8(RSP): RSP+0 holds the saved LR). Our regenerated
 	// frame reserves [8, 8+delta) for OUR ABI0 outgoing scratch, so
-	// shift gc's hardware refs up by delta to sit above it — this makes
-	// gc's store land exactly where the call marshaller re-reads the
+	// shift gc's stores up by delta to sit above it — this makes them
+	// land exactly where the call marshaller re-reads the
 	// spilled arg (`SeqOf+8+delta`). Must run BEFORE the named-slot pass
 	// below, which itself emits `(RSP)` operands that must not be
 	// re-shifted. Mirrors the amd64 `n+delta` shift in rewriteSPOffsets.
@@ -636,10 +642,10 @@ func a64RewriteSlots(txt string, local, delta int, args []RegAssignment, opts Tr
 	txt = a64HWSPRe.ReplaceAllStringFunc(txt, func(m string) string {
 		sub := a64HWSPRe.FindStringSubmatch(m)
 		var n int
-		if _, err := fmt.Sscanf(sub[2], "%d", &n); err != nil {
+		if _, err := fmt.Sscanf(sub[1], "%d", &n); err != nil {
 			return m
 		}
-		return fmt.Sprintf("%s%d(RSP)", sub[1], n+delta)
+		return fmt.Sprintf(", %d(RSP)", n+delta)
 	})
 	// Virtual-SP local → HARDWARE RSP offset. gc addresses locals via
 	// the virtual SP (top-of-frame relative, negative offsets), whose
