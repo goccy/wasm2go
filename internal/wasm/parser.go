@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 )
 
 // maxSectionPayload caps the total bytes any single wasm section can
@@ -29,6 +30,11 @@ const maxVectorLen = maxSectionPayload
 // before io.ReadFull would have truncated.
 const maxFunctionBody = 1 << 25 // 32 MiB
 
+// sectionOrder holds the ids of the sections in the order in which a module
+// has them, each at most once: a section refers to what the ones before it
+// define. Custom sections, with the id 0, may stand anywhere.
+var sectionOrder = []byte{1, 2, 3, 4, 5, 13, 6, 7, 8, 9, 12, 10, 11}
+
 // Parse reads a WebAssembly binary from r and returns the parsed Module.
 // Function bodies are kept as raw byte slices.
 func Parse(r io.Reader) (*Module, error) {
@@ -37,6 +43,7 @@ func Parse(r io.Reader) (*Module, error) {
 		return nil, err
 	}
 	m := &Module{}
+	order := sectionOrder
 	for {
 		id, err := br.ReadByte()
 		if errors.Is(err, io.EOF) {
@@ -44,6 +51,11 @@ func Parse(r io.Reader) (*Module, error) {
 		}
 		if err != nil {
 			return nil, err
+		}
+		if i := bytes.IndexByte(order, id); i >= 0 {
+			order = order[i+1:]
+		} else if slices.Contains(sectionOrder, id) {
+			return nil, fmt.Errorf("section %d is out of order", id)
 		}
 		size, err := readU32(br)
 		if err != nil {
@@ -59,21 +71,6 @@ func Parse(r io.Reader) (*Module, error) {
 		sr := &readerAt{r: bufio.NewReader(bytes.NewReader(raw))}
 		if err := parseSection(m, id, sr, raw); err != nil {
 			return nil, fmt.Errorf("section %d: %w", id, err)
-		}
-	}
-	// Compute import counts.
-	for _, imp := range m.Imports {
-		switch imp.Kind {
-		case ImportFunc:
-			m.NumImportedFuncs++
-		case ImportTable:
-			m.NumImportedTables++
-		case ImportMemory:
-			m.NumImportedMems++
-		case ImportGlobal:
-			m.NumImportedGlobals++
-		case ImportTag:
-			m.NumImportedTags++
 		}
 	}
 	return m, nil
@@ -298,6 +295,21 @@ func parseImportSection(m *Module, r byteReader) error {
 		}
 		m.Imports[i] = imp
 	}
+	// The later sections number what they define after the imports.
+	for _, imp := range m.Imports {
+		switch imp.Kind {
+		case ImportFunc:
+			m.NumImportedFuncs++
+		case ImportTable:
+			m.NumImportedTables++
+		case ImportMemory:
+			m.NumImportedMems++
+		case ImportGlobal:
+			m.NumImportedGlobals++
+		case ImportTag:
+			m.NumImportedTags++
+		}
+	}
 	return nil
 }
 
@@ -396,7 +408,7 @@ func parseGlobalSection(m *Module, r byteReader) error {
 	if n > maxVectorLen {
 		return fmt.Errorf("global section: count %d exceeds %d-element cap", n, maxVectorLen)
 	}
-	m.Globals = make([]Global, n)
+	m.Globals = make([]Global, 0, n)
 	for i := uint32(0); i < n; i++ {
 		vt, err := r.ReadByte()
 		if err != nil {
@@ -406,14 +418,14 @@ func parseGlobalSection(m *Module, r byteReader) error {
 		if err != nil {
 			return err
 		}
-		expr, err := readConstExpr(r)
+		expr, err := readConstExpr(m, r)
 		if err != nil {
 			return fmt.Errorf("global[%d] init: %w", i, err)
 		}
-		m.Globals[i] = Global{
+		m.Globals = append(m.Globals, Global{
 			Type: GlobalType{Type: ValType(vt), Mutable: mut == 1},
 			Init: expr,
-		}
+		})
 	}
 	return nil
 }
@@ -462,7 +474,7 @@ func parseElementSection(m *Module, r byteReader) error {
 		switch flag {
 		case 0x00:
 			// active, table 0, offset, vec(funcidx)
-			off, err := readConstExpr(r)
+			off, err := readConstExpr(m, r)
 			if err != nil {
 				return fmt.Errorf("element[%d] offset: %w", i, err)
 			}
@@ -492,7 +504,7 @@ func parseElementSection(m *Module, r byteReader) error {
 			if err != nil {
 				return err
 			}
-			off, err := readConstExpr(r)
+			off, err := readConstExpr(m, r)
 			if err != nil {
 				return err
 			}
@@ -572,7 +584,7 @@ func parseDataSection(m *Module, r byteReader) error {
 		switch flag {
 		case 0x00:
 			// active, mem 0, offset, vec(byte)
-			off, err := readConstExpr(r)
+			off, err := readConstExpr(m, r)
 			if err != nil {
 				return err
 			}
@@ -594,7 +606,7 @@ func parseDataSection(m *Module, r byteReader) error {
 			if err != nil {
 				return err
 			}
-			off, err := readConstExpr(r)
+			off, err := readConstExpr(m, r)
 			if err != nil {
 				return err
 			}
@@ -610,22 +622,35 @@ func parseDataSection(m *Module, r byteReader) error {
 	return nil
 }
 
-// readConstExpr reads one wasm constant expression (single instruction
-// followed by 0x0b end). Returns the raw bytes including the 0x0b.
-func readConstExpr(r byteReader) ([]byte, error) {
-	var buf bytes.Buffer
+// readConstExpr reads a constant expression of m and folds it into the one
+// instruction that gives its value: the globals it reads are immutable and
+// were read before it. Returns the raw bytes of the instruction and the 0x0b
+// end.
+func readConstExpr(m *Module, r byteReader) ([]byte, error) {
+	var stack [][]byte // the instruction that gives each operand
 	for {
 		op, err := r.ReadByte()
 		if err != nil {
 			return nil, err
 		}
+		var buf bytes.Buffer
 		buf.WriteByte(op)
-		if op == 0x0b {
-			return buf.Bytes(), nil
-		}
-		// Decode the immediate(s) for this opcode. Const exprs in MVP are
-		// limited to a small handful.
 		switch op {
+		case OpEnd:
+			if len(stack) != 1 {
+				return nil, fmt.Errorf("const expr: %d results", len(stack))
+			}
+			return append(stack[0], OpEnd), nil
+		case OpI32Add, OpI32Sub, OpI32Mul, OpI64Add, OpI64Sub, OpI64Mul:
+			if len(stack) < 2 {
+				return nil, fmt.Errorf("const expr: opcode 0x%02x with %d operands", op, len(stack))
+			}
+			code, err := foldConst(op, stack[len(stack)-2], stack[len(stack)-1])
+			if err != nil {
+				return nil, err
+			}
+			stack = append(stack[:len(stack)-2], code)
+			continue
 		case 0x41: // i32.const
 			v, err := readS32(r)
 			if err != nil {
@@ -655,6 +680,15 @@ func readConstExpr(r byteReader) ([]byte, error) {
 			if err != nil {
 				return nil, err
 			}
+			if v >= m.NumImportedGlobals {
+				i := v - m.NumImportedGlobals
+				if i >= uint32(len(m.Globals)) || m.Globals[i].Type.Mutable {
+					return nil, fmt.Errorf("const expr: global %d is not an immutable one defined before", v)
+				}
+				init := m.Globals[i].Init
+				stack = append(stack, bytes.Clone(init[:len(init)-1]))
+				continue
+			}
 			writeULEB(&buf, uint64(v))
 		case 0xd0: // ref.null t
 			t, err := r.ReadByte()
@@ -671,7 +705,42 @@ func readConstExpr(r byteReader) ([]byte, error) {
 		default:
 			return nil, fmt.Errorf("const expr: unsupported opcode 0x%02x", op)
 		}
+		stack = append(stack, buf.Bytes())
 	}
+}
+
+// foldConst returns the constant instruction that gives what the integer
+// operator op gives for the values of the instructions x and y.
+func foldConst(op byte, x, y []byte) ([]byte, error) {
+	constOp := OpI32Const
+	if op >= OpI64Add {
+		constOp = OpI64Const
+	}
+	var v [2]int64
+	for i, code := range [][]byte{x, y} {
+		if code[0] != constOp {
+			return nil, fmt.Errorf("const expr: opcode 0x%02x of a value that opcode 0x%02x gives", op, code[0])
+		}
+		var err error
+		if v[i], err = NewInstrReader(code[1:]).ReadS64(); err != nil {
+			return nil, err
+		}
+	}
+	n := v[0]
+	switch op {
+	case OpI32Add, OpI64Add:
+		n += v[1]
+	case OpI32Sub, OpI64Sub:
+		n -= v[1]
+	case OpI32Mul, OpI64Mul:
+		n *= v[1]
+	}
+	if constOp == OpI32Const {
+		n = int64(int32(n))
+	}
+	buf := bytes.NewBuffer([]byte{constOp})
+	writeSLEB(buf, n)
+	return buf.Bytes(), nil
 }
 
 func writeULEB(buf *bytes.Buffer, v uint64) {

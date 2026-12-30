@@ -3,6 +3,8 @@ package wasm_test
 import (
 	"bytes"
 	"io"
+	"math"
+	"slices"
 	"testing"
 
 	"github.com/goccy/wasm2go/internal/testfixture"
@@ -631,6 +633,84 @@ func TestParseErrorUnsupportedDataFlag(t *testing.T) {
 	_, err := parseBytes(data)
 	if err == nil {
 		t.Fatal("expected error for unsupported data flag, got nil")
+	}
+}
+
+// The sections of a module stand in one order, each at most once; custom
+// sections may stand anywhere.
+func TestParseSectionOrder(t *testing.T) {
+	// The payload stands for no entries, and for the start function 0.
+	section := func(id byte) []byte { return encodeSection(id, []byte{0}) }
+	var all [][]byte
+	for _, id := range []byte{1, 2, 3, 4, 5, 13, 6, 7, 8, 9, 12, 10, 11} {
+		all = append(all, section(0), section(id))
+	}
+	if _, err := parseBytes(buildModule(all...)); err != nil {
+		t.Errorf("a module with every section is refused: %v", err)
+	}
+	for _, ids := range [][2]byte{{2, 2}, {6, 2}, {6, 13}, {10, 12}} {
+		if _, err := parseBytes(buildModule(section(ids[0]), section(ids[1]))); err == nil {
+			t.Errorf("section %d after section %d is read", ids[1], ids[0])
+		}
+	}
+}
+
+// A constant expression is read as the one constant it gives.
+func TestParseFoldsConstExprs(t *testing.T) {
+	const i32, i64, f64 = 0x7f, 0x7e, 0x7c
+	parse := func(globals ...[]byte) (*wasm.Module, error) {
+		return parseBytes(buildModule(encodeSection(6, append([]byte{byte(len(globals))}, bytes.Join(globals, nil)...))))
+	}
+	big := []byte{0x42, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0xc0, 0x00} // i64.const 1<<62
+	m, err := parse(
+		[]byte{i32, 0, 0x41, 7, 0x0b},
+		[]byte{i32, 0, 0x23, 0, 0x41, 3, 0x6b, 0x23, 0, 0x6c, 0x0b},                       // ($0 - 3) * $0
+		[]byte{i32, 0, 0x41, 0xff, 0xff, 0xff, 0xff, 0x07, 0x41, 2, 0x6a, 0x0b},           // 1<<31 - 1 + 2
+		slices.Concat([]byte{i64, 0}, big, big, []byte{0x7c, 0x42, 2, 0x7d, 0x0b}),        // 1<<62 + 1<<62 - 2
+		slices.Concat([]byte{i64, 1}, big, []byte{0x42, 3, 0x7e, 0x42, 0x7f, 0x7c, 0x0b}), // (1<<62)*3 - 1
+		[]byte{f64, 0, 0x44, 1, 2, 3, 4, 5, 6, 7, 8, 0x0b},
+		[]byte{f64, 0, 0x23, 5, 0x0b},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []int64{7, 28, math.MinInt32 + 1, math.MaxInt64 - 1, -1<<62 - 1} {
+		code := m.Globals[i].Init
+		got, err := wasm.NewInstrReader(code[1:]).ReadS64()
+		if constOp := []byte{wasm.OpI32Const, wasm.OpI64Const}[i/3]; err != nil || got != want || code[0] != constOp || code[len(code)-1] != wasm.OpEnd {
+			t.Errorf("global %d is % x (%d, %v), want %d", i, code, got, err, want)
+		}
+	}
+	if got, want := m.Globals[6].Init, m.Globals[5].Init; !bytes.Equal(got, want) {
+		t.Errorf("the global that reads the f64 is % x, want % x", got, want)
+	}
+
+	offset := []byte{0x23, 0, 0x41, 5, 0x6a, 0x0b} // $0 + 5
+	m, err = parseBytes(buildModule(
+		encodeSection(6, []byte{1, i32, 0, 0x41, 7, 0x0b}),
+		encodeSection(9, slices.Concat([]byte{2, 0}, offset, []byte{0, 2, 0}, offset, []byte{0, 0})),
+		encodeSection(11, slices.Concat([]byte{2, 0}, offset, []byte{0, 2, 0}, offset, []byte{0})),
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, got := range [][]byte{m.Elements[0].Offset, m.Elements[1].Offset, m.Datas[0].Offset, m.Datas[1].Offset} {
+		if want := []byte{0x41, 12, 0x0b}; !bytes.Equal(got, want) {
+			t.Errorf("the offset of a segment is % x, want % x", got, want)
+		}
+	}
+
+	for name, globals := range map[string][][]byte{
+		"a global that is mutable":     {{i32, 1, 0x41, 7, 0x0b}, {i32, 0, 0x23, 0, 0x0b}},
+		"a global that is not defined": {{i32, 0, 0x23, 0, 0x0b}},
+		"no value":                     {{i32, 0, 0x0b}},
+		"two values":                   {{i32, 0, 0x41, 1, 0x41, 2, 0x0b}},
+		"one operand":                  {{i32, 0, 0x41, 1, 0x6a, 0x0b}},
+		"operands of the other type":   {{i32, 0, 0x41, 1, 0x41, 2, 0x7c, 0x0b}},
+	} {
+		if _, err := parse(globals...); err == nil {
+			t.Errorf("a constant expression with %s is read", name)
+		}
 	}
 }
 
@@ -1610,31 +1690,29 @@ func TestParseImportFuncTruncatedTypeIdx(t *testing.T) {
 // TestWriteULEBMultiByte exercises the multi-byte writeULEB path via a global.get const expr.
 // global.get encodes its index with writeULEB; a large index (>=128) forces two bytes.
 func TestWriteULEBMultiByte(t *testing.T) {
-	// Build: 200 globals with i32.const 0 init, then one more whose init is global.get 128.
-	// This exercises writeULEB with a value >= 128 (needs 2 bytes).
-	var payload []byte
-	count := uint32(201)
-	payload = append(payload, encodeLEB128U32(count)...)
-	// Globals 0-199: i32 immutable, i32.const 0
-	for i := 0; i < 200; i++ {
-		payload = append(payload, 0x7f, 0x00, 0x41, 0x00, 0x0b)
+	// Build: 129 imported globals, whose values the module does not give, and
+	// two that it defines: global.get 128 (ULEB128 = 0x80 0x01) reads the last
+	// imported one, global.get 129 the first defined one.
+	imports := encodeLEB128U32(129)
+	for range 129 {
+		imports = append(imports, 1, 'm', 1, 'g', 0x03, 0x7f, 0x00) // i32 immutable
 	}
-	// Global 200: i32 immutable, global.get 128 (needs 2-byte writeULEB)
-	payload = append(payload, 0x7f, 0x00)
-	payload = append(payload, 0x23)                    // global.get opcode
-	payload = append(payload, encodeLEB128U32(128)...) // index 128 (ULEB128 = 0x80 0x01)
-	payload = append(payload, 0x0b)
-
-	sec := encodeSection(6, payload)
-	data := buildModule(sec)
-	m := mustParseBytes(t, data)
-	if len(m.Globals) != 201 {
-		t.Errorf("expected 201 globals, got %d", len(m.Globals))
+	want := []byte{0x23, 0x80, 0x01, 0x0b}
+	m := mustParseBytes(t, buildModule(
+		encodeSection(2, imports),
+		encodeSection(6, slices.Concat(
+			[]byte{3, 0x7f, 0x00, 0x41, 0x07, 0x0b},
+			[]byte{0x7f, 0x00}, want,
+			[]byte{0x7f, 0x00, 0x23, 0x81, 0x01, 0x0b})),
+	))
+	if len(m.Globals) != 3 {
+		t.Fatalf("expected 3 globals, got %d", len(m.Globals))
 	}
-	// The last global's init should have a two-byte ULEB128 for index 128.
-	last := m.Globals[200].Init
-	if len(last) < 4 {
-		t.Errorf("last global init too short for multi-byte ULEB128: %v", last)
+	if got := m.Globals[1].Init; !bytes.Equal(got, want) {
+		t.Errorf("the init that reads the imported global is % x, want % x", got, want)
+	}
+	if got, want := m.Globals[2].Init, m.Globals[0].Init; !bytes.Equal(got, want) {
+		t.Errorf("the init that reads the defined global is % x, want % x", got, want)
 	}
 }
 
