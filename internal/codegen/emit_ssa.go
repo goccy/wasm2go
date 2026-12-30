@@ -945,7 +945,7 @@ func (em *ssaEmitter) throwStmt(blk *ssa.Block, emitExpr func(*ssa.Value) (ast.E
 		if err != nil {
 			return nil, err
 		}
-		vals = append(vals, em.widenToExcSlot(e, o.Args[0].Type))
+		vals = append(vals, em.widenToExcSlot(o.Args[0], e))
 	}
 	lit := &ast.UnaryExpr{Op: token.AND, X: &ast.CompositeLit{
 		Type: em.wasmExcType(),
@@ -992,13 +992,19 @@ func (em *ssaEmitter) narrowExcSlot(slot ast.Expr, t ssa.Type) ast.Expr {
 	}
 }
 
-// widenToExcSlot converts a wasm value expression to the uint64 operand slot
-// used by wasmExc (the inverse of narrowExcSlot).
-func (em *ssaEmitter) widenToExcSlot(expr ast.Expr, t ssa.Type) ast.Expr {
+// widenToExcSlot converts expr, the expression emitted for v, to the uint64
+// operand slot used by wasmExc (the inverse of narrowExcSlot).
+func (em *ssaEmitter) widenToExcSlot(v *ssa.Value, expr ast.Expr) ast.Expr {
+	if c, bits, ok := inlineIntConst(v, expr); ok {
+		if bits == 32 {
+			c = int64(uint32(c))
+		}
+		return uintLit(uint64(c)) // Go converts no negative constant to it
+	}
 	u64 := func(arg ast.Expr) ast.Expr {
 		return &ast.CallExpr{Fun: newID("uint64"), Args: []ast.Expr{arg}}
 	}
-	switch t {
+	switch v.Type {
 	case ssa.TypeI64:
 		return u64(expr)
 	case ssa.TypeF32:
@@ -1370,7 +1376,7 @@ func (em *ssaEmitter) emitSideEffectStmt(v *ssa.Value, emit func(*ssa.Value) (as
 			stmts = append(stmts, &ast.AssignStmt{
 				Tok: token.ASSIGN,
 				Lhs: []ast.Expr{&ast.IndexExpr{X: em.fieldRef("excVals"), Index: intLit(int64(i))}},
-				Rhs: []ast.Expr{em.widenToExcSlot(e, a.Type)},
+				Rhs: []ast.Expr{em.widenToExcSlot(a, e)},
 			})
 		}
 		stmts = append(stmts, &ast.AssignStmt{

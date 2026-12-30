@@ -245,7 +245,8 @@ type ctrlFrame struct {
 	excDead bool
 	// excDispatch, for ctrlTry frames, is the block a check-and-branch in
 	// the protected body targets when the flag is set: it clears the flag,
-	// reads the tag and runs the clause chain. See eh.go.
+	// reads the tag and runs the clause chain, or, for a try without a
+	// clause, passes the exception on. See eh.go.
 	excDispatch *ssa.Block
 	// inHandler, for ctrlTry frames, is true once the first catch /
 	// catch_all has been seen: lowering is inside a handler, not the
@@ -1042,7 +1043,7 @@ func (ls *lowerState) handleTry(r *wasm.InstrReader) error {
 // handleDelegate closes a `try ... delegate N` — a try whose protected body
 // forwards any exception to the catching context of the N-th enclosing label,
 // skipping every try nested between the two. We close the body into post with
-// NO handler and record the resolved forwarding target on the region:
+// NO handler and forward what reaches the region's dispatch to the target:
 // label depth N (relative to the context enclosing the try) is walked on the
 // control stack, and the catching context is the nearest enclosing try that is
 // still in its protected body at or outside that label (a try whose handler is
@@ -1060,26 +1061,6 @@ func (ls *lowerState) handleDelegate(r *wasm.InstrReader) error {
 	ls.ctrl = ls.ctrl[:len(ls.ctrl)-1]
 
 	ls.captureTryBody(f)
-	f.tryRegion.Delegate = true
-	// The body's check-and-branches targeted THIS region's dispatch (it was
-	// the innermost). Forward from there: the state is untouched, so the
-	// dispatch just branches on to the resolved target — which the popped
-	// control stack makes currentExcTarget resolve to, except when the
-	// label named a specific outer try.
-	forwardFrom := f.excDispatch
-	// Resolve the label to its catching context. The label indexes the
-	// control stack with the delegate's own try frame already popped; depth
-	// == len(ls.ctrl) names the function body (forward to the caller).
-	if int(depth) < len(ls.ctrl) {
-		for i := len(ls.ctrl) - 1 - int(depth); i >= 0; i-- {
-			fr := ls.ctrl[i]
-			if fr.kind == ctrlTry && !fr.inHandler && fr.tryRegion != nil {
-				f.tryRegion.DelegateTarget = fr.tryRegion
-				break
-			}
-		}
-	}
-
 	if !ls.unreachable {
 		ls.recordIncoming(f.target, f.resultCount)
 		cur := ls.b.Current()
@@ -1087,33 +1068,11 @@ func (ls *lowerState) handleDelegate(r *wasm.InstrReader) error {
 		ssa.AddEdge(cur, f.target)
 	}
 
-	// Forward the region's exceptions. The delegate's own frame is popped,
-	// so a label naming the enclosing context resolves through
-	// currentExcTarget; a label naming a specific outer try (skipping trys
-	// nested in between) is honoured by targeting that try's dispatch
-	// directly.
-	if len(forwardFrom.Preds) > 0 {
-		saved := ls.b.Current()
-		savedUnreachable := ls.unreachable
-		ls.b.SetCurrent(forwardFrom)
-		ls.unreachable = false
-		if err := ls.resolveIncoming(forwardFrom, 0, f.stackHeightAtEntry); err != nil {
-			return err
-		}
-		ls.stack = ls.stack[:f.stackHeightAtEntry]
-		if tr := f.tryRegion.DelegateTarget; tr != nil && tr.Dispatch != nil {
-			cur := ls.b.Current()
-			cur.Kind = ssa.BlockPlain
-			ls.recordIncoming(tr.Dispatch, 0)
-			ssa.AddEdge(cur, tr.Dispatch)
-			ls.unreachable = true
-		} else {
-			ls.gotoExcTarget()
-		}
-		ls.b.SetCurrent(saved)
-		ls.unreachable = savedUnreachable
+	// The label indexes the control stack with the delegate's own try frame
+	// already popped; depth == len(ls.ctrl) names the function body.
+	if err := ls.forwardExceptions(f, ls.excTarget(depth)); err != nil {
+		return err
 	}
-
 	sealDeadExcBlocks(f.tryRegion)
 
 	if _, ok := ls.incoming[f.target]; ok {
@@ -2082,6 +2041,11 @@ func (ls *lowerState) handleEnd() (bool, error) {
 		// No clause matched ⇒ keep propagating. The frame is already popped,
 		// so this resolves to the ENCLOSING context.
 		ls.closeChain(f)
+		if !f.inHandler {
+			if err := ls.forwardExceptions(f, ls.excTarget(0)); err != nil {
+				return false, err
+			}
+		}
 		sealDeadExcBlocks(f.tryRegion, f.excChain)
 		if !ls.unreachable {
 			ls.recordIncoming(f.target, f.resultCount)

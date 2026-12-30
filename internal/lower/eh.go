@@ -21,32 +21,18 @@ import (
 // The cost is a predictable branch on an almost-always-zero flag after calls
 // the throw analysis cannot rule out; ThrowSet keeps that set small.
 
-// excTarget describes where a raised exception goes from the current point:
-// an enclosing try's dispatch block, or out of the function.
-type excTarget struct {
-	dispatch *ssa.Block // nil ⇒ propagate out of the function
-	// stackBase is the operand-stack height the dispatch block runs at
-	// (the try's entry height — an exception unwinds the operands the
-	// protected body pushed).
-	stackBase int
-}
-
-// currentExcTarget finds where an exception raised at the current point
-// lands: the innermost enclosing try still executing its PROTECTED BODY. A
-// frame whose handler is already running cannot catch again, so it is
-// skipped — the exception belongs to whatever encloses that try.
-func (ls *lowerState) currentExcTarget() excTarget {
-	for i := len(ls.ctrl) - 1; i >= 0; i-- {
-		f := ls.ctrl[i]
-		if f.kind != ctrlTry || f.inHandler || f.tryRegion == nil {
-			continue
+// excTarget finds where an exception raised at the label depth (0: at the
+// current point) lands: the dispatch of the innermost try, at the label or
+// around it, still executing its PROTECTED BODY; nil means out of the
+// function. A frame whose handler is already running cannot catch again, so
+// it is skipped — the exception belongs to whatever encloses that try.
+func (ls *lowerState) excTarget(depth uint32) *ssa.Block {
+	for i := len(ls.ctrl) - 1 - int(depth); i >= 0; i-- {
+		if f := ls.ctrl[i]; f.kind == ctrlTry && !f.inHandler {
+			return f.excDispatch
 		}
-		if f.excDispatch == nil {
-			continue
-		}
-		return excTarget{dispatch: f.excDispatch, stackBase: f.stackHeightAtEntry}
 	}
-	return excTarget{}
+	return nil
 }
 
 // propagateBlock returns the function's shared "an exception is propagating
@@ -77,10 +63,8 @@ func (ls *lowerState) propagateBlock() *ssa.Block {
 // edge carries no operands (they unwind), so only the locals are recorded
 // for the dispatch block's phis.
 func (ls *lowerState) emitExcCheck() {
-	tgt := ls.currentExcTarget()
-	var excBlk *ssa.Block
-	if tgt.dispatch != nil {
-		excBlk = tgt.dispatch
+	excBlk := ls.excTarget(0)
+	if excBlk != nil {
 		ls.recordIncoming(excBlk, 0)
 	} else {
 		excBlk = ls.propagateBlock()
@@ -170,13 +154,16 @@ func sealDeadExcBlocks(region *ssa.TryRegion, extra ...*ssa.Block) {
 // gotoExcTarget seals the current block with an unconditional branch to
 // where a just-raised exception goes: an enclosing try's dispatch, or a
 // propagating return. Used by throw / rethrow / a dispatch's no-match edge.
-func (ls *lowerState) gotoExcTarget() {
-	tgt := ls.currentExcTarget()
+func (ls *lowerState) gotoExcTarget() { ls.gotoException(ls.excTarget(0)) }
+
+// gotoException is gotoExcTarget for an exception that goes to dispatch, or
+// out of the function when that is nil.
+func (ls *lowerState) gotoException(dispatch *ssa.Block) {
 	cur := ls.b.Current()
 	cur.Kind = ssa.BlockPlain
-	if tgt.dispatch != nil {
-		ls.recordIncoming(tgt.dispatch, 0)
-		ssa.AddEdge(cur, tgt.dispatch)
+	if dispatch != nil {
+		ls.recordIncoming(dispatch, 0)
+		ssa.AddEdge(cur, dispatch)
 	} else {
 		ssa.AddEdge(cur, ls.propagateBlock())
 	}
@@ -196,8 +183,8 @@ func (ls *lowerState) raiseAndGo(tag *ssa.Value, vals ...*ssa.Value) {
 // no longer propagating) and reads the tag, which the clause chain compares
 // against. Returns the tag value.
 //
-// Called once, when the first catch clause is seen (or at `delegate`, which
-// forwards instead of dispatching).
+// Called once, when the first catch clause is seen. A try without one
+// forwards instead of dispatching (forwardExceptions).
 func (ls *lowerState) openDispatch(f *ctrlFrame) (*ssa.Value, error) {
 	d := f.excDispatch
 	ls.b.SetCurrent(d)
@@ -310,7 +297,7 @@ func (ls *lowerState) closeChain(f *ctrlFrame) {
 	// state change — so re-arming is enough to keep the exception intact.
 	ls.b.NewValue(ssa.OpExcRearm, ssa.TypeMem)
 	// The frame is popped by the caller before this runs, so
-	// currentExcTarget already resolves to the ENCLOSING context.
+	// excTarget already resolves to the ENCLOSING context.
 	ls.gotoExcTarget()
 	f.excChain = nil
 
@@ -318,4 +305,25 @@ func (ls *lowerState) closeChain(f *ctrlFrame) {
 	ls.unreachable = savedUnreachable
 	ls.stack = savedStack
 	ls.locals = savedLocals
+}
+
+// forwardExceptions makes the dispatch of a try without handlers pass what its
+// body raises on to target, the dispatch of a try around it, or out of the
+// function when that is nil. The exception state stays as it is.
+func (ls *lowerState) forwardExceptions(f *ctrlFrame, target *ssa.Block) error {
+	if len(f.excDispatch.Preds) == 0 {
+		return nil
+	}
+	saved, savedUnreachable, savedStack, savedLocals := ls.b.Current(), ls.unreachable, ls.stack, ls.locals
+	defer func() {
+		ls.b.SetCurrent(saved)
+		ls.unreachable, ls.stack, ls.locals = savedUnreachable, savedStack, savedLocals
+	}()
+	ls.b.SetCurrent(f.excDispatch)
+	ls.unreachable = false
+	if err := ls.resolveIncoming(f.excDispatch, 0, f.stackHeightAtEntry); err != nil {
+		return err
+	}
+	ls.gotoException(target)
+	return nil
 }

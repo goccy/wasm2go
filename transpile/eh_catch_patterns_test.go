@@ -111,6 +111,24 @@ func TestTranspileEHRethrowOuter(t *testing.T) {
 	runEHFixture(t, "eh_rethrow_outer", "42")
 }
 
+// TestTranspileEHTryWithoutCatch: an exception passes a try that has no catch
+// clause, to the handler around it or out of the function.
+func TestTranspileEHTryWithoutCatch(t *testing.T) {
+	runEHFixture(t, "eh_try_without_catch", "12")
+}
+
+// TestTranspileEHDelegateToCaller: a delegate whose label is the function
+// passes the exception to the caller, not to the try in between.
+func TestTranspileEHDelegateToCaller(t *testing.T) {
+	runEHFixture(t, "eh_delegate_to_caller", "7")
+}
+
+// TestTranspileEHEqualTypes: an exception that leaves an indirect call is
+// caught when the call names another type than the callee, equal to its own.
+func TestTranspileEHEqualTypes(t *testing.T) {
+	runEHFixture(t, "eh_equal_types", "-42")
+}
+
 // TestTranspileEHTryExitFlag: a br out of a protected body must deactivate the
 // try — a later throw outside it propagates to the caller instead of being
 // caught by the exited try's handler.
