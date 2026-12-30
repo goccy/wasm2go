@@ -157,12 +157,7 @@ func runForkMemory(t *testing.T, multi bool, body string) string {
 		main := fmt.Sprintf(forkMemoryPrelude, "", forkMemoryAdapters(false)) + body
 		return runGoSnippetWithAux(t, buf.String(), main, []map[string][]byte{res.Sidecars, res.Files}, res.AuxFiles)
 	}
-	restore := codegen.SetMultiPackageThreshold(0)
-	defer restore()
-	res, err := codegen.Translate(nil, mod, opts)
-	if err != nil {
-		t.Fatalf("translate: %v", err)
-	}
+	res := translateMulti(t, mod, 0, opts)
 	main := fmt.Sprintf(forkMemoryPrelude, "/base", forkMemoryAdapters(true)) + body
 	return runGoSnippetWithAux(t, "package pkg\n", main, []map[string][]byte{res.Sidecars, res.Files}, res.AuxFiles)
 }

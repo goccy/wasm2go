@@ -89,16 +89,7 @@ func main() {
 		}
 	})
 	t.Run("multi", func(t *testing.T) {
-		restore := codegen.SetMultiPackageThreshold(0)
-		defer restore()
-		mod := readFixture(t, "cg_func_import_refs.wasm")
-		res, err := codegen.Translate(nil, mod, opts)
-		if err != nil {
-			t.Fatalf("translate: %v", err)
-		}
-		if _, ok := res.Files["base/base.go"]; !ok {
-			t.Fatalf("output is not multi-package: %v", res.Files)
-		}
+		res := translateMulti(t, readFixture(t, "cg_func_import_refs.wasm"), 0, opts)
 		main := `package main
 
 import (
@@ -169,16 +160,7 @@ func main() {
 		}
 	})
 	t.Run("multi", func(t *testing.T) {
-		restore := codegen.SetMultiPackageThreshold(0)
-		defer restore()
-		mod := readFixture(t, "cg_thread_spawn_refs.wasm")
-		res, err := codegen.Translate(nil, mod, opts)
-		if err != nil {
-			t.Fatalf("translate: %v", err)
-		}
-		if _, ok := res.Files["base/base.go"]; !ok {
-			t.Fatalf("output is not multi-package: %v", res.Files)
-		}
+		res := translateMulti(t, readFixture(t, "cg_thread_spawn_refs.wasm"), 0, opts)
 		main := fmt.Sprintf(mainSrc, "pkg.Spawn(m, 64)", "pkg.SpawnViaTable(m, 64)", "pkg.Count(m)")
 		if out := runGoSnippetWithAux(t, "package pkg\n", main, []map[string][]byte{res.Sidecars, res.Files}, res.AuxFiles); out != want {
 			t.Errorf("output %q, want %q", out, want)

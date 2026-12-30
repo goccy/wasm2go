@@ -10,42 +10,8 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-
-      - name: Build
-        run: make build
-
-      - name: Vet
-        run: make vet
-
-      - name: Test the SIMD assembly against the scalar code
-        run: make test-cover/simdmatrix
-
-      - name: Upload the coverage profile
-        uses: actions/upload-artifact@v4
-        with:
-          name: coverage-simdmatrix
-          path: coverage.simdmatrix.out
-          if-no-files-found: error
-
-  # The tests are dealt out to the jobs of the matrix, so many that each
-  # takes less than 5 minutes. To add one, add its number. The coverage job
-  # merges their profiles.
   test:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        share: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -60,53 +26,28 @@ jobs:
       - name: Install wat2wasm
         run: make install/wat2wasm
 
+      - name: Build
+        run: make build
+
+      - name: Vet
+        run: make vet
+
       - name: Test with coverage
-        run: make test-cover/share SHARE=${{ matrix.share }} SHARES=${{ strategy.job-total }}
+        run: make test-cover
 
-      - name: Upload the coverage profile
-        uses: actions/upload-artifact@v4
-        with:
-          name: coverage-${{ matrix.share }}
-          path: coverage.${{ matrix.share }}.out
-          if-no-files-found: error
-
-  coverage:
-    needs: [build, test]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-
-      - name: Download the coverage profiles
-        uses: actions/download-artifact@v4
-        with:
-          pattern: coverage-*
-          merge-multiple: true
-
-      - name: Compare the total coverage with the threshold
-        run: make test-cover/total
-
-  # The test job runs the amd64 assembly in programs built at
+  # The default job runs the amd64 assembly in programs built at
   # GOAMD64=v1. These jobs run the execution-heavy suites with programs
   # built at v2, where gc compiles the Go code around the assembly
   # differently, and on arm64 hardware — the gates that
   # would have caught the const-shuffle scratch clobber before
-  # release. internal/codegen is deliberately absent from both: its
-  # runtime tests build codegen.Translate output, which by design
-  # carries the pure bodies under the asm-dormancy tag with no asm
-  # bundle — only the full transpile backend produces packages that
-  # run on the spliced targets.
+  # release. The full run of internal/codegen is deliberately absent from
+  # both: its runtime tests build codegen.Translate output, which by
+  # design carries the pure bodies under the asm-dormancy tag with no
+  # asm bundle — only the full transpile backend produces packages that
+  # run on the spliced targets. The tests under the race detector are a
+  # step of the first of them because the default job takes longer.
   test-amd64-v2:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        share: [0, 1]
     env:
       GOAMD64: v2
     steps:
@@ -122,14 +63,13 @@ jobs:
         run: make install/wat2wasm
 
       - name: Test programs built at GOAMD64=v2
-        run: make test/share SHARE=${{ matrix.share }} SHARES=${{ strategy.job-total }} TEST_PACKAGES="./transpile/... ./internal/gcasm/..."
+        run: go test -count=1 ./transpile/... ./internal/gcasm/...
+
+      - name: Test with the race detector
+        run: make test-race
 
   test-arm64:
     runs-on: ubuntu-24.04-arm
-    strategy:
-      fail-fast: false
-      matrix:
-        share: [0, 1]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -143,7 +83,7 @@ jobs:
         run: make install/wat2wasm
 
       - name: Test on arm64 hardware
-        run: make test/share SHARE=${{ matrix.share }} SHARES=${{ strategy.job-total }} TEST_PACKAGES="./transpile/... ./internal/gcasm/..."
+        run: go test -count=1 ./transpile/... ./internal/gcasm/...
 
   # A 32-bit host has no guarded reservation for linear memory, so its
   # memory64 accesses take the exact checks against memory.size, which no

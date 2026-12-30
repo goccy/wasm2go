@@ -2,6 +2,7 @@ package transpile_test
 
 import (
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/goccy/wasm2go/internal/testfixture"
@@ -83,7 +84,7 @@ func TestGcasmSimdMemory64(t *testing.T) {
 	bin := testfixture.Wasm(t, "simd_m64_word_gather_high.wasm")
 	for name, opts := range map[string]transpile.Options{"table": {}, "converted": {F16Table: true}} {
 		t.Run(name, func(t *testing.T) {
-			requireSameAsPure(t, bin, opts, `package main
+			asm, _ := requireSameAsPure(t, bin, opts, `package main
 
 import (
 	"fmt"
@@ -123,6 +124,10 @@ func main() {
 	}
 }
 `)
+			// Functions left to their Go bodies would give the same results.
+			if !strings.Contains(asm["amd64.s"], "noavx(SB)") {
+				t.Error("no assembly bodies for the SIMD functions")
+			}
 		})
 	}
 }

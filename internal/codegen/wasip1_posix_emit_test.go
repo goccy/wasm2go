@@ -69,6 +69,7 @@ func translateImport(mod, name string) error {
 // fd_dup2, ...); a function wasip1_posix_extension does not have is refused
 // under it.
 func TestImportsAreServedUnderTheirModuleOnly(t *testing.T) {
+	var served [][2]string
 	for _, c := range []struct {
 		mod, name string
 		ok        bool
@@ -103,14 +104,15 @@ func TestImportsAreServedUnderTheirModuleOnly(t *testing.T) {
 		{"wasip1_posix_extension", "path_filestat_mode", false},
 		{"wasip1_posix_extension", "fd_write", false},
 	} {
-		err := translateImport(c.mod, c.name)
-		if c.ok && err != nil {
-			t.Errorf("import %s.%s: %v", c.mod, c.name, err)
-		}
-		if !c.ok && err == nil {
+		if c.ok {
+			served = append(served, [2]string{c.mod, c.name})
+		} else if err := translateImport(c.mod, c.name); err == nil {
 			t.Errorf("import %s.%s translated; want it refused", c.mod, c.name)
 		}
 	}
+	// One module imports all that are served: a translation holds the whole
+	// native WASI, whatever it imports of it.
+	translatedImports(t, served...)
 }
 
 // translatedImports translates a module that imports the given functions,

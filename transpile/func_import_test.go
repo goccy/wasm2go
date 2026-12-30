@@ -100,13 +100,14 @@ func main() {
 		{name: "multi/asm", multi: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			mainSrc := single
+			mainSrc, packageBytes := single, 1<<30
 			if c.multi {
-				restore := transpile.SetMultiPackageThreshold(0)
-				defer restore()
-				mainSrc = multi
+				mainSrc, packageBytes = multi, 0
 			}
-			dir := buildMem64Main(t, "cg_func_import_refs.wasm", mainSrc, c.opts)
+			dir := buildWithPackageBytes(packageBytes, func() string {
+				return buildMem64Main(t, "cg_func_import_refs.wasm", mainSrc, c.opts)
+			})
+			t.Parallel()
 			if got := runMem64(t, dir); got != "1 101 102" {
 				t.Fatalf("start calls, export and call_indirect = %q, want %q", got, "1 101 102")
 			}

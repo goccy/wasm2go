@@ -105,12 +105,7 @@ image: 97 90 start ran 2
 		}
 	})
 	t.Run("multi", func(t *testing.T) {
-		restore := codegen.SetMultiPackageThreshold(0)
-		defer restore()
-		res, err := codegen.Translate(nil, parsed, opts)
-		if err != nil {
-			t.Fatal(err)
-		}
+		res := translateMulti(t, parsed, 0, opts)
 		main := fmt.Sprintf(activeDataMain, "/base", "gen.Peek(m, a)")
 		if out := runGoSnippetWithAux(t, "package pkg\n", main, []map[string][]byte{res.Sidecars, res.Files}, res.AuxFiles); out != want {
 			t.Errorf("output:\n%s\nwant:\n%s", out, want)
