@@ -28,6 +28,9 @@ const (
 	OpReturn       byte = 0x0f
 	OpCall         byte = 0x10
 	OpCallIndirect byte = 0x11
+	// Tail calls: a call of the operands' kind and a return.
+	OpReturnCall         byte = 0x12
+	OpReturnCallIndirect byte = 0x13
 
 	OpDrop    byte = 0x1a
 	OpSelect  byte = 0x1b

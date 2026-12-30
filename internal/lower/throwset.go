@@ -185,7 +185,7 @@ func scanThrowOps(body []byte) (raises, indirect bool, err error) {
 		switch op {
 		case wasm.OpThrow, wasm.OpRethrow:
 			raises = true
-		case wasm.OpCallIndirect:
+		case wasm.OpCallIndirect, wasm.OpReturnCallIndirect:
 			indirect = true
 		}
 		if err := r.SkipImmediates(op); err != nil {
@@ -206,7 +206,7 @@ func scanDirectCallees(body []byte) ([]uint32, error) {
 		if err != nil {
 			return nil, err
 		}
-		if op == wasm.OpCall {
+		if op == wasm.OpCall || op == wasm.OpReturnCall {
 			idx, err := r.ReadU32()
 			if err != nil {
 				return nil, err
@@ -233,7 +233,7 @@ func indirectReachesThrow(body []byte, ts *ThrowSet) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		if op == wasm.OpCallIndirect {
+		if op == wasm.OpCallIndirect || op == wasm.OpReturnCallIndirect {
 			ti, err := r.ReadU32()
 			if err != nil {
 				return false, err

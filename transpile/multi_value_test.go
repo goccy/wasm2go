@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/goccy/wasm2go/internal/testfixture"
 	"github.com/goccy/wasm2go/transpile"
 )
 
@@ -54,6 +55,14 @@ func main() {
 18
 3
 112 90`
+	requireOfEachLayout(t, testfixture.Wasm(t, "multi_value"), src, want)
+}
+
+// requireOfEachLayout requires the output want of the program src with the
+// module bin, translated to Go and to assembly, into one package and into
+// several. src calls the functions of the module as those of several packages.
+func requireOfEachLayout(t *testing.T, bin []byte, src, want string) {
+	t.Helper()
 	// The exports are methods of the module in the single-package output.
 	single := strings.NewReplacer("\t\"m64test/pkg/base\"\n", "", "base.Module", "pkg.Module", "pkg.New(", "pkg.New(", "pkg.", "(*pkg.Module).").Replace(src)
 	for _, c := range []struct {
@@ -71,7 +80,7 @@ func main() {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := buildWithPackageBytes(c.packageBytes, func() string {
-				return buildMem64Main(t, "multi_value.wasm", c.src, c.opts)
+				return buildMem64Bin(t, bin, c.src, c.opts)
 			})
 			t.Parallel()
 			if got := runMem64(t, dir); got != want {
