@@ -239,6 +239,7 @@ func TestStepBudgetRefusesLoopsWithoutGoCode(t *testing.T) {
 // mutex handed between agents 100000 times gives the same result with
 // the budget, and the steps of every agent are counted.
 func TestStepBudgetWithThreads(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		name string
 		opts transpile.Options

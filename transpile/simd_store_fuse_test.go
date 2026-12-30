@@ -42,6 +42,7 @@ func storeTrees(t *testing.T, fixture string) (found, addr64 bool) {
 // loops are exactly this shape, and leaving the memory64 twin
 // unfused runs every store as a marshalled pair call.
 func TestStoreSinkFusesBothWidths(t *testing.T) {
+	t.Parallel()
 	if found, _ := storeTrees(t, "cg_simd_store32.wasm"); !found {
 		t.Error("wasm32: no fused tree contains a store sink")
 	}
@@ -59,6 +60,7 @@ func TestStoreSinkFusesBothWidths(t *testing.T) {
 // must fuse its loads INTO the window on both widths — this is the
 // skeleton of ggml's row-scale loops.
 func TestConvLoopFusesBothWidths(t *testing.T) {
+	t.Parallel()
 	check := func(fixture string, wantAddr64 bool) {
 		t.Helper()
 		found, addr64 := storeTrees(t, fixture)
@@ -78,6 +80,7 @@ func TestConvLoopFusesBothWidths(t *testing.T) {
 // load/splat/mul/store body inside one region on both widths. A mem
 // node with an ArgNode address is the structural witness.
 func TestAddrSumChasesBothWidths(t *testing.T) {
+	t.Parallel()
 	check := func(fixture string, wantAddr64 bool) {
 		t.Helper()
 		bin := testfixture.Wasm(t, fixture)
@@ -121,6 +124,7 @@ func TestAddrSumChasesBothWidths(t *testing.T) {
 // shapes, and the memory64 call sites wrap their scalar arguments in
 // int64() — neither may block the upgrade.
 func TestConvLoopUpgradesBothWidths(t *testing.T) {
+	t.Parallel()
 	for _, fx := range []string{"cg_simd_conv32.wasm", "cg_mem64_simd_conv.wasm"} {
 		bin := testfixture.Wasm(t, fx)
 		m, err := transpile.Parse(bytes.NewReader(bin))

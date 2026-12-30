@@ -22,6 +22,7 @@ import (
 )
 
 func TestGcasmSimdLoopUnroll(t *testing.T) {
+	t.Parallel()
 	bin := testfixture.Wasm(t, "cg_simd_loop.wasm")
 
 	// The generated main seeds memory with a deterministic pattern and
