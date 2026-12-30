@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -147,18 +148,45 @@ func requireSameAsPure(t *testing.T, bin []byte, opts transpile.Options, mainSrc
 	multiDir, multi := writeProgram(t, bin, opts, true, mainSrc)
 	t.Parallel()
 	singleDir, single := writeProgram(t, bin, opts, false, mainSrc)
-	opts.PureOnly = true
-	pureDir, _ := writeProgram(t, bin, opts, false, mainSrc)
-	want := goRunAtCPULevels(t, pureDir)["host"]
-	for _, dir := range []string{singleDir, multiDir} {
-		for level, out := range goRunAtCPULevels(t, dir) {
-			if out != want {
-				t.Errorf("several packages: %v, %s: got\n%s\nthe pure bodies give\n%s", dir == multiDir, level, out, want)
-			}
-		}
-	}
+	want := pureOutput(t, bin, opts, mainSrc)
+	requireOutput(t, singleDir, want)
+	requireOutput(t, multiDir, want)
 	return single, multi
 }
+
+// pureOutput returns the output of the program with the pure Go bodies, whose
+// loops are the module's own: the bodies of fused loops share the rewrite with
+// the assembly.
+func pureOutput(t *testing.T, bin []byte, opts transpile.Options, mainSrc string) string {
+	t.Helper()
+	opts.PureOnly, opts.FuseLoops = true, false
+	dir, _ := writeProgram(t, bin, opts, false, mainSrc)
+	return goRunAtCPULevels(t, dir)["host"]
+}
+
+// requireOutput runs the program in dir at every CPU level and requires the
+// output want of each.
+func requireOutput(t *testing.T, dir, want string) {
+	t.Helper()
+	for level, out := range goRunAtCPULevels(t, dir) {
+		if out != want {
+			t.Errorf("%s: got\n%s\nthe pure bodies give\n%s", level, out, want)
+		}
+	}
+}
+
+// fusedLoops counts the loops that the assembly for arch fuses.
+func fusedLoops(asm map[string]string, arch string) int {
+	n := 0
+	for name, text := range asm {
+		if strings.Contains(name, arch) {
+			n += len(fusedLoopLabel.FindAllString(text, -1))
+		}
+	}
+	return n
+}
+
+var fusedLoopLabel = regexp.MustCompile(`gcasmfxlm?[0-9]+:`)
 
 // buildWithPackageBytes runs build, which translates into packages of at
 // most n bytes of function bodies. The size is a setting of the process:

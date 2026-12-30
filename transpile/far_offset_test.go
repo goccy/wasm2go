@@ -2,8 +2,6 @@ package transpile_test
 
 import (
 	"math/bits"
-	"regexp"
-	"strings"
 	"testing"
 
 	"github.com/goccy/wasm2go/internal/testfixture"
@@ -73,7 +71,22 @@ func TestFarAddressesInFusedLoops(t *testing.T) {
 `},
 	} {
 		t.Run(tc.fixture, func(t *testing.T) {
-			single, multi := requireSameAsPure(t, testfixture.Wasm(t, tc.fixture), transpile.Options{FuseLoops: true}, `package main
+			single, multi := requireSameAsPure(t, testfixture.Wasm(t, tc.fixture), transpile.Options{FuseLoops: true}, resultMain(tc.calls))
+			for _, asm := range []map[string]string{single, multi} {
+				for _, arch := range []string{"amd64", "arm64"} {
+					if fused := fusedLoops(asm, arch); fused != 2 {
+						t.Errorf("%d of the 2 loops are fused on %s", fused, arch)
+					}
+				}
+			}
+		})
+	}
+}
+
+// resultMain returns a program for requireSameAsPure that makes the calls on
+// a module m. Its function result prints what a call returns, or its trap.
+func resultMain(calls string) string {
+	return `package main
 
 import (
 	"fmt"
@@ -81,7 +94,6 @@ import (
 	"prog/pkg"
 )
 
-// result prints the result of f, or its trap.
 func result(f func() int32) {
 	defer printTrap()
 	fmt.Println(f())
@@ -94,22 +106,6 @@ func printTrap() {
 }
 
 func main() {
-	m := pkg.New()`+tc.calls+`}
-`)
-			loop := regexp.MustCompile(`gcasmfxl[0-9]+:`)
-			for _, asm := range []map[string]string{single, multi} {
-				for _, arch := range []string{"amd64", "arm64"} {
-					fused := 0
-					for name, text := range asm {
-						if strings.Contains(name, arch) {
-							fused += len(loop.FindAllString(text, -1))
-						}
-					}
-					if fused != 2 {
-						t.Errorf("%d of the 2 loops are fused on %s", fused, arch)
-					}
-				}
-			}
-		})
-	}
+	m := pkg.New()` + calls + `}
+`
 }

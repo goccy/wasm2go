@@ -1690,9 +1690,11 @@ const wasmMemHardCapBytes = (1 << 32) - (1 << 17)
 
 // simdBoundsMemOK reports whether the module's memory can never exceed
 // wasmMemHardCapBytes, which the coalesced SIMD bounds check requires
-// for exactness. Growth is capped by memoryGrow and the memFromArg
-// constructor rejects oversized images, so only a declared MINIMUM
-// past the cap (65535/65536 pages) disqualifies a module.
+// for exactness, and a fused loop to take an address that goes a
+// little past 2^32 for one past the end of memory. Growth is capped by
+// memoryGrow and the memFromArg constructor rejects oversized images,
+// so only a declared MINIMUM past the cap (65535/65536 pages)
+// disqualifies a module.
 func (t *translator) simdBoundsMemOK() bool {
 	if t.mod.Memory64() {
 		// Linear memory is capped at 2^48 (mem64HardCap, enforced by

@@ -14,6 +14,7 @@ package gcasm
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -1155,9 +1156,9 @@ func x64SpliceLoop(b *strings.Builder, loop *simdfuse.Loop, pool *ConstPool, off
 	// iteration count is computable at entry, ONE check of
 	//   maxAddress = base + end + (iters-1)*delta
 	// against memSize covers every iteration's accesses and the loads
-	// inside the loop drop to single indexed instructions. Trapping at
-	// the loop head instead of the precise access is the same
-	// relaxation the windowed range check already makes. memory64
+	// inside the loop drop to single indexed instructions. It traps if
+	// and only if a load of the loop would, but before the stores of
+	// earlier iterations (docs/cli.md says so of -fuse-loops). memory64
 	// trees only (all address terms add at full width there). Two loop
 	// forms qualify: the pretest power-of-two-step loop (iters =
 	// counter>>log2(Dec)) and the do-while floor loop with a unit step
@@ -1223,32 +1224,13 @@ func x64SpliceLoop(b *strings.Builder, loop *simdfuse.Loop, pool *ConstPool, off
 			}
 			return nil, 0, false
 		}
-		// emitIters leaves (iters-1) in R12. Form 1 branches to after
-		// the check when the loop runs zero times; form 2 always runs
-		// at least once and clamps (counter - thresh - 1) at zero.
-		ctrMov := "MOVL"
-		if loop.CounterWide {
-			ctrMov = "MOVQ"
+		// The loads of one sum of arguments share a check: of the
+		// bytes from the lowest address operand to the highest end.
+		type window struct {
+			terms         []int
+			lo, hi, delta int64
 		}
-		emitIters := func(lbl string) (post string) {
-			fmt.Fprintf(b, "\t%s %s, R12\n", ctrMov, ctrReg)
-			if hoistForm == 1 {
-				if sh > 0 {
-					fmt.Fprintf(b, "\tSHRQ $%d, R12\n", sh)
-				}
-				b.WriteString("\tTESTQ R12, R12\n")
-				fmt.Fprintf(b, "\tJZ %s\n", lbl)
-				b.WriteString("\tSUBQ $1, R12\n")
-				return lbl
-			}
-			fmt.Fprintf(b, "\tSUBQ $%d, R12\n", int64(loop.ExitThresh)+1)
-			fmt.Fprintf(b, "\tJGE %s\n", lbl)
-			b.WriteString("\tXORL R12, R12\n")
-			fmt.Fprintf(b, "%s:\n", lbl)
-			return ""
-		}
-		checkedSpans := map[string]bool{}
-		rewrote := false
+		var windows []*window
 		for i := range nodes {
 			n := &nodes[i]
 			var width int64
@@ -1270,9 +1252,10 @@ func x64SpliceLoop(b *strings.Builder, loop *simdfuse.Loop, pool *ConstPool, off
 				continue
 			}
 			terms, base, aok := resolveAffine(n.Args[0], 0)
-			if !aok {
+			if !aok || len(terms) == 0 {
 				continue
 			}
+			slices.Sort(terms)
 			var d int64
 			bad := false
 			for _, tm := range terms {
@@ -1298,28 +1281,67 @@ func x64SpliceLoop(b *strings.Builder, loop *simdfuse.Loop, pool *ConstPool, off
 				}
 				end = base + int64(off.Const) + width
 			}
-			key := fmt.Sprintf("%v/%d/%d", terms, end, d)
-			if !checkedSpans[key] {
-				checkedSpans[key] = true
-				post := emitIters(fmt.Sprintf("gcasmfxh%s_%d", site, i))
-				if d != 0 {
-					fmt.Fprintf(b, "\tIMUL3Q $%d, R12, R12\n", d)
-				}
-				for _, tm := range terms {
-					fmt.Fprintf(b, "\tADDQ %s, R12\n", x64FusedArgRegs[1+tm])
-				}
-				x64AddConst(b, end)
-				x64MemSizeCheck(b, offs)
-				if post != "" {
-					fmt.Fprintf(b, "%s:\n", post)
-				}
-				hoistedTrap = true
+			wi := slices.IndexFunc(windows, func(w *window) bool { return slices.Equal(w.terms, terms) })
+			if wi < 0 {
+				wi = len(windows)
+				windows = append(windows, &window{terms, base, end, d})
 			}
+			w := windows[wi]
+			w.lo, w.hi = min(w.lo, base), max(w.hi, end)
 			n.Op = ncOp
 			n.Args = n.Args[:2]
-			rewrote = true
 		}
-		if rewrote {
+		if len(windows) > 0 {
+			hoistedTrap = true
+			label := "gcasmfxh" + site
+			cmp, mov, lea, sub := "CMPL", "MOVL", "LEAL", "SUBL"
+			if loop.CounterWide {
+				cmp, mov, lea, sub = "CMPQ", "MOVQ", "LEAQ", "SUBQ"
+			}
+			if hoistForm == 1 {
+				fmt.Fprintf(b, "\t%s %s, $%d\n", cmp, ctrReg, loop.Dec)
+				fmt.Fprintf(b, "\tJCS %s\n", label) // no iteration
+			}
+			for i, w := range windows {
+				// The first address wraps as the guest computes it. From
+				// there on, passing 2^64 means passing the end of memory.
+				fmt.Fprintf(b, "\tMOVQ %s, R12\n", x64FusedArgRegs[1+w.terms[0]])
+				for _, tm := range w.terms[1:] {
+					fmt.Fprintf(b, "\tADDQ %s, R12\n", x64FusedArgRegs[1+tm])
+				}
+				x64AddConst(b, w.lo)
+				if w.delta != 0 {
+					// Add delta for each iteration but the first. If the
+					// number of them is 2^63 or more, IMUL3Q takes it as
+					// negative, and the sum carries or is past all memory.
+					if hoistForm == 1 {
+						fmt.Fprintf(b, "\t%s %s, AX\n", mov, ctrReg)
+						if sh > 0 {
+							fmt.Fprintf(b, "\tSHRQ $%d, AX\n", sh)
+						}
+						b.WriteString("\tSUBQ $1, AX\n")
+					} else {
+						// As far as the counter after the first iteration
+						// is above the floor.
+						fmt.Fprintf(b, "\t%s -1(%s), AX\n", lea, ctrReg)
+						fmt.Fprintf(b, "\t%s $%d, AX\n", sub, loop.ExitThresh)
+						fmt.Fprintf(b, "\tJLT %s_%d\n", label, i)
+					}
+					fmt.Fprintf(b, "\tIMUL3Q $%d, AX, AX\n", w.delta)
+					x64TrapOnCarry(b, true)
+					b.WriteString("\tADDQ AX, R12\n")
+					x64TrapOnCarry(b, true)
+					if hoistForm != 1 {
+						fmt.Fprintf(b, "%s_%d:\n", label, i)
+					}
+				}
+				x64AddConst(b, w.hi-w.lo)
+				x64TrapOnCarry(b, true)
+				x64MemSizeCheck(b, offs)
+			}
+			if hoistForm == 1 {
+				fmt.Fprintf(b, "%s:\n", label)
+			}
 			nt := *tree
 			nt.Nodes = nodes
 			tree = &nt

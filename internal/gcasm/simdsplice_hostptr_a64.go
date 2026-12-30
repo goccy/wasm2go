@@ -31,6 +31,12 @@ type a64HostPtr struct {
 	scalar int
 	reg    string
 	bias   int64
+	// low is the constant of the address operand that a copy starts with.
+	// The sum of a wasm32 address operand wraps at 2^32, which the pointer
+	// can follow only for all its operands at once: it does for this one.
+	// A higher one of the copy then wraps no more, or the load at this one
+	// traps too.
+	low int64
 	// hoisted marks a pointer whose loads are covered by ONE
 	// whole-loop range check in the loop prologue (see
 	// a64HoistLoopChecks): the per-load checks are then skipped.
@@ -40,9 +46,7 @@ type a64HostPtr struct {
 // a64LoopHostPtrs picks the loop's bump-carried address scalars that
 // profit from pointer carry: constant-delta bumps whose scalar
 // appears as the variable part of at least two memory addresses.
-// Address width is immaterial: the carried pointer is recomputed
-// from the live scalar each copy, and the folded range compare
-// performs the same reassociation the coalesced checks already do.
+// The carried pointer is recomputed from the live scalar each copy.
 func a64LoopHostPtrs(loop *simdfuse.Loop, freeRegs []string) map[int]*a64HostPtr {
 	tree := loop.Tree
 	bumped := map[int]bool{}
@@ -55,15 +59,35 @@ func a64LoopHostPtrs(loop *simdfuse.Loop, freeRegs []string) map[int]*a64HostPtr
 		return nil
 	}
 	addrUses := map[int]int{}
-	count := func(a simdfuse.Arg) {
-		if (a.Kind == simdfuse.ArgScalar || a.Kind == simdfuse.ArgSum) && bumped[a.Index] {
-			addrUses[a.Index]++
-		}
-	}
+	// The lowest constant of the loads whose order does not matter if one
+	// of them traps: from the first one to the first store after it, or to
+	// the first range test after a load that has none of its own. Such a
+	// load must not start from an address that is tested only after it.
+	low := map[int]int64{}
+	untested := map[int]bool{}
+	fixed := map[int]bool{}
 	for i := range tree.Nodes {
 		n := &tree.Nodes[i]
-		if _, isMem := fusedMemOpsA64[n.Op]; isMem && len(n.Args) > 0 {
-			count(n.Args[0])
+		if simdfuse.IsStore(n.Op) {
+			for si := range low {
+				fixed[si] = true
+			}
+		}
+		if _, isMem := fusedMemOpsA64[n.Op]; !isMem || len(n.Args) == 0 {
+			continue
+		}
+		a := n.Args[0]
+		if (a.Kind != simdfuse.ArgScalar && a.Kind != simdfuse.ArgSum) || !bumped[a.Index] {
+			continue
+		}
+		addrUses[a.Index]++
+		if n.Op == "v128_load_nc" {
+			untested[a.Index] = true
+		} else if untested[a.Index] {
+			fixed[a.Index] = true
+		}
+		if c, seen := low[a.Index]; !tree.Addr64 && !fixed[a.Index] && a.Const >= 0 && (!seen || int64(a.Const) < c) {
+			low[a.Index] = int64(a.Const)
 		}
 	}
 	// Assign registers in scalar order: map iteration order would
@@ -71,7 +95,7 @@ func a64LoopHostPtrs(loop *simdfuse.Loop, freeRegs []string) map[int]*a64HostPtr
 	// between otherwise identical runs.
 	var sis []int
 	for si, uses := range addrUses {
-		if uses >= 2 {
+		if uses >= 2 && low[si] < 4096 { // no load of a higher one uses it
 			sis = append(sis, si)
 		}
 	}
@@ -81,7 +105,7 @@ func a64LoopHostPtrs(loop *simdfuse.Loop, freeRegs []string) map[int]*a64HostPtr
 		if len(freeRegs) == 0 {
 			break
 		}
-		ptrs[si] = &a64HostPtr{scalar: si, reg: freeRegs[0]}
+		ptrs[si] = &a64HostPtr{scalar: si, reg: freeRegs[0], low: low[si]}
 		freeRegs = freeRegs[1:]
 	}
 	if len(ptrs) == 0 {
@@ -104,14 +128,22 @@ func a64HostPtrArg(hostPtrs map[int]*a64HostPtr, a simdfuse.Arg) (*a64HostPtr, i
 	default:
 		return nil, 0, false
 	}
-	if c < 0 {
-		return nil, 0, false
-	}
 	hp, ok := hostPtrs[a.Index]
-	if !ok {
+	if !ok || c < hp.low {
 		return nil, 0, false
 	}
 	return hp, c, true
+}
+
+// start writes the pointer that a copy starts with.
+func (hp *a64HostPtr) start(b *strings.Builder) {
+	from := a64FusedArgReg(1 + hp.scalar)
+	if hp.low != 0 {
+		fmt.Fprintf(b, "\tADDW $%d, %s, %s\n", hp.low, from, hp.reg)
+		from = hp.reg
+	}
+	fmt.Fprintf(b, "\tADD R20, %s, %s\n", from, hp.reg)
+	hp.bias = hp.low
 }
 
 // a64SortedHostPtrs returns the carried pointers in scalar order for
@@ -135,7 +167,6 @@ func a64HostPtrLoad(b *strings.Builder, n simdfuse.Node, scalarReg func(simdfuse
 	if len(n.Args) < 2 || n.Args[1].Kind != simdfuse.ArgConst || n.Args[1].Const < 0 {
 		return false
 	}
-	_ = addr64
 	hp, c, ok := a64HostPtrArg(hostPtrs, n.Args[0])
 	if !ok {
 		return false
@@ -155,7 +186,8 @@ func a64HostPtrLoad(b *strings.Builder, n simdfuse.Node, scalarReg func(simdfuse
 			n.Args[3].Kind != simdfuse.ArgConst || n.Args[3].Const < 0 {
 			return false
 		}
-		size, checkSpan = 16, total+int64(n.Args[2].Const)+int64(n.Args[3].Const)
+		// The window is relative to the address, without the offset.
+		size, checkSpan = 16, c+int64(n.Args[2].Const)+int64(n.Args[3].Const)
 	case "v128_load64_zero":
 		size, checkSpan = 8, total+8
 	case "v128_load32_zero":
@@ -177,9 +209,16 @@ func a64HostPtrLoad(b *strings.Builder, n simdfuse.Node, scalarReg func(simdfuse
 		return false
 	}
 	if checkSpan >= 0 && !hp.hoisted {
-		fmt.Fprintf(b, "\tADD $%d, %s, R27\n", checkSpan, scalarReg(n.Args[0]))
-		b.WriteString("\tCMP R27, R21\n")
-		fmt.Fprintf(b, "\tBLO %s\n", a64SimdMemTrapLabel)
+		addr, low, add := scalarReg(n.Args[0]), hp.low, "ADDW"
+		if addr64 {
+			low, add = c, "ADD"
+		}
+		if low != 0 {
+			// The constant is part of the guest's address, which wraps.
+			fmt.Fprintf(b, "\t%s $%d, %s, R27\n", add, low, addr)
+			addr, checkSpan = "R27", checkSpan-low
+		}
+		a64TrapPast(b, addr, checkSpan, addr64)
 	}
 	switch size {
 	case 16:
@@ -211,8 +250,8 @@ func a64HostPtrLoad(b *strings.Builder, n simdfuse.Node, scalarReg func(simdfuse
 // hoisted check traps if and only if some per-load check would have
 // (possibly earlier); with no stores in the region, no observable
 // effect precedes the trap either way. The do-while forms fix the
-// trip count as: counter (zero-exit; callers guarantee counter >= 1,
-// the same contract the unroll fast lane already relies on) or
+// trip count as: counter (zero-exit; a counter of 0 wraps, so it
+// means 2^32 or 2^64) or
 // max(1, counter - ExitThresh) (floor-exit, body-first). Pre-tested
 // loops may run ZERO trips and are excluded. Marked pointers skip
 // their per-load checks (hp.hoisted).
@@ -228,8 +267,10 @@ func a64HoistLoopChecks(b *strings.Builder, loop *simdfuse.Loop, hostPtrs map[in
 		}
 	}
 	// Per carried pointer: every vector load through it must have a
-	// wholly-constant span; track the maximum.
+	// wholly-constant span; track the maximum, and the lowest and the
+	// highest constant that an address operand adds to the pointer.
 	span := map[int]int64{}
+	lowest, highest := map[int]int64{}, map[int]int64{}
 	eligible := map[int]bool{}
 	for si := range hostPtrs {
 		eligible[si] = true
@@ -265,7 +306,7 @@ func a64HoistLoopChecks(b *strings.Builder, loop *simdfuse.Loop, hostPtrs map[in
 				eligible[si] = false
 				continue
 			}
-			total += int64(n.Args[2].Const) + int64(n.Args[3].Const)
+			total = c + int64(n.Args[2].Const) + int64(n.Args[3].Const)
 		case "v128_load64_zero", "v128_load16x4_u":
 			total += 8
 		case "v128_load32_zero", "v128_load32_splat":
@@ -274,9 +315,11 @@ func a64HoistLoopChecks(b *strings.Builder, loop *simdfuse.Loop, hostPtrs map[in
 			eligible[si] = false
 			continue
 		}
-		if total > span[si] {
-			span[si] = total
+		if span[si] == 0 || c < lowest[si] {
+			lowest[si] = c
 		}
+		highest[si] = max(highest[si], c)
+		span[si] = max(span[si], total)
 	}
 	delta := map[int]int64{}
 	for _, bp := range loop.Bumps {
@@ -288,39 +331,57 @@ func a64HoistLoopChecks(b *strings.Builder, loop *simdfuse.Loop, hostPtrs map[in
 	for _, hp := range a64SortedHostPtrs(hostPtrs) {
 		si := hp.scalar
 		d, hasD := delta[si]
-		// Bounded factors keep (trips-1)*delta + span below 2^49:
-		// no wrap in the 64-bit extent math.
+		// Bounded factors keep (trips-1)*delta + span of a 32-bit
+		// counter below 2^49.
 		if !eligible[si] || span[si] == 0 || !hasD || d >= 1<<16 || span[si] >= 1<<30 {
 			continue
 		}
-		// R27 = trips-1 (64-bit; the counter is signed at its width).
-		if loop.CounterWide {
-			fmt.Fprintf(b, "\tMOVD %s, R27\n", counterReg)
-		} else {
-			fmt.Fprintf(b, "\tMOVW %s, R27\n", counterReg)
+		// A 32-bit memory ends at 2^32 - 2^17 or before (simdBoundsMemOK).
+		// If the lowest load of an iteration is inside it, no other one may
+		// be so far ahead that its address wraps to one inside as well.
+		if !addr64 && highest[si]-lowest[si] > 1<<17 {
+			continue
 		}
+		// R27 = trips-1: the counter after the first iteration, and, if
+		// the loop tests it against a floor, how far it is above that.
+		sub, subs := "SUBW", "SUBSW"
+		if loop.CounterWide {
+			sub, subs = "SUB", "SUBS"
+		}
+		fmt.Fprintf(b, "\t%s $1, %s, R27\n", sub, counterReg)
 		if loop.ExitGT {
-			fmt.Fprintf(b, "\tSUBS $%d, R27, R27\n", int64(loop.ExitThresh)+1)
+			fmt.Fprintf(b, "\t%s $%d, R27, R27\n", subs, loop.ExitThresh)
 			b.WriteString("\tCSEL GE, R27, ZR, R27\n")
-		} else {
-			b.WriteString("\tSUB $1, R27, R27\n")
 		}
 		fmt.Fprintf(b, "\tMOVD $%d, R26\n", d)
+		if loop.CounterWide {
+			b.WriteString("\tUMULH R26, R27, R22\n")
+			fmt.Fprintf(b, "\tCBNZ R22, %s\n", a64SimdMemTrapLabel)
+		}
 		b.WriteString("\tMUL R26, R27, R27\n")
+		// R26 = the lowest address of the last iteration. The first one
+		// wraps as the guest computes it; from there on, passing 2^64
+		// means passing the end of memory.
+		first, off, add := a64FusedArgReg(1+si), lowest[si], "ADDW"
 		if addr64 {
-			fmt.Fprintf(b, "\tMOVD %s, R26\n", a64FusedArgReg(1+si))
-		} else {
-			fmt.Fprintf(b, "\tMOVWU %s, R26\n", a64FusedArgReg(1+si))
+			add = "ADD"
 		}
-		b.WriteString("\tADD R26, R27, R27\n")
-		if span[si] < 4096 {
-			fmt.Fprintf(b, "\tADD $%d, R27, R27\n", span[si])
-		} else {
-			fmt.Fprintf(b, "\tMOVD $%d, R26\n", span[si])
-			b.WriteString("\tADD R26, R27, R27\n")
+		switch {
+		case off >= 4096:
+			fmt.Fprintf(b, "\tMOVD $%d, R26\n", off)
+			fmt.Fprintf(b, "\t%s %s, R26, R26\n", add, first)
+			first = "R26"
+		case off > 0:
+			fmt.Fprintf(b, "\t%s $%d, %s, R26\n", add, off, first)
+			first = "R26"
 		}
-		b.WriteString("\tCMP R27, R21\n")
-		fmt.Fprintf(b, "\tBLO %s\n", a64SimdMemTrapLabel)
+		if addr64 || loop.CounterWide {
+			fmt.Fprintf(b, "\tADDS %s, R27, R26\n", first)
+			fmt.Fprintf(b, "\tBHS %s\n", a64SimdMemTrapLabel)
+		} else {
+			fmt.Fprintf(b, "\tADD %s, R27, R26\n", first)
+		}
+		a64TrapPast(b, "R26", span[si]-off, addr64 || loop.CounterWide)
 		hp.hoisted = true
 		hoisted = true
 	}
