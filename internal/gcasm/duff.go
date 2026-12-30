@@ -17,12 +17,14 @@ import (
 // used at call sites is identical for transformed and fallback fns.
 var errUnsupportedDuff = errors.New("gcasm: DUFFZERO/DUFFCOPY pseudo-op unsupported in hand-written asm")
 
-// errUnsupportedJumpTable signals that a captured body has a jump table whose
-// consumed flag state cannot be replayed at the leaf assembly (the flag-setter
-// is a memory compare, or there is no clean preceding setter). Like the duff
-// case, Build routes such a function to its pure fallback (a Go switch handles
-// the jump table fine) rather than aborting the whole bundle.
-var errUnsupportedJumpTable = errors.New("gcasm: jump-table flag state not replayable in hand-written asm")
+// errUnsupportedJumpTable signals that a captured body has a jump table that
+// the leaf assembly cannot reproduce: its consumed flag state cannot be
+// replayed (the flag-setter is a memory compare, or there is no clean
+// preceding setter), or the table's address is not loaded right before the
+// dispatch. Like the duff case, Build routes such a function to its pure
+// fallback (a Go switch handles the jump table fine) rather than aborting the
+// whole bundle.
+var errUnsupportedJumpTable = errors.New("gcasm: jump table not reproducible in hand-written asm")
 
 // errSimdPairUnspliced routes a function containing a pair-form SIMD
 // call to the pure fallback on an architecture whose pair splice is not
