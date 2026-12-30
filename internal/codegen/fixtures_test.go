@@ -362,16 +362,15 @@ func runFixture(t *testing.T, fx fixture) {
 		t.Fatalf("translate: %v\n", err)
 	}
 
-	// The SSA pipeline is always on now; the previous "regenerate with
-	// UseSSA=true" path is therefore the same as the first translation.
-	// Keep ssaBuf around so the comparison below still exercises a
-	// second, independent compilation of the module — useful as a
-	// regression guard against any non-deterministic emit path.
-	var ssaBuf bytes.Buffer
-	if _, err := codegen.Translate(&ssaBuf, parsed, codegen.Options{
+	// Translating the module again gives the same source.
+	var again bytes.Buffer
+	if _, err := codegen.Translate(&again, parsed, codegen.Options{
 		Package: "pkg", OutputImportPath: "gentest/pkg",
 	}); err != nil {
 		t.Fatalf("translate (second pass): %v\n", err)
+	}
+	if again.String() != buf.String() {
+		t.Errorf("two translations of %s differ", fx.name)
 	}
 
 	// Synthesize a main.go that calls each export and prints results.
@@ -410,13 +409,6 @@ func runFixture(t *testing.T, fx fixture) {
 	got := runGoSnippet(t, buf.String(), mainSB.String(), res.Sidecars, filesWithAux(res))
 	if got != want {
 		t.Errorf("output mismatch for %s\n--want--\n%s\n--got--\n%s\n--generated--\n%s", fx.name, want, got, buf.String())
-	}
-
-	// Run the SSA-mode regenerated source through the same test program
-	// to confirm the SSA + fallback path keeps semantics intact.
-	gotSSA := runGoSnippet(t, ssaBuf.String(), mainSB.String(), res.Sidecars, filesWithAux(res))
-	if gotSSA != want {
-		t.Errorf("UseSSA output mismatch for %s\n--want--\n%s\n--got--\n%s", fx.name, want, gotSSA)
 	}
 }
 

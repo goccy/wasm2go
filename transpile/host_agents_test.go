@@ -51,7 +51,6 @@ ended stopped`
 					}
 					imports += "\t\"m64test/pkg/base\"\n"
 				}
-				defer transpile.SetMultiPackageThreshold(threshold)()
 				r := strings.NewReplacer("P.", p, "B.", b)
 				body := r.Replace(`	w := B.NewWASI(B.WASIConfig{})
 	a := P.NewWithWASIReserve(w, 3*65536)
@@ -118,7 +117,10 @@ ended stopped`
 `)
 				src := "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"sync\"\n\t\"sync/atomic\"\n\n" + imports + ")\n\nfunc main() {\n" + body + "}\n"
 				opts := transpile.Options{PureOnly: backend == "pure", Memory64InstanceLimit: true}
-				dir := buildMem64Main(t, "cg_host_agents.wasm", src, opts)
+				dir := buildWithPackageBytes(threshold, func() string {
+					return buildMem64Main(t, "cg_host_agents.wasm", src, opts)
+				})
+				t.Parallel()
 				if got := runMem64(t, dir); got != want {
 					t.Fatalf("results =\n%s\nwant\n%s\nprogram:\n%s", got, want, fmt.Sprint(src))
 				}

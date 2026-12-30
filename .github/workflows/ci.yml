@@ -40,11 +40,12 @@ jobs:
   # built at v2, where gc compiles the Go code around the assembly
   # differently, and on arm64 hardware — the gates that
   # would have caught the const-shuffle scratch clobber before
-  # release. internal/codegen is deliberately absent from both: its
-  # runtime tests build codegen.Translate output, which by design
-  # carries the pure bodies under the asm-dormancy tag with no asm
-  # bundle — only the full transpile backend produces packages that
-  # run on the spliced targets.
+  # release. The full run of internal/codegen is deliberately absent from
+  # both: its runtime tests build codegen.Translate output, which by
+  # design carries the pure bodies under the asm-dormancy tag with no
+  # asm bundle — only the full transpile backend produces packages that
+  # run on the spliced targets. The tests under the race detector are a
+  # step of the first of them because the default job takes longer.
   test-amd64-v2:
     runs-on: ubuntu-latest
     env:
@@ -63,6 +64,9 @@ jobs:
 
       - name: Test programs built at GOAMD64=v2
         run: go test -count=1 ./transpile/... ./internal/gcasm/...
+
+      - name: Test with the race detector
+        run: make test-race
 
   test-arm64:
     runs-on: ubuntu-24.04-arm
