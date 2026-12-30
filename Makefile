@@ -20,7 +20,7 @@ GORELEASER := go tool -modfile=tools/go.mod goreleaser
 # own gates plus the transpile end-to-end test and the consumer e2e.
 COVERAGE_THRESHOLD ?= 83
 
-.PHONY: build test test-cover lint vet release release/check install/wat2wasm clean
+.PHONY: build test test-race test-cover lint vet release release/check install/wat2wasm clean
 
 # build compiles the wasm2go CLI into ./bin.
 build: | $(BIN)
@@ -29,9 +29,18 @@ build: | $(BIN)
 $(BIN):
 	@mkdir -p $(BIN)
 
-# test runs the full suite with the race detector.
+# test runs the full suite.
 test:
-	go test -race -timeout 20m ./...
+	go test ./...
+
+# test-race runs, with the race detector, the tests of what runs in several
+# goroutines: the runtime of the generated packages, and translations made
+# at the same time. -short leaves out the tests that build generated Go:
+# their programs run outside the test's process, and those that need the
+# race detector are built with it in every run.
+test-race:
+	go test -count=1 -race -short ./internal/codegen/...
+	go test -count=1 -race -run '^TestConcurrentTranslations$$' ./transpile/
 
 # test-cover runs the suite with coverage and fails if total statement
 # coverage drops below COVERAGE_THRESHOLD.
@@ -47,14 +56,9 @@ test:
 # incomplete coverage data into the -coverpkg profile, silently
 # deflating the total by 10+ points — which made this gate a lottery
 # depending on what the CI runner's restored build cache contained.
-#
-# `-timeout 20m`, as for `test`: with the race detector and atomic
-# coverage, the transpile and codegen packages each take 6 to 8 minutes
-# on a CI runner, and a runner a third slower than usual took transpile
-# past go test's default of 10.
 test-cover:
-	go test -count=1 -race -timeout 20m -covermode=atomic -coverpkg=./... -coverprofile=coverage.out ./...
-	go test -count=1 -race -timeout 20m -covermode=atomic -tags simdmatrix -coverpkg=./... -coverprofile=coverage.simdmatrix.out ./internal/codegen/helpers/
+	go test -count=1 -coverpkg=./... -coverprofile=coverage.out ./...
+	go test -count=1 -tags simdmatrix -coverpkg=./... -coverprofile=coverage.simdmatrix.out ./internal/codegen/helpers/
 	@tail -n +2 coverage.simdmatrix.out >> coverage.out
 	@go tool cover -func=coverage.out | tail -1
 	@total=$$(go tool cover -func=coverage.out | awk '/^total:/ {print $$3}' | tr -d '%'); \

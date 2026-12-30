@@ -11,6 +11,7 @@ import (
 // last iteration, and its variables take each other's values, as in the loop
 // that is not copied.
 func TestUnrolledLoopValues(t *testing.T) {
+	t.Parallel()
 	bin := testfixture.Wasm(t, "cg_loop_values.wasm")
 	outputs := func(opts transpile.Options) map[string]string {
 		dir, _ := writeProgram(t, bin, opts, false, `package main

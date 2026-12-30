@@ -1,9 +1,6 @@
 package transpile_test
 
 import (
-	"bytes"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/goccy/wasm2go/internal/testfixture"
@@ -24,7 +21,7 @@ func TestSimdFusedLoopReadsTheTable(t *testing.T) {
 import (
 	"fmt"
 
-	"fusedlooptable/pkg"
+	"prog/pkg"
 )
 
 func main() {
@@ -49,39 +46,7 @@ func main() {
 		"unroll+loopfuse": {SIMDUnroll: 4, FuseLoops: true, FuseLoopUnroll: 4},
 	} {
 		t.Run(name, func(t *testing.T) {
-			m, err := transpile.Parse(bytes.NewReader(bin))
-			if err != nil {
-				t.Fatal(err)
-			}
-			opts.Package = "pkg"
-			opts.OutputImportPath = "fusedlooptable/pkg"
-			var buf bytes.Buffer
-			res, err := transpile.Translate(&buf, m, opts)
-			if err != nil {
-				t.Fatalf("translate: %v", err)
-			}
-			dir := t.TempDir()
-			w := func(rel string, data []byte) {
-				p := filepath.Join(dir, rel)
-				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(p, data, 0o644); err != nil {
-					t.Fatal(err)
-				}
-			}
-			w("go.mod", []byte("module fusedlooptable\n\ngo 1.25.0\n"))
-			if buf.Len() > 0 {
-				w("pkg/gen.go", buf.Bytes())
-			}
-			for _, set := range []map[string][]byte{res.Files, res.Sidecars, res.AuxFiles} {
-				for rel, data := range set {
-					if len(data) > 0 {
-						w("pkg/"+rel, data)
-					}
-				}
-			}
-			w("main.go", []byte(mainSrc))
+			dir, _ := writeProgram(t, bin, opts, false, mainSrc)
 			for level, out := range goRunAtCPULevels(t, dir) {
 				if want := "420\n840\n1260\n1680\n"; out != want {
 					t.Errorf("%s: lanes %q, want %q", level, out, want)

@@ -120,21 +120,5 @@ func TestMemoryOpsRuntime(t *testing.T) {
 	}
 	mainSB.WriteString("}\n")
 
-	for _, useSSA := range []bool{false, true} {
-		var buf bytes.Buffer
-		res, err := codegen.Translate(&buf, mod, codegen.Options{Package: "pkg", OutputImportPath: "gentest/pkg"})
-		if err != nil {
-			t.Fatalf("translate (UseSSA=%v): %v", useSSA, err)
-		}
-		out := strings.TrimSpace(runGoSnippet(t, buf.String(), mainSB.String(), res.Sidecars, filesWithAux(res)))
-		gotLines := strings.Split(out, "\n")
-		if len(gotLines) != len(want) {
-			t.Fatalf("UseSSA=%v: got %d lines want %d\n%s", useSSA, len(gotLines), len(want), out)
-		}
-		for i := range want {
-			if strings.TrimSpace(gotLines[i]) != want[i] {
-				t.Errorf("UseSSA=%v: %s mismatch: got %q want %q", useSSA, allCases[i].export, gotLines[i], want[i])
-			}
-		}
-	}
+	requireOutput(t, mod, mainSB.String(), want)
 }

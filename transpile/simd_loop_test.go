@@ -33,7 +33,7 @@ func TestGcasmSimdLoopUnroll(t *testing.T) {
 import (
 	"fmt"
 
-	"simdlooptest/pkg"
+	"prog/pkg"
 )
 
 func main() {
@@ -64,52 +64,27 @@ func main() {
 `
 	build := func(t *testing.T, opts transpile.Options, wantChase bool) string {
 		t.Helper()
-		m, err := transpile.Parse(bytes.NewReader(bin))
-		if err != nil {
-			t.Fatal(err)
-		}
-		opts.Package = "pkg"
-		opts.OutputImportPath = "simdlooptest/pkg"
-		var buf bytes.Buffer
-		res, err := transpile.Translate(&buf, m, opts)
-		if err != nil {
-			t.Fatalf("translate: %v", err)
-		}
+		dir, _ := writeProgram(t, bin, opts, false, mainSrc)
 		if wantChase {
 			// The scaledot scale chain must have been internalized as
 			// scalar nodes (the synthetic helper bodies then call the
 			// scalar helpers in their pure fallback).
-			chased := bytes.Contains(buf.Bytes(), []byte("simd_scalar_i32_load16_u"))
-			for _, data := range res.Files {
+			chased := false
+			files, err := filepath.Glob(filepath.Join(dir, "pkg", "*"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, file := range files {
+				data, err := os.ReadFile(file)
+				if err != nil {
+					t.Fatal(err)
+				}
 				chased = chased || bytes.Contains(data, []byte("simd_scalar_i32_load16_u"))
 			}
 			if !chased {
 				t.Error("scale chain was not internalized: no simd_scalar_i32_load16_u in generated output")
 			}
 		}
-		dir := t.TempDir()
-		w := func(rel string, data []byte) {
-			p := filepath.Join(dir, rel)
-			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(p, data, 0o644); err != nil {
-				t.Fatal(err)
-			}
-		}
-		w("go.mod", []byte("module simdlooptest\n\ngo 1.25.0\n"))
-		if buf.Len() > 0 {
-			w("pkg/gen.go", buf.Bytes())
-		}
-		for _, set := range []map[string][]byte{res.Files, res.Sidecars, res.AuxFiles} {
-			for name, data := range set {
-				if len(data) == 0 {
-					continue
-				}
-				w("pkg/"+name, data)
-			}
-		}
-		w("main.go", []byte(mainSrc))
 		outs := goRunAtCPULevels(t, dir)
 		for level, out := range outs {
 			if out != outs["host"] {

@@ -11,19 +11,24 @@ import (
 	"github.com/goccy/wasm2go/transpile"
 )
 
+// translateFused translates fixture with opts for a look at what it fuses,
+// and requires what holds for the amd64 assembly of every translation.
+func translateFused(t *testing.T, fixture string, opts transpile.Options) transpile.Result {
+	t.Helper()
+	opts.Package, opts.OutputImportPath = "pkg", "sf/pkg"
+	res, err := transpile.Transpile(bytes.NewReader(testfixture.Wasm(t, fixture)), io.Discard, opts)
+	if err != nil {
+		t.Fatalf("translate %s: %v", fixture, err)
+	}
+	requireAmd64Baseline(t, res.Files)
+	return res
+}
+
 // storeTree reports whether any fused tree contains a store sink, and
 // whether that tree is a memory64 (Addr64) one.
 func storeTrees(t *testing.T, fixture string) (found, addr64 bool) {
 	t.Helper()
-	bin := testfixture.Wasm(t, fixture)
-	m, err := transpile.Parse(bytes.NewReader(bin))
-	if err != nil {
-		t.Fatal(err)
-	}
-	res, err := transpile.Translate(io.Discard, m, transpile.Options{Package: "pkg", OutputImportPath: "sf/pkg"})
-	if err != nil {
-		t.Fatalf("translate: %v", err)
-	}
+	res := translateFused(t, fixture, transpile.Options{})
 	for _, tree := range res.FusedSimd {
 		for _, n := range tree.Nodes {
 			if simdfuse.IsStore(n.Op) {
@@ -83,15 +88,7 @@ func TestAddrSumChasesBothWidths(t *testing.T) {
 	t.Parallel()
 	check := func(fixture string, wantAddr64 bool) {
 		t.Helper()
-		bin := testfixture.Wasm(t, fixture)
-		m, err := transpile.Parse(bytes.NewReader(bin))
-		if err != nil {
-			t.Fatal(err)
-		}
-		res, err := transpile.Translate(io.Discard, m, transpile.Options{Package: "pkg", OutputImportPath: "sf/pkg"})
-		if err != nil {
-			t.Fatalf("translate: %v", err)
-		}
+		res := translateFused(t, fixture, transpile.Options{})
 		var store, nodeAddr bool
 		for _, tree := range res.FusedSimd {
 			if tree.Addr64 != wantAddr64 {
@@ -126,15 +123,7 @@ func TestAddrSumChasesBothWidths(t *testing.T) {
 func TestConvLoopUpgradesBothWidths(t *testing.T) {
 	t.Parallel()
 	for _, fx := range []string{"cg_simd_conv32.wasm", "cg_mem64_simd_conv.wasm"} {
-		bin := testfixture.Wasm(t, fx)
-		m, err := transpile.Parse(bytes.NewReader(bin))
-		if err != nil {
-			t.Fatal(err)
-		}
-		res, err := transpile.Translate(io.Discard, m, transpile.Options{Package: "pkg", OutputImportPath: "sf/pkg", FuseLoops: true, FuseLoopUnroll: 4})
-		if err != nil {
-			t.Fatalf("translate %s: %v", fx, err)
-		}
+		res := translateFused(t, fx, transpile.Options{FuseLoops: true, FuseLoopUnroll: 4})
 		if len(res.FusedLoops) == 0 {
 			t.Errorf("%s: countdown conversion loop did not upgrade to a fused loop", fx)
 		}

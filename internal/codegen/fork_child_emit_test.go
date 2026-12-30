@@ -110,15 +110,7 @@ func TestForkChildExport(t *testing.T) {
 		})
 	}
 	t.Run("multi", func(t *testing.T) {
-		restore := codegen.SetMultiPackageThreshold(0)
-		defer restore()
-		res, err := codegen.Translate(nil, readFixture(t, "cg_wasi_fork_child.wasm"), opts)
-		if err != nil {
-			t.Fatalf("translate: %v", err)
-		}
-		if _, ok := res.Files["base/base.go"]; !ok {
-			t.Fatalf("output is not multi-package: %v", res.Files)
-		}
+		res := translateMulti(t, readFixture(t, "cg_wasi_fork_child.wasm"), 0, opts)
 		aux := map[string][]byte{
 			"base/fork_aux.go":     fmt.Appendf(nil, forkAux, "base", "MemSize", "Memory", "ForkModule", "ForkChild", "DataEnd"),
 			"base/fork_ref_aux.go": fmt.Appendf(nil, forkRefAux, "base", "G1"),
@@ -215,12 +207,7 @@ func TestProcForkOfAGuest(t *testing.T) {
 		}
 	})
 	t.Run("multi", func(t *testing.T) {
-		restore := codegen.SetMultiPackageThreshold(0)
-		defer restore()
-		res, err := codegen.Translate(nil, readFixture(t, "cg_wasi_proc_fork.wasm"), opts)
-		if err != nil {
-			t.Fatalf("translate: %v", err)
-		}
+		res := translateMulti(t, readFixture(t, "cg_wasi_proc_fork.wasm"), 0, opts)
 		main := fmt.Sprintf(procForkMain, "/base", "gen.Run(fork)", "gen.Run(none)")
 		if out := runGoSnippetWithAux(t, "package pkg\n", main, []map[string][]byte{res.Sidecars, res.Files}, res.AuxFiles); out != want {
 			t.Errorf("output %q, want %q", out, want)
