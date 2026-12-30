@@ -21932,7 +21932,9 @@ func (t *translator) emitWasip1Platform(pkg string) (map[string][]byte, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", name, err)
 		}
-		out[name] = src
+		if out[name], err = runtimeSource(src); err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
 	}
 	return out, nil
 }

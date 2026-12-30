@@ -231,7 +231,7 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 	baseFile.Decls = prependImportsForBase(baseFile.Decls, baseImportSnapshot)
 	{
 		buf := &bytes.Buffer{}
-		if err := format.Node(buf, t.fset, baseFile); err != nil {
+		if err := writeOutputFile(buf, t.fset, baseFile); err != nil {
 			return Result{}, fmt.Errorf("format base: %w", err)
 		}
 		files["base/base.go"] = buf.Bytes()
@@ -296,7 +296,7 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 	mainFile.Decls = append(mainFile.Decls, mainDecls...)
 	{
 		buf := &bytes.Buffer{}
-		if err := format.Node(buf, t.fset, mainFile); err != nil {
+		if err := writeOutputFile(buf, t.fset, mainFile); err != nil {
 			return Result{}, fmt.Errorf("format main: %w", err)
 		}
 		files[t.opts.Package+".go"] = buf.Bytes()
@@ -345,8 +345,12 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 	}
 
 	t.reportMemMetrics()
-	t.appendSimdHelperFiles(files)
-	t.appendLinearMemoryFiles(files)
+	if err := t.appendSimdHelperFiles(files); err != nil {
+		return Result{}, err
+	}
+	if err := t.appendLinearMemoryFiles(files); err != nil {
+		return Result{}, err
+	}
 	t.appendDirectAsmLayoutFile(files)
 	res := Result{Files: files, Sidecars: sidecars, FusedSimd: t.FusedTrees(), FusedLoops: t.FusedLoops(), Outlined: t.outlinedByChunk, OutlinedSigs: t.outlinedSigs, GoBodies: t.goBodies, DirectAsmSSA: t.directAsmSSA}
 	if len(t.directAsmSSA) > 0 {
