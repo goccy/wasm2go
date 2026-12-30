@@ -539,6 +539,16 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	}
 	t.collectImportModules()
 	t.nameImports()
+	for _, imp := range m.Imports {
+		if imp.Kind == wasm.ImportFunc && !importHandledInternally(imp) && servedByWASI(imp.Module) &&
+			!wasiStubsMethodTakes(t.importMethodName(imp), m.Types[imp.TypeIdx]) {
+			hint := ""
+			if m.Memory64() {
+				hint = "; the wasi imports of a memory64 module have either all the wasm32 signatures or all the memory64 ones"
+			}
+			return Result{}, fmt.Errorf("import %s.%s: the wasi runtime has no function of this name and type%s", imp.Module, imp.Name, hint)
+		}
+	}
 	// GrowMemory and ReleaseMemory (see emitExportWrappers) call these
 	// helpers, and the helpers are emitted before the wrappers are built.
 	if len(m.MemorySpace()) > 0 {
