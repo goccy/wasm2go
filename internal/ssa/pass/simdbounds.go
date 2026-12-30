@@ -39,9 +39,9 @@ import "github.com/goccy/wasm2go/internal/ssa"
 //     trapping operations is preserved.
 //   - Grouping keys on the syntactic base: the address value minus a
 //     small constant addend. Members must lie within a small window
-//     (their u32 address arithmetic then cannot wrap differently from
-//     the check's, because the coalesced check proves ea+span fits in
-//     the memory size, which is ≤ 2^32).
+//     (their address arithmetic then cannot wrap differently from the
+//     check's, because the coalesced check proves that the window fits
+//     in the memory, which ends far below where an address wraps).
 //
 // Only plain v128.load participates for now: it dominates the profile,
 // and the extend/splat variants can join later with their own _nc
@@ -220,35 +220,31 @@ func simdBoundsBarrier(v *ssa.Value) bool {
 // The first load keeps its own position and offset (its result is
 // still that address's bytes); it additionally receives (rlo, span)
 // constant arguments describing the group window RELATIVE TO ITS addr
-// ARGUMENT: the helper checks [addr+rlo, addr+rlo+span). The group's
-// minimum displacement lo is relative to the peeled base, and addr
-// already carries the first load's peeled addend c1, so rlo = lo - c1
-// — which can be negative when the first load is not the group's
-// lowest address (the helper takes rlo signed for exactly this).
+// ARGUMENT: the helper checks [addr+rlo, addr+rlo+span). The window
+// begins at the lowest addr argument of the group, not at the lowest
+// byte loaded: an address below 0 has wrapped to one past the memory,
+// and its load traps even if a memarg offset leads back into it. Both
+// ends are relative to the peeled base, and addr already carries the
+// first load's peeled addend c1, so rlo = lo - c1, which is 0 or, when
+// another addend is lower, negative (the helper takes it signed).
 func emitCoalesced(f *ssa.Func, b *ssa.Block, base *ssa.Value, refs []simdLoadRef) {
-	lo, hi := refs[0].total, refs[0].total
-	for _, r := range refs {
-		if r.total < lo {
-			lo = r.total
-		}
-		if r.total > hi {
-			hi = r.total
-		}
-	}
-	span := hi + 16 - lo
 	first := refs[0]
 	mem64 := first.v.Aux == "simd_m64_v128_load"
-	var firstOff int64
-	if mem64 {
-		firstOff = first.v.Args[1].AuxInt
-	} else {
-		firstOff = int64(uint32(int32(first.v.Args[1].AuxInt)))
+	// addend returns the constant that splitSimdAddr peeled off the address.
+	addend := func(r simdLoadRef) int64 {
+		if mem64 {
+			return r.total - r.v.Args[1].AuxInt
+		}
+		return r.total - int64(uint32(int32(r.v.Args[1].AuxInt)))
 	}
-	c1 := first.total - firstOff // the peeled addend
+	c1 := addend(first)
+	lo, hi := c1, first.total
+	for _, r := range refs {
+		lo = min(lo, addend(r))
+		hi = max(hi, r.total)
+	}
+	span := hi + 16 - lo
 	rlo := lo - c1
-	if rlo < -(1<<31) || rlo >= 1<<31 || span >= 1<<31 {
-		return // huge memarg offsets pushed the window out of i32; keep per-load checks
-	}
 	rngName, ncName := "simd_v128_load_rng", "simd_v128_load_nc"
 	loOp, spanOp := ssa.OpConst32, ssa.OpConst32
 	loT, spanT := ssa.TypeI32, ssa.TypeI32

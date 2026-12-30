@@ -324,11 +324,12 @@ func (ls *lowerState) handleFDOp(r *wasm.InstrReader) error {
 		helper := spec.helper
 		var offVal *ssa.Value
 		if ls.mem64 {
-			// memory64: i64 address and offset; the m64 helper family
-			// takes uint64 operands and is never rewritten to the
-			// pair/splice forms (those assume 32-bit addressing).
+			// The m64 helpers take the address and the offset as i64.
 			helper = "simd_m64" + strings.TrimPrefix(spec.helper, "simd")
-			offVal = ls.b.Const64(int64(offset))
+			// Every access at an offset of 2^48 (mem64HardCap) or more is out
+			// of memory. The range checks rely on this limit: an offset plus
+			// the size of an access does not wrap.
+			offVal = ls.b.Const64(int64(min(offset, 1<<48)))
 		} else {
 			offVal = ls.b.Const32(int32(offset))
 		}
