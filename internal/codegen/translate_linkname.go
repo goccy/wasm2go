@@ -143,6 +143,7 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 	}
 	mainDecls = append(mainDecls, exportDecls...)
 	mainDecls = append(mainDecls, t.emitSidecarDecls()...)
+	t.resolveImportNames(append([]ast.Decl{moduleStruct}, mainDecls...))
 
 	// Step 5: serialize per-chunk files.
 	for chunkIdx := range plan.Chunks {

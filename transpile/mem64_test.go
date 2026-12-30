@@ -31,7 +31,12 @@ func buildMem64With(t *testing.T, fixture, mainBody string, opts transpile.Optio
 // options (Package and OutputImportPath are set here).
 func buildMem64Main(t *testing.T, fixture, mainSrc string, opts transpile.Options) string {
 	t.Helper()
-	bin := testfixture.Wasm(t, fixture)
+	return buildMem64Bin(t, testfixture.Wasm(t, fixture), mainSrc, opts)
+}
+
+// buildMem64Bin is buildMem64Main with the module itself.
+func buildMem64Bin(t *testing.T, bin []byte, mainSrc string, opts transpile.Options) string {
+	t.Helper()
 	m, err := transpile.Parse(bytes.NewReader(bin))
 	if err != nil {
 		t.Fatal(err)
