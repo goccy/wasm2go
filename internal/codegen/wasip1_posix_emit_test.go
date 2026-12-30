@@ -2,6 +2,7 @@ package codegen_test
 
 import (
 	"bytes"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -51,17 +52,32 @@ func main() {
 	}
 }
 
-// translateImport translates a module that imports one function, of type
-// () -> i32, from the module mod under name.
-func translateImport(mod, name string) error {
-	m := &wasm.Module{
-		Types:            []wasm.FuncType{{Results: []wasm.ValType{wasm.ValI32}}},
-		Imports:          []wasm.Import{{Module: mod, Name: name, Kind: wasm.ImportFunc, TypeIdx: 0}},
-		NumImportedFuncs: 1,
+// translateImports translates a module that imports the given functions, each
+// from the module and of the name it has, with the type of the wasi runtime's
+// function of that name, and returns the Go source.
+func translateImports(t *testing.T, imports ...[2]string) (string, error) {
+	t.Helper()
+	valTypes := map[reflect.Kind]wasm.ValType{reflect.Int32: wasm.ValI32, reflect.Int64: wasm.ValI64}
+	m := &wasm.Module{NumImportedFuncs: uint32(len(imports))}
+	for i, imp := range imports {
+		name := imp[1]
+		method, ok := reflect.TypeFor[*codegen.WasiStubs]().MethodByName(strings.ToUpper(name[:1]) + name[1:])
+		if !ok {
+			t.Fatalf("the wasi runtime has no %s", name)
+		}
+		var ft wasm.FuncType
+		for j := 2; j < method.Type.NumIn(); j++ { // after the receiver and the Module
+			ft.Params = append(ft.Params, valTypes[method.Type.In(j).Kind()])
+		}
+		for j := range method.Type.NumOut() {
+			ft.Results = append(ft.Results, valTypes[method.Type.Out(j).Kind()])
+		}
+		m.Types = append(m.Types, ft)
+		m.Imports = append(m.Imports, wasm.Import{Module: imp[0], Name: name, Kind: wasm.ImportFunc, TypeIdx: uint32(i)})
 	}
 	var buf bytes.Buffer
 	_, err := codegen.Translate(&buf, m, codegen.Options{Package: "pkg", OutputImportPath: "gentest/pkg"})
-	return err
+	return buf.String(), err
 }
 
 // The functions of wasip1_posix_extension are not served under
@@ -106,29 +122,15 @@ func TestImportsAreServedUnderTheirModuleOnly(t *testing.T) {
 	} {
 		if c.ok {
 			served = append(served, [2]string{c.mod, c.name})
-		} else if err := translateImport(c.mod, c.name); err == nil {
+		} else if _, err := translateImports(t, [2]string{c.mod, c.name}); err == nil {
 			t.Errorf("import %s.%s translated; want it refused", c.mod, c.name)
 		}
 	}
 	// One module imports all that are served: a translation holds the whole
 	// native WASI, whatever it imports of it.
-	translatedImports(t, served...)
-}
-
-// translatedImports translates a module that imports the given functions,
-// each of type () -> i32, and returns the Go source.
-func translatedImports(t *testing.T, imports ...[2]string) string {
-	t.Helper()
-	m := &wasm.Module{Types: []wasm.FuncType{{Results: []wasm.ValType{wasm.ValI32}}}}
-	for _, imp := range imports {
-		m.Imports = append(m.Imports, wasm.Import{Module: imp[0], Name: imp[1], Kind: wasm.ImportFunc, TypeIdx: 0})
+	if _, err := translateImports(t, served...); err != nil {
+		t.Fatal(err)
 	}
-	m.NumImportedFuncs = uint32(len(imports))
-	var buf bytes.Buffer
-	if _, err := codegen.Translate(&buf, m, codegen.Options{Package: "pkg", OutputImportPath: "gentest/pkg"}); err != nil {
-		t.Fatalf("translate: %v", err)
-	}
-	return buf.String()
 }
 
 // interfaceMethods returns how often the interface named iface declares
@@ -149,7 +151,10 @@ func interfaceMethods(t *testing.T, src, iface, method string) int {
 // A function imported under both wasip1_posix_extension and wasi_snapshot_preview1
 // is one method of the interface.
 func TestOneMethodForAnImportOfBothWASIModules(t *testing.T) {
-	src := translatedImports(t, [2]string{"wasi_snapshot_preview1", "pipe"}, [2]string{"wasip1_posix_extension", "pipe"})
+	src, err := translateImports(t, [2]string{"wasi_snapshot_preview1", "pipe"}, [2]string{"wasip1_posix_extension", "pipe"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if n := interfaceMethods(t, src, "Wasi_snapshot_preview1Imports", "Pipe"); n != 1 {
 		t.Errorf("pipe imported under both modules is %d methods, want 1", n)
 	}

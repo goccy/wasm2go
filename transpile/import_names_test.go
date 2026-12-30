@@ -6,6 +6,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"maps"
 	"slices"
 	"strings"
@@ -15,6 +16,34 @@ import (
 	"github.com/goccy/wasm2go/internal/testfixture"
 	"github.com/goccy/wasm2go/transpile"
 )
+
+// A function that the wasi runtime does not have, or has with another type, is
+// an error of the translation, not of the build of its output.
+func TestUnknownWASIFunctionIsAnError(t *testing.T) {
+	t.Parallel()
+	for wat, want := range map[string]string{
+		`(import "wasi_snapshot_preview1" "sched_yield" (func (result i32))) (memory 1)`:                "",
+		`(import "wasi_snapshot_preview1" "sched_yield" (func (result i32))) (memory i64 1)`:            "",
+		`(import "wasi_snapshot_preview1" "sched_yield" (func (result i64))) (memory 1)`:                "sched_yield",
+		`(import "wasi_snapshot_preview1" "sched_rest" (func (result i32))) (memory 1)`:                 "sched_rest",
+		`(import "wasi_snapshot_preview1" "fd_close" (func (param i32) (result i32))) (memory i64 1)`:   "",
+		`(import "wasi_snapshot_preview1" "fd_close" (func (param i32 i32) (result i32))) (memory 1)`:   "fd_close",
+		`(import "wasi_snapshot_preview1" "random_get" (func (param i64) (result i32))) (memory i64 1)`: "random_get",
+		`(import "wasi_snapshot_preview1" "random_get" (func (param i64 i64) (result i32)))
+		 (import "wasi_snapshot_preview1" "fd_close" (func (param i32) (result i32))) (memory i64 1)`: "random_get",
+		`(import "wasip1_posix_extension" "fd_dup" (func (param i32 i32) (result i32))) (memory 1)`: "",
+		`(import "env" "sched_rest" (func (result i32))) (memory 1)`:                                "",
+	} {
+		m, err := transpile.Parse(bytes.NewReader(testfixture.WasmOf(t, "(module "+wat+")")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = transpile.Translate(io.Discard, m, transpile.Options{Package: "pkg", OutputImportPath: "m64test/pkg", PureOnly: true})
+		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), "wasi_snapshot_preview1."+want+": ")) {
+			t.Errorf("%s: %v", wat, err)
+		}
+	}
+}
 
 // layouts are the sizes for buildWithPackageBytes that give each kind of
 // output, and the package that has the Module then.
