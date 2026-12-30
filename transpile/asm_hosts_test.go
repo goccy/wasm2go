@@ -34,19 +34,19 @@ func main() { _ = pkg.New() }
 				t.Parallel()
 				for _, host := range []struct {
 					os, arch, level string
-					reserved        bool
+					reserved, build bool
 				}{
-					{"linux", "amd64", "v1", true},
-					{"linux", "amd64", "v3", true},
-					{"linux", "arm64", "", true},
-					{"darwin", "amd64", "v1", true},
-					{"darwin", "arm64", "", true},
-					{"windows", "amd64", "v1", false},
-					{"windows", "amd64", "v2", false},
-					{"windows", "arm64", "", false},
-					{"freebsd", "amd64", "v1", false},
-					{"openbsd", "arm64", "", false},
-					{"linux", "386", "", false},
+					{"linux", "amd64", "v1", true, false},
+					{"linux", "amd64", "v3", true, true},
+					{"linux", "arm64", "", true, false},
+					{"darwin", "amd64", "v1", true, false},
+					{"darwin", "arm64", "", true, false},
+					{"windows", "amd64", "v1", true, false},
+					{"windows", "amd64", "v2", true, false},
+					{"windows", "arm64", "", true, true},
+					{"freebsd", "amd64", "v1", false, true},
+					{"openbsd", "arm64", "", false, false},
+					{"linux", "386", "", false, false},
 				} {
 					env := append(os.Environ(), "GOOS="+host.os, "GOARCH="+host.arch, "GOAMD64="+host.level, "CGO_ENABLED=0")
 					list := exec.Command("go", "list", "-f", "{{range .GoFiles}}{{.}} {{end}}{{range .SFiles}}{{.}} {{end}}", "./pkg/...")
@@ -64,8 +64,9 @@ func main() { _ = pkg.New() }
 						t.Errorf("%v: assembly %v, Go bodies %v; want the assembly: %v", host, asm, pure, want)
 					}
 					// The tests that run programs build them for the system they
-					// run on. Here they are built for windows, and at v3.
-					if host.level != "v3" && (host.os != "windows" || host.level == "v2") {
+					// run on. Here they are built for some that CI has no job
+					// for, one of them without a reservation, and at v3.
+					if !host.build {
 						continue
 					}
 					build := exec.Command("go", "build", "-o", os.DevNull, ".")

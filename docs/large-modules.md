@@ -57,9 +57,9 @@ packages (pass `-out-dir`):
 ## Assembly bodies
 
 On `arm64` and `amd64` (at every `GOAMD64`) function bodies are Go
-assembly, not Go source. A memory64 module's are only on Linux and macOS:
-elsewhere its accesses take another [bounds check](security.md), which
-the Go bodies hold.
+assembly, not Go source. A memory64 module's are only on Linux, macOS and
+Windows: elsewhere its accesses take another [bounds check](security.md),
+which the Go bodies hold.
 
 1. wasm2go compiles the generated Go with the Go compiler **at
    generation time**.

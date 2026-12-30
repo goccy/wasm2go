@@ -76,3 +76,18 @@ then.
 | Linux | copy-on-write | copy-on-write |
 | Other platforms with `mmap` (macOS, BSDs) | copy-on-write | copy |
 | Windows, `js/wasm` | every instance allocates its own memory; `SharedImage.Err` wraps `errors.ErrUnsupported` | `MapMemory` and `ForkMemory` fail |
+
+On 64-bit Linux, macOS and Windows the memory of an instance is a
+[guarded reservation](security.md), which is not on the Go heap:
+
+- A constructor that is handed a Go slice copies it into a reservation of
+  the instance's own. It uses in place what `Memory` (of an instance or an
+  image), `MapMemory` and `ForkMemory` return.
+- `ReleaseMemory` gives back a reservation the instance made. An instance
+  that is only dropped keeps it until the garbage collector runs, which does
+  not see how large it is. On Windows all of the memory counts against what
+  the system can commit, also the pages that were never written.
+- What an image's `Memory`, `MapMemory` and `ForkMemory` return, the host
+  gives back with `UnmapMemory`; the garbage collector never does.
+- The memory of an instance is valid as long as that instance is reachable,
+  also for the instances it was handed to.

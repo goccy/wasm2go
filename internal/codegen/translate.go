@@ -4268,7 +4268,7 @@ func (t *translator) emitExportWrappers() ([]exportFunc, []ast.Decl, error) {
 		out = append(out, &ast.FuncDecl{
 			Doc: &ast.CommentGroup{List: []*ast.Comment{{
 				Text: "// Memory returns the linear memory. A memory in a guarded reservation\n" +
-					"// (on 64-bit linux and darwin) lives outside the Go heap, so\n" +
+					"// (on 64-bit linux, darwin and windows) lives outside the Go heap, so\n" +
 					"// the slice is valid only while m is reachable and its memory has\n" +
 					"// not been released.",
 			}}},
@@ -4318,12 +4318,13 @@ func (t *translator) emitExportWrappers() ([]exportFunc, []ast.Decl, error) {
 		out = append(out, &ast.FuncDecl{
 			Doc: &ast.CommentGroup{List: []*ast.Comment{
 				{Text: "// ReleaseMemory gives back now the address space the runtime reserved for"},
-				{Text: "// the module's linear memory (on 64-bit linux and darwin), instead of when"},
+				{Text: "// the module's linear memory (on 64-bit linux, darwin and windows), not when"},
 				{Text: "// the garbage collector finds the module unreachable: a process that makes"},
-				{Text: "// modules faster than it collects them runs out of address space. Nothing"},
-				{Text: "// may run the module's code or touch its memory any more; the module is left"},
-				{Text: "// without a memory. A memory the constructor was handed stays its caller's"},
-				{Text: "// to release (UnmapMemory), and a heap memory the collector's."},
+				{Text: "// modules faster than it collects them runs out of address space (windows:"},
+				{Text: "// of memory). Nothing may run the module's code or touch its memory any more;"},
+				{Text: "// the module is left without a memory. A memory the constructor was handed"},
+				{Text: "// stays its caller's to release (UnmapMemory), and a heap memory the"},
+				{Text: "// collector's."},
 			}},
 			Recv: recv,
 			Name: newID("ReleaseMemory"),

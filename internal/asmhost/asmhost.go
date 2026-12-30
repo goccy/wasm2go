@@ -19,7 +19,7 @@ import (
 )
 
 // reservedOS is the constraint of helpers/linearmem_guard.go.
-const reservedOS = "linux || darwin"
+const reservedOS = "linux || darwin || windows"
 
 // AsmConstraint is the build constraint of the files that hold or declare
 // the assembly bodies of arch ("amd64" or "arm64"). It is a conjunction.
