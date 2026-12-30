@@ -51,18 +51,6 @@ func MangleID(name string) string {
 	return out
 }
 
-// MangleModuleType returns the Go type name used for the interface that
-// represents an imported module (e.g. "env" -> "envImports").
-func MangleModuleType(name string) string {
-	return MangleID(name) + "Imports"
-}
-
-// MangleModuleField returns the Go struct-field name for an imported module
-// (e.g. "wasi_snapshot_preview1" -> "wasi_snapshot_preview1").
-func MangleModuleField(name string) string {
-	return MangleID(name)
-}
-
 // ExportMethodName returns the Go method name for a wasm export. The
 // algorithm preserves underscores between numeric segments so names like
 // `w_56_10` and `w_561_0` (which collide if underscores are stripped) stay

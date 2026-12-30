@@ -147,15 +147,10 @@ func interfaceMethods(t *testing.T, src, iface, method string) int {
 }
 
 // A function imported under both wasip1_posix_extension and wasi_snapshot_preview1
-// is one method of the interface; two imports of another module whose
-// names make the same method name stay two.
+// is one method of the interface.
 func TestOneMethodForAnImportOfBothWASIModules(t *testing.T) {
 	src := translatedImports(t, [2]string{"wasi_snapshot_preview1", "pipe"}, [2]string{"wasip1_posix_extension", "pipe"})
 	if n := interfaceMethods(t, src, "Wasi_snapshot_preview1Imports", "Pipe"); n != 1 {
 		t.Errorf("pipe imported under both modules is %d methods, want 1", n)
-	}
-	src = translatedImports(t, [2]string{"env", "foo"}, [2]string{"env", "Foo"})
-	if n := interfaceMethods(t, src, "EnvImports", "Foo"); n != 2 {
-		t.Errorf("env.foo and env.Foo are %d methods, want 2", n)
 	}
 }

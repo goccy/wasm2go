@@ -49,6 +49,23 @@ func Wasm(t testing.TB, name string) []byte {
 		t.Fatalf("testfixture: wat source not found: %s", watPath)
 	}
 
+	cache[base] = compile(t, watPath)
+	return cache[base]
+}
+
+// WasmOf compiles the module src, in the text format, for a test that makes
+// the module it needs.
+func WasmOf(t testing.TB, src string) []byte {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "module.wat")
+	if err := os.WriteFile(path, []byte(src), 0o600); err != nil {
+		t.Fatalf("testfixture: %v", err)
+	}
+	return compile(t, path)
+}
+
+func compile(t testing.TB, watPath string) []byte {
+	t.Helper()
 	flags, err := wat2wasmFlags()
 	if err != nil {
 		t.Fatalf("testfixture: %v", err)
@@ -58,10 +75,9 @@ func Wasm(t testing.TB, name string) []byte {
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		t.Fatalf("testfixture: wat2wasm %s: %v\n%s", base, err, stderr.String())
+		t.Fatalf("testfixture: wat2wasm %s: %v\n%s", filepath.Base(watPath), err, stderr.String())
 	}
-	cache[base] = stdout.Bytes()
-	return cache[base]
+	return stdout.Bytes()
 }
 
 // wat2wasmFlags returns the flags that enable the features the fixtures

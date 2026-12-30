@@ -326,7 +326,7 @@ func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importP
 	// fills every itab slot with runtime.unreachableMethod. Method
 	// EXPRESSIONS pin the names. Emitted next to each file that
 	// declares a *Imports interface.
-	ifaceRe := regexp.MustCompile(`(?ms)^type (\w+Imports) (interface \{\n.*?^\})`)
+	ifaceRe := regexp.MustCompile(`(?ms)^type (\S+Imports) (interface \{\n.*?^\})`)
 	keepByDir := map[string][]string{}
 	for name, data := range pure {
 		if !strings.HasSuffix(name, ".go") {

@@ -89,16 +89,6 @@ func TestCapitalize(t *testing.T) {
 	}
 }
 
-// TestMangleModuleHelpers verifies the import-module name manglers.
-func TestMangleModuleHelpers(t *testing.T) {
-	if got := MangleModuleType("env"); got != "envImports" {
-		t.Errorf("MangleModuleType(env)=%q want envImports", got)
-	}
-	if got := MangleModuleField("wasi_snapshot_preview1"); got == "" {
-		t.Errorf("MangleModuleField returned empty")
-	}
-}
-
 // TestScanStdlibRefs verifies the stdlib-import scanner used by the
 // multi-package serializer to compute per-file import blocks.
 func TestScanStdlibRefs(t *testing.T) {
