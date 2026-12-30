@@ -1,6 +1,43 @@
 package gcasm
 
-import "testing"
+import (
+	"maps"
+	"testing"
+)
+
+// Only the stores between an indirect call and the call before it are left
+// where gc puts them: not a load of the result of that call before, and not a
+// store for a direct call or into a local.
+func TestIndirectStackArgs(t *testing.T) {
+	var insns []Insn
+	want := map[int]bool{}
+	for i, in := range []struct {
+		text string
+		kept bool
+	}{
+		{"MOVW\tR16, 8(RSP)", false},
+		{"CALL\texample.com/m.f(SB)", false},
+		{"LDP\t40(RSP), (R1, R2)", false},
+		{"MOVD\tR3, example.com/m.v-8(SP)", false},
+		{"MOVW\tR16, 8(RSP)", true},
+		{"FMOVD\tF16, 16(RSP)", true},
+		{"STP\t(R1, R2), 24(RSP)", true},
+		{"CALL\t(R17)", false},
+		{"MOVW\tR16, 8(RSP)", true},
+		{"CALL\t(R1)", false},
+		{"MOVW\tR16, 8(RSP)", false},
+		{"CALL\texample.com/m.g(SB)", false},
+		{"MOVW\tR16, 8(RSP)", false},
+	} {
+		insns = append(insns, Insn{Text: in.text})
+		if in.kept {
+			want[i] = true
+		}
+	}
+	if got := indirectStackArgs(insns); !maps.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
 
 // TestA64RewriteSlotsHyphenImportPath: gc names arm64 args/locals with
 // the full import path, which may contain `-`. The slot regexes used to
