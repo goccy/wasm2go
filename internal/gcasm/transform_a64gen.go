@@ -217,6 +217,7 @@ func TransformARM64(fn *Fn, opts TransformOptions) (string, error) {
 	// memTrap: a branch or jump goes to the out-of-bounds stub. ends: the
 	// instruction emitted last never falls into the next one.
 	memTrap, ends := false, false
+	indirectArgs := indirectStackArgs(insns)
 	for idx := 0; idx < len(insns); idx++ {
 		in := insns[idx]
 		if emitPending(in.Off) {
@@ -273,7 +274,9 @@ func TransformARM64(fn *Fn, opts TransformOptions) (string, error) {
 				return "", fmt.Errorf("%s: branch %q at +%d names no label", fn.Name, txt, in.Off)
 			}
 		}
-		txt = a64RewriteSlots(txt, local, maxOut, args, opts)
+		if !indirectArgs[idx] {
+			txt = a64RewriteSlots(txt, local, maxOut, args, opts)
+		}
 		if entry && spills[txt] {
 			continue
 		}
@@ -629,6 +632,7 @@ func a64RewriteSlots(txt string, local, delta int, args []RegAssignment, opts Tr
 	// spilled arg (`SeqOf+8+delta`). Must run BEFORE the named-slot pass
 	// below, which itself emits `(RSP)` operands that must not be
 	// re-shifted. Mirrors the amd64 `n+delta` shift in rewriteSPOffsets.
+	// The stores of indirectStackArgs do not come here.
 	txt = a64HWSPRe.ReplaceAllStringFunc(txt, func(m string) string {
 		sub := a64HWSPRe.FindStringSubmatch(m)
 		var n int
@@ -656,6 +660,30 @@ func a64RewriteSlots(txt string, local, delta int, args []RegAssignment, opts Tr
 		return fmt.Sprintf("%d(RSP)", off+local+8+delta)
 	})
 	return txt
+}
+
+// indirectStackArgs returns the instructions of insns that store an argument
+// of an indirect call on the stack. Such a call is made as gc makes it, not
+// marshalled, so its callee reads the arguments where gc puts them: in what is
+// our outgoing scratch, which holds nothing between the marshalled calls. gc
+// stores the arguments of a call after the call before it.
+func indirectStackArgs(insns []Insn) map[int]bool {
+	args := map[int]bool{}
+	var stores []int // since the last call
+	for i, in := range insns {
+		switch {
+		case strings.HasPrefix(in.Text, "CALL\t"):
+			if indirectCallRe.MatchString(in.Text) {
+				for _, s := range stores {
+					args[s] = true
+				}
+			}
+			stores = nil
+		case strings.HasSuffix(in.Text, "(RSP)"): // a load ends in its register
+			stores = append(stores, i)
+		}
+	}
+	return args
 }
 
 // a64StorePair returns the store-pair instruction that writes the registers
