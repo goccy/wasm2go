@@ -4,9 +4,7 @@
 ;; segment is written into it at instantiation, and the code addresses it
 ;; like a defined memory.
 ;;
-;; The exports "x_y" and "__x_y" mangle to one Go name: a module that
-;; exports every symbol can only be translated with an entry-export list
-;; that leaves at most one of such a pair callable.
+;; The exports "x_y" and "__x_y" have one Go name.
 (module
   (import "env" "memory" (memory 1 4))
   (import "host" "add" (func $add (param i32 i32) (result i32)))

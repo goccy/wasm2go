@@ -92,16 +92,52 @@ func addVariable(idents map[*ast.Ident]bool, scope ast.Node, v *ast.Ident, value
 	})
 }
 
+// moduleNames returns the names of the Module's fields and methods in decls,
+// other than those of the fields for import modules.
+func (t *translator) moduleNames(decls []ast.Decl) nameSpace {
+	names := nameSpace{"_": true}
+	if t.opts.StepBudget {
+		for _, method := range []string{"Interrupt", "SetStepLimit", "Steps"} { // of steps.go.txt
+			names[method] = true
+		}
+	}
+	imported := map[*ast.Ident]bool{}
+	for _, field := range t.importNames.fields {
+		imported[field] = true
+	}
+	for _, d := range decls {
+		switch d := d.(type) {
+		case *ast.GenDecl:
+			for _, spec := range d.Specs {
+				if ts, ok := spec.(*ast.TypeSpec); ok && ts.Name.Name == "Module" {
+					for _, f := range ts.Type.(*ast.StructType).Fields.List {
+						for _, name := range f.Names {
+							if !imported[name] {
+								names[name.Name] = true
+							}
+						}
+					}
+				}
+			}
+		case *ast.FuncDecl:
+			if d.Recv == nil {
+				continue
+			}
+			if star, ok := d.Recv.List[0].Type.(*ast.StarExpr); ok {
+				if id, ok := star.X.(*ast.Ident); ok && id.Name == "Module" {
+					names[d.Name.Name] = true
+				}
+			}
+		}
+	}
+	return names
+}
+
 // resolveImportNames changes the names of the fields and of the parameters
 // that hold the implementations of the import modules where something else has
 // them. decls have the Module, its methods and its constructors.
 func (t *translator) resolveImportNames(decls []ast.Decl) {
-	fields, params := nameSpace{"_": true}, nameSpace{"_": true}
-	if t.opts.StepBudget {
-		for _, method := range []string{"Interrupt", "SetStepLimit", "Steps"} { // of steps.go.txt
-			fields[method] = true
-		}
-	}
+	fields, params := t.moduleNames(decls), nameSpace{"_": true}
 	imported := map[*ast.Ident]bool{}
 	for _, mod := range t.importedModules {
 		imported[t.importNames.fields[mod]], imported[t.importNames.params[mod]] = true, true
@@ -140,31 +176,10 @@ func (t *translator) resolveImportNames(decls []ast.Decl) {
 		})
 	}
 	for _, d := range decls {
-		switch d := d.(type) {
-		case *ast.GenDecl:
-			for _, spec := range d.Specs {
-				if ts, ok := spec.(*ast.TypeSpec); ok && ts.Name.Name == "Module" {
-					for _, f := range ts.Type.(*ast.StructType).Fields.List {
-						for _, name := range f.Names {
-							if !imported[name] {
-								fields[name.Name] = true
-							}
-						}
-					}
-				}
-			}
-		case *ast.FuncDecl:
-			if d.Recv != nil {
-				if star, ok := d.Recv.List[0].Type.(*ast.StarExpr); ok {
-					if id, ok := star.X.(*ast.Ident); ok && id.Name == "Module" {
-						fields[d.Name.Name] = true
-					}
-				}
-				continue
-			}
-			for _, p := range d.Type.Params.List {
+		if fd, ok := d.(*ast.FuncDecl); ok && fd.Recv == nil {
+			for _, p := range fd.Type.Params.List {
 				if len(p.Names) > 0 && imported[p.Names[0]] {
-					constructor(d)
+					constructor(fd)
 					break
 				}
 			}

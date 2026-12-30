@@ -614,7 +614,7 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	}
 
 	// Export wrappers.
-	exportDecls, err := t.emitExportWrappers()
+	exports, exportDecls, err := t.emitExportWrappers()
 	if err != nil {
 		return Result{}, err
 	}
@@ -636,6 +636,7 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 
 	// //go:embed declarations for data sidecars (if any).
 	out.Decls = append(out.Decls, t.emitSidecarDecls()...)
+	t.nameExports(exports, out.Decls)
 	t.resolveImportNames(out.Decls)
 
 	// Final imports.
@@ -4027,11 +4028,11 @@ func (t *translator) emitOneExportFunc(w wexpEntry) ast.Decl {
 	}
 }
 
-// emitExportWrappers emits *Module methods for wasm exports.
+// emitExportWrappers emits *Module methods for wasm exports. It returns
+// those that nameExports has to name yet, and all.
 //
 // Exports whose names do not match Options.BulkExportPrefix get one
-// direct method each (e.g. `Initialize`, `WasmAlloc`, `WasmFree`),
-// mangled from the export name via ExportMethodName.
+// direct method each (e.g. `Initialize`, `WasmAlloc`, `WasmFree`).
 //
 // Exports that do match the bulk-export naming convention are grouped
 // into a single dispatch helper instead of one method each:
@@ -4045,10 +4046,10 @@ func (t *translator) emitOneExportFunc(w wexpEntry) ast.Decl {
 // keyed by (svc, mt). When Options.PerExportDispatch is true the
 // consolidated switch is replaced with one standalone Inv_<svc>_<mt>
 // function per bulk export so the linker can prune unused ones.
-func (t *translator) emitExportWrappers() ([]ast.Decl, error) {
+func (t *translator) emitExportWrappers() ([]exportFunc, []ast.Decl, error) {
+	var exports []exportFunc
 	var out []ast.Decl
 	var wexports []wexpEntry
-	emittedMethods := map[string]string{} // mangledName -> originating export name
 	var entryExports map[string]bool
 	if t.opts.EntryExports != nil {
 		entryExports = make(map[string]bool, len(t.opts.EntryExports))
@@ -4058,10 +4059,11 @@ func (t *translator) emitExportWrappers() ([]ast.Decl, error) {
 	}
 	for _, exp := range t.mod.Exports {
 		if exp.Kind == wasm.ExportGlobal && entryExports[exp.Name] {
-			decl, err := t.emitGlobalExportAccessor(exp, emittedMethods)
+			decl, err := t.emitGlobalExportAccessor(exp)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
+			exports = append(exports, exportFunc{exp.Name, decl})
 			out = append(out, decl)
 			continue
 		}
@@ -4083,7 +4085,7 @@ func (t *translator) emitExportWrappers() ([]ast.Decl, error) {
 		// dead-function elimination (through the table or a call) gets
 		// no wrapper. A module that exports every symbol (one linked
 		// with --export-all, for one) would otherwise emit thousands of
-		// unused wrappers, and distinct symbols may mangle to one name.
+		// unused wrappers.
 		// The fork child export is a root either way (see EntryExports)
 		// and keeps its wrapper with it.
 		if entryExports != nil && !entryExports[exp.Name] &&
@@ -4091,13 +4093,6 @@ func (t *translator) emitExportWrappers() ([]ast.Decl, error) {
 			continue
 		}
 		ft := t.mod.FuncTypeOf(exp.Index)
-		methodName := ExportMethodName(exp.Name)
-		if prev, dup := emittedMethods[methodName]; dup {
-			return nil, fmt.Errorf("wasm2go: exports %q and %q both mangle to method name %q; rename one in the wasm to avoid the collision",
-				prev, exp.Name, methodName)
-		}
-		emittedMethods[methodName] = exp.Name
-
 		callArgs := []ast.Expr{newID("m")}
 		for i := range ft.Params {
 			callArgs = append(callArgs, newID(fmt.Sprintf("l%d", i)))
@@ -4141,12 +4136,14 @@ func (t *translator) emitExportWrappers() ([]ast.Decl, error) {
 			}
 		}
 
-		out = append(out, &ast.FuncDecl{
+		decl := &ast.FuncDecl{
 			Recv: recv,
-			Name: newID(methodName),
+			Name: newID("_"),
 			Type: &ast.FuncType{Params: params, Results: results},
 			Body: &ast.BlockStmt{List: append(t.propagatingEntryStmts(), bodyStmt)},
-		})
+		}
+		exports = append(exports, exportFunc{exp.Name, decl})
+		out = append(out, decl)
 	}
 	// Per-export dispatch is always on whenever BulkExportPrefix
 	// matched any export — emit one standalone Inv_<svc>_<mt> function
@@ -4200,11 +4197,6 @@ func (t *translator) emitExportWrappers() ([]ast.Decl, error) {
 			}},
 		})
 
-		for _, name := range []string{"Memory", "GrowMemory", "ReleaseMemory"} {
-			if export, taken := emittedMethods[name]; taken {
-				return nil, fmt.Errorf("wasm2go: export %q mangles to %q, the name of the memory accessor; rename it in the wasm or leave it out of the entry exports", export, name)
-			}
-		}
 		pagesType := "int32"
 		if t.mod.Memory64() {
 			pagesType = "int64"
@@ -4254,25 +4246,19 @@ func (t *translator) emitExportWrappers() ([]ast.Decl, error) {
 		})
 	}
 
-	return out, nil
+	return exports, out, nil
 }
 
 // emitGlobalExportAccessor builds the accessor of an exported global that
-// the entry-export list names: a function named like an export wrapper
-// that returns the global's current value. A linker exports a data
-// symbol as a global holding its address, which is how an embedder finds
-// the words it shares with the module. Without an entry-export list no
-// global gets an accessor.
-func (t *translator) emitGlobalExportAccessor(exp wasm.Export, emittedMethods map[string]string) (ast.Decl, error) {
+// the entry-export list names: a function that nameExports names like an
+// export wrapper and that returns the global's current value. A linker
+// exports a data symbol as a global holding its address, which is how an
+// embedder finds the words it shares with the module. Without an
+// entry-export list no global gets an accessor.
+func (t *translator) emitGlobalExportAccessor(exp wasm.Export) (*ast.FuncDecl, error) {
 	if exp.Index < t.mod.NumImportedGlobals {
 		return nil, fmt.Errorf("wasm2go: entry export %q is an imported global, which is not supported", exp.Name)
 	}
-	name := ExportMethodName(exp.Name)
-	if prev, dup := emittedMethods[name]; dup {
-		return nil, fmt.Errorf("wasm2go: exports %q and %q both mangle to method name %q; rename one in the wasm to avoid the collision",
-			prev, exp.Name, name)
-	}
-	emittedMethods[name] = exp.Name
 	global := t.mod.Globals[exp.Index-t.mod.NumImportedGlobals]
 	params := &ast.FieldList{}
 	var recv *ast.FieldList
@@ -4284,7 +4270,7 @@ func (t *translator) emitGlobalExportAccessor(exp wasm.Export, emittedMethods ma
 	}
 	return &ast.FuncDecl{
 		Recv: recv,
-		Name: newID(name),
+		Name: newID("_"),
 		Type: &ast.FuncType{
 			Params:  params,
 			Results: &ast.FieldList{List: []*ast.Field{{Type: goTypeOf(global.Type.Type)}}},

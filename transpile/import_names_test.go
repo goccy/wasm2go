@@ -116,12 +116,13 @@ func TestNamesThatHideNothingAreKept(t *testing.T) {
 	}
 }
 
-// A module may import from modules that are named like anything the output has:
-// a field or a method of the Module, what a constructor uses, or a keyword.
-func TestImportModulesNamedLikeTheOutput(t *testing.T) {
+// A module may have exports, and import from modules, that are named like
+// anything the output has: a field or a method of the Module, a declaration of
+// the package, what a constructor uses, or a keyword.
+func TestImportsAndExportsNamedLikeTheOutput(t *testing.T) {
 	const wat = `(module
   (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
-%s  (memory (export "memory") i64 1)
+%s  (memory i64 1)
   (table 2 funcref)
   (tag $e)
   (global (mut i32) (i32.const 1))
@@ -132,16 +133,17 @@ func TestImportModulesNamedLikeTheOutput(t *testing.T) {
   (func $throws (throw $e))
   (func $start)
   (start $start)
-  (func (export "run")))`
+%s)`
 	opts := transpile.Options{Package: "pkg", OutputImportPath: "m64test/pkg", PureOnly: true, StepBudget: true, Memory64InstanceLimit: true}
 	for _, l := range layouts {
 		t.Run(l.name, func(t *testing.T) {
 			dir := buildWithPackageBytes(l.packageBytes, func() string {
-				var imports strings.Builder
-				for _, name := range outputNames(t, testfixture.WasmOf(t, fmt.Sprintf(wat, "")), opts) {
+				var imports, exports strings.Builder
+				for _, name := range outputNames(t, testfixture.WasmOf(t, fmt.Sprintf(wat, "", `(func (export "run"))`)), opts) {
 					fmt.Fprintf(&imports, "  (import %q \"f\" (func))\n", name)
+					fmt.Fprintf(&exports, "  (func (export %q))\n", name)
 				}
-				return buildMem64Bin(t, testfixture.WasmOf(t, fmt.Sprintf(wat, &imports)), `package main
+				return buildMem64Bin(t, testfixture.WasmOf(t, fmt.Sprintf(wat, &imports, &exports)), `package main
 
 import (
 	"fmt"
@@ -161,8 +163,8 @@ func main() { fmt.Println("built") }
 }
 
 // outputNames returns Go's keywords and the names in the translation of bin of
-// the Module's fields and methods and of what its constructors use, each also
-// with its first letter in the other case.
+// the Module's fields and methods, of what its package exports and of what its
+// constructors use, each also with its first letter in the other case.
 func outputNames(t *testing.T, bin []byte, opts transpile.Options) []string {
 	t.Helper()
 	names := map[string]bool{}
@@ -199,13 +201,27 @@ func outputNames(t *testing.T, bin []byte, opts transpile.Options) []string {
 		if err != nil {
 			t.Fatal(err)
 		}
+		addDeclared := func(ids ...*ast.Ident) {
+			for _, id := range ids {
+				if id.IsExported() && f.Name.Name == opts.Package {
+					add(id.Name)
+				}
+			}
+		}
 		for _, d := range f.Decls {
 			switch d := d.(type) {
 			case *ast.GenDecl:
 				for _, spec := range d.Specs {
-					if ts, ok := spec.(*ast.TypeSpec); ok && ts.Name.Name == "Module" {
+					switch spec := spec.(type) {
+					case *ast.ValueSpec:
+						addDeclared(spec.Names...)
+					case *ast.TypeSpec:
+						addDeclared(spec.Name)
+						if spec.Name.Name != "Module" {
+							continue
+						}
 						found["Module"] = true
-						for _, field := range ts.Type.(*ast.StructType).Fields.List {
+						for _, field := range spec.Type.(*ast.StructType).Fields.List {
 							for _, name := range field.Names {
 								add(name.Name)
 							}
@@ -220,6 +236,8 @@ func outputNames(t *testing.T, bin []byte, opts transpile.Options) []string {
 				} else if strings.HasPrefix(strings.ToLower(d.Name.Name), "new") {
 					found[d.Name.Name] = true
 					addIdents(d)
+				} else {
+					addDeclared(d.Name)
 				}
 			}
 		}
