@@ -20,7 +20,7 @@ GORELEASER := go tool -modfile=tools/go.mod goreleaser
 # own gates plus the transpile end-to-end test and the consumer e2e.
 COVERAGE_THRESHOLD ?= 83
 
-.PHONY: build test test-cover test-cover/total FORCE lint vet release release/check install/wat2wasm clean
+.PHONY: build test test/share test-cover test-cover/share test-cover/simdmatrix test-cover/total lint vet release release/check install/wat2wasm clean
 
 # build compiles the wasm2go CLI into ./bin.
 build: | $(BIN)
@@ -33,22 +33,27 @@ $(BIN):
 test:
 	go test -race -timeout 20m ./...
 
-# The suite is run with coverage in parts, each with a profile of its own,
-# coverage.<part>.out. CI runs the parts as jobs at the same time. The two
-# slowest packages are parts, and `others` is every other package.
-COVER_PARTS := transpile codegen others simdmatrix
-cover_packages.transpile  = ./transpile
-cover_packages.codegen    = ./internal/codegen
-cover_packages.others     = $(filter-out $(shell go list ./transpile ./internal/codegen),$(shell go list ./...))
-cover_packages.simdmatrix = -tags simdmatrix ./internal/codegen/helpers
+# test/share runs one of SHARES shares of the tests of TEST_PACKAGES, which
+# CI runs as jobs at the same time. SHARE is its number, from 0 on. The
+# tests are dealt out in turn, so that each is in one share.
+SHARE ?= 0
+SHARES ?= 1
+TEST_PACKAGES ?= ./...
+test/share:
+	@set -e; tests=$$(go test $(TEST_FLAGS) -list . $(TEST_PACKAGES)) || { echo "$$tests"; exit 1; }; \
+	share=$$(echo "$$tests" | grep -E '^(Test|Example|Fuzz)' | LC_ALL=C sort -u | \
+		awk 'NR % $(SHARES) == $(SHARE)' | paste -s -d '|' -); \
+	test -n "$$share" || { echo "no test in share $(SHARE) of $(SHARES)"; exit 1; }; \
+	go test -count=1 $(TEST_FLAGS) -run "^($$share)\$$" $(TEST_PACKAGES)
 
 # test-cover runs the suite with coverage and fails if total statement
-# coverage drops below COVERAGE_THRESHOLD.
-test-cover: $(COVER_PARTS:%=coverage.%.out)
+# coverage drops below COVERAGE_THRESHOLD. CI runs its steps as jobs.
+test-cover:
+	rm -f coverage.*.out
+	$(MAKE) test-cover/simdmatrix
+	$(MAKE) test-cover/share
 	$(MAKE) test-cover/total
 
-# coverage.<part>.out runs a part of the suite.
-#
 # `-coverpkg=./...` measures cross-package coverage: a statement in
 # package A is counted as covered when any test (in A or anywhere
 # else) executes it. The default per-package mode would only credit
@@ -56,23 +61,28 @@ test-cover: $(COVER_PARTS:%=coverage.%.out)
 # internal/asmgen and internal/lower that are exercised primarily
 # through integration tests in internal/codegen.
 #
-# `-count=1` forces fresh execution: a CACHED package result merges
-# incomplete coverage data into the -coverpkg profile, silently
+# `-count=1` in the recipes forces fresh execution: a CACHED package
+# result merges incomplete coverage data into the -coverpkg profile, silently
 # deflating the total by 10+ points — which made this gate a lottery
 # depending on what the CI runner's restored build cache contained.
 #
 # `-timeout 20m`, as for `test`: with the race detector and atomic
 # coverage, transpile has taken longer than go test's default of 10
 # minutes on CI runners.
-coverage.%.out: FORCE
-	go test -count=1 -race -timeout 20m -covermode=atomic -coverpkg=./... -coverprofile=$@ $(cover_packages.$*)
+COVER_FLAGS = -race -timeout 20m -covermode=atomic -coverpkg=./...
 
-FORCE:
+test-cover/share: TEST_FLAGS = $(COVER_FLAGS) -coverprofile=coverage.$(SHARE).out
+test-cover/share: test/share
 
-# test-cover/total merges the profiles of the parts and compares the total
-# with COVERAGE_THRESHOLD.
+# The simdmatrix tag adds the tests that compare the SIMD assembly with the
+# scalar code.
+test-cover/simdmatrix:
+	go test -count=1 $(COVER_FLAGS) -coverprofile=coverage.simdmatrix.out -tags simdmatrix ./internal/codegen/helpers
+
+# test-cover/total merges the profiles and compares the total with
+# COVERAGE_THRESHOLD.
 test-cover/total:
-	@awk 'NR == 1 || FNR > 1' $(COVER_PARTS:%=coverage.%.out) > coverage.out
+	@awk 'NR == 1 || FNR > 1' coverage.*.out > coverage.out
 	@go tool cover -func=coverage.out | tail -1
 	@total=$$(go tool cover -func=coverage.out | awk '/^total:/ {print $$3}' | tr -d '%'); \
 	awk -v t="$$total" -v th="$(COVERAGE_THRESHOLD)" 'BEGIN { \
@@ -132,4 +142,4 @@ install/wat2wasm:
 if_sudo = $$(command -v sudo >/dev/null 2>&1 && echo sudo || true)
 
 clean:
-	rm -rf $(BIN) coverage.out $(COVER_PARTS:%=coverage.%.out) dist
+	rm -rf $(BIN) coverage.out coverage.*.out dist

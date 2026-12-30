@@ -27,14 +27,25 @@ jobs:
       - name: Vet
         run: make vet
 
-  # The parts of the suite, COVER_PARTS in the Makefile. The coverage job
+      - name: Test the SIMD assembly against the scalar code
+        run: make test-cover/simdmatrix
+
+      - name: Upload the coverage profile
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-simdmatrix
+          path: coverage.simdmatrix.out
+          if-no-files-found: error
+
+  # The tests are dealt out to the jobs of the matrix, so many that each
+  # takes less than 5 minutes. To add one, add its number. The coverage job
   # merges their profiles.
   test:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        part: [transpile, codegen, others, simdmatrix]
+        share: [0, 1, 2, 3, 4, 5]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -50,16 +61,17 @@ jobs:
         run: make install/wat2wasm
 
       - name: Test with coverage
-        run: make coverage.${{ matrix.part }}.out
+        run: make test-cover/share SHARE=${{ matrix.share }} SHARES=${{ strategy.job-total }}
 
       - name: Upload the coverage profile
         uses: actions/upload-artifact@v4
         with:
-          name: coverage-${{ matrix.part }}
-          path: coverage.${{ matrix.part }}.out
+          name: coverage-${{ matrix.share }}
+          path: coverage.${{ matrix.share }}.out
+          if-no-files-found: error
 
   coverage:
-    needs: test
+    needs: [build, test]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -91,6 +103,10 @@ jobs:
   # run on the spliced targets.
   test-amd64-v2:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [0, 1]
     env:
       GOAMD64: v2
     steps:
@@ -106,10 +122,14 @@ jobs:
         run: make install/wat2wasm
 
       - name: Test programs built at GOAMD64=v2
-        run: go test -count=1 ./transpile/... ./internal/gcasm/...
+        run: make test/share SHARE=${{ matrix.share }} SHARES=${{ strategy.job-total }} TEST_PACKAGES="./transpile/... ./internal/gcasm/..."
 
   test-arm64:
     runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [0, 1]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -123,7 +143,7 @@ jobs:
         run: make install/wat2wasm
 
       - name: Test on arm64 hardware
-        run: go test -count=1 ./transpile/... ./internal/gcasm/...
+        run: make test/share SHARE=${{ matrix.share }} SHARES=${{ strategy.job-total }} TEST_PACKAGES="./transpile/... ./internal/gcasm/..."
 
   # A 32-bit host has no guarded reservation for linear memory, so its
   # memory64 accesses take the exact checks against memory.size, which no
