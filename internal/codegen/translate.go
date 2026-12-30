@@ -487,6 +487,15 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	}
 	t.callees = callees
 
+	// Each round of a cycle of tail calls would keep the frames of its
+	// functions, until the stack is used up.
+	tails := lower.TailCallGraph(m)
+	for _, cycle := range tarjanSCC(uint32(len(tails)), tails) {
+		if len(cycle) > 1 { // the least node is a function, see TailCallGraph
+			return Result{}, fmt.Errorf("fn%d: tail calls through other functions or a table back to the function are not supported", m.NumImportedFuncs+slices.Min(cycle))
+		}
+	}
+
 	// Widest exception-tag arity in the module: the operand-slot count the
 	// Module's exception state needs. Zero when the module declares no
 	// tags, which also switches the whole EH machinery off.

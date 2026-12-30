@@ -167,8 +167,8 @@ func buildCallGraph(mod *wasm.Module) ([][]uint32, error) {
 }
 
 // scanDirectCalls walks a function body and collects every operand of a
-// `call <idx>` instruction. Skips locals, types, and other LEB128 fields
-// via wasm.InstrReader.SkipImmediates.
+// `call <idx>` or `return_call <idx>` instruction. Skips locals, types, and
+// other LEB128 fields via wasm.InstrReader.SkipImmediates.
 func scanDirectCalls(body []byte, _ uint32) ([]uint32, error) {
 	r := wasm.NewInstrReader(body)
 	// Skip locals header.
@@ -190,7 +190,7 @@ func scanDirectCalls(body []byte, _ uint32) ([]uint32, error) {
 		if err != nil {
 			return nil, err
 		}
-		if op == wasm.OpCall {
+		if op == wasm.OpCall || op == wasm.OpReturnCall {
 			idx, err := r.ReadU32()
 			if err != nil {
 				return nil, err

@@ -81,15 +81,15 @@ func compile(t testing.TB, watPath string) []byte {
 }
 
 // wat2wasmFlags returns the flags that enable the features the fixtures
-// use (exception handling, threads, memory64) in the installed wat2wasm: a
-// version that enables a feature by default lists --disable-X instead of
-// --enable-X, and is given nothing for it.
+// use (exception handling, threads, memory64, tail calls) in the installed
+// wat2wasm: a version that enables a feature by default lists --disable-X
+// instead of --enable-X, and is given nothing for it.
 var wat2wasmFlags = sync.OnceValues(func() ([]string, error) {
 	help, err := exec.Command("wat2wasm", "--help").Output()
 	if err != nil {
 		return nil, fmt.Errorf("wat2wasm --help: %w", err)
 	}
-	return flagsOf(help, "--enable-exceptions", "--enable-threads", "--enable-memory64"), nil
+	return flagsOf(help, "--enable-exceptions", "--enable-threads", "--enable-memory64", "--enable-tail-call"), nil
 })
 
 // flagsOf returns those of flags that the help text of a command lists.

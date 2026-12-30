@@ -78,6 +78,8 @@ type fnInlineInfo struct {
 	// (whose edge would need the CALLER's locals) out of the frame.
 	innerCalls  []uint32
 	hasIndirect bool
+	tailCalls   []uint32 // the callee of each `return_call`
+	tailTypes   []uint32 // the type of each `return_call_indirect`
 }
 
 type inlineAnalysis struct {
@@ -155,11 +157,14 @@ func scanBodyForInline(body []byte, a *inlineAnalysis, info *fnInlineInfo) error
 			return err
 		}
 		switch op {
-		case wasm.OpCall:
+		case wasm.OpCall, wasm.OpReturnCall:
 			info.leaf = false
 			callee, err := r.ReadU32()
 			if err != nil {
 				return err
+			}
+			if op == wasm.OpReturnCall {
+				info.tailCalls = append(info.tailCalls, callee)
 			}
 			if ci, ok := a.fns[callee]; ok {
 				ci.sites++
@@ -174,11 +179,18 @@ func scanBodyForInline(body []byte, a *inlineAnalysis, info *fnInlineInfo) error
 			if !seen {
 				info.innerCalls = append(info.innerCalls, callee)
 			}
-		case wasm.OpCallIndirect:
+		case wasm.OpCallIndirect, wasm.OpReturnCallIndirect:
 			info.leaf = false
 			info.hasIndirect = true
-			if err := r.SkipImmediates(op); err != nil {
+			typeIdx, err := r.ReadU32()
+			if err != nil {
 				return err
+			}
+			if _, err := r.ReadU32(); err != nil { // table index
+				return err
+			}
+			if op == wasm.OpReturnCallIndirect {
+				info.tailTypes = append(info.tailTypes, typeIdx)
 			}
 		case wasm.OpTry:
 			info.hasTry = true

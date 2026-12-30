@@ -101,6 +101,9 @@ func LowerFunction(mod *wasm.Module, funcIdx uint32, name string, throwSet *Thro
 		}
 	}
 
+	if slices.Contains(ls.inlineInfo.fns[funcIdx].tailCalls, funcIdx) {
+		ls.openSelfLoop()
+	}
 	if err := ls.lowerBody(r); err != nil {
 		return nil, err
 	}
@@ -188,6 +191,10 @@ type lowerState struct {
 	inlineFrames []inlineFrame
 	inlinedBytes int
 	callerIdx    uint32 // absolute funcIdx of the function being lowered
+
+	// selfLoop is the block that a tail call of the function to itself
+	// branches to (see openSelfLoop). Nil when the function makes none.
+	selfLoop *ssa.Block
 }
 
 // ctrlFrame is one entry on the wasm control stack.
@@ -519,6 +526,10 @@ func (ls *lowerState) handleOp(op byte, r *wasm.InstrReader) error {
 		return ls.handleCall(r)
 	case op == wasm.OpCallIndirect:
 		return ls.handleCallIndirect(r)
+	case op == wasm.OpReturnCall:
+		return ls.handleReturnCall(r)
+	case op == wasm.OpReturnCallIndirect:
+		return ls.handleReturnCallIndirect(r)
 	case op == wasm.OpGlobalGet:
 		idx, err := r.ReadU32()
 		if err != nil {
@@ -1667,6 +1678,20 @@ func (ls *lowerState) handleCall(r *wasm.InstrReader) error {
 	if err != nil {
 		return err
 	}
+	if err := ls.call(funcIdx); err != nil {
+		return err
+	}
+	// A callee that can leave an exception pending needs the check-and-
+	// branch right here, before the result is consumed: on the exception
+	// path the result is undefined. Host imports never raise.
+	if funcIdx >= ls.mod.NumImportedFuncs && ls.mayThrowCall(funcIdx) {
+		ls.emitExcCheck()
+	}
+	return nil
+}
+
+// call lowers the call of funcIdx, which may leave an exception pending.
+func (ls *lowerState) call(funcIdx uint32) error {
 	ft := ls.mod.FuncTypeOf(funcIdx)
 	// Small leaf callees are spliced in instead of called (see
 	// inline.go): the call — and on gcasm its ABI0 marshalling and any
@@ -1682,21 +1707,11 @@ func (ls *lowerState) handleCall(r *wasm.InstrReader) error {
 	args := append([]*ssa.Value(nil), ls.stack[argStart:]...)
 	ls.stack = ls.stack[:argStart]
 
-	isImport := funcIdx < ls.mod.NumImportedFuncs
 	op := ssa.OpCallDirect
-	if isImport {
+	if funcIdx < ls.mod.NumImportedFuncs {
 		op = ssa.OpCallImport
 	}
-	if err := ls.pushCall(op, funcIdx, args, ft.Results); err != nil {
-		return err
-	}
-	// A callee that can leave an exception pending needs the check-and-
-	// branch right here, before the result is consumed: on the exception
-	// path the result is undefined. Host imports never raise.
-	if !isImport && ls.mayThrowCall(funcIdx) {
-		ls.emitExcCheck()
-	}
-	return nil
+	return ls.pushCall(op, funcIdx, args, ft.Results)
 }
 
 // pushCall adds the call op of the function or type idx, and pushes its
@@ -1751,35 +1766,41 @@ func maxTagArity(m *wasm.Module) int {
 // last stack value is the table index; the values below it are the
 // call's parameters.
 func (ls *lowerState) handleCallIndirect(r *wasm.InstrReader) error {
-	typeIdx, err := r.ReadU32()
+	typeIdx, err := ls.callIndirect(r)
 	if err != nil {
-		return err
-	}
-	tableIdx, err := r.ReadU32()
-	if err != nil {
-		return err
-	}
-	_ = tableIdx
-	ft := ls.mod.Types[typeIdx]
-	if len(ls.stack) < 1+len(ft.Params) {
-		return fmt.Errorf("call_indirect: stack underflow")
-	}
-	tableArg, err := ls.pop()
-	if err != nil {
-		return err
-	}
-	argStart := len(ls.stack) - len(ft.Params)
-	args := []*ssa.Value{tableArg}
-	args = append(args, ls.stack[argStart:]...)
-	ls.stack = ls.stack[:argStart]
-
-	if err := ls.pushCall(ssa.OpCallIndirect, typeIdx, args, ft.Results); err != nil {
 		return err
 	}
 	if ls.mayThrowIndirect(typeIdx) {
 		ls.emitExcCheck()
 	}
 	return nil
+}
+
+// callIndirect lowers a call through a table, which may leave an exception
+// pending, and returns the type of the callee.
+func (ls *lowerState) callIndirect(r *wasm.InstrReader) (uint32, error) {
+	typeIdx, err := r.ReadU32()
+	if err != nil {
+		return 0, err
+	}
+	tableIdx, err := r.ReadU32()
+	if err != nil {
+		return 0, err
+	}
+	_ = tableIdx
+	ft := ls.mod.Types[typeIdx]
+	if len(ls.stack) < 1+len(ft.Params) {
+		return 0, fmt.Errorf("call_indirect: stack underflow")
+	}
+	tableArg, err := ls.pop()
+	if err != nil {
+		return 0, err
+	}
+	argStart := len(ls.stack) - len(ft.Params)
+	args := []*ssa.Value{tableArg}
+	args = append(args, ls.stack[argStart:]...)
+	ls.stack = ls.stack[:argStart]
+	return typeIdx, ls.pushCall(ssa.OpCallIndirect, typeIdx, args, ft.Results)
 }
 
 // globalType returns the SSA type of global index idx, or TypeInvalid
@@ -1816,8 +1837,14 @@ func (ls *lowerState) appendLoopBackArgs(loop *ctrlFrame) {
 		args = append(args, ls.locals...)
 	}
 	args = append(args, ls.stack[len(ls.stack)-len(loop.entryParams):]...)
+	appendPhiArgs(loop.target, args)
+}
+
+// appendPhiArgs extends the first phis of a loop header by the values that
+// one more edge brings.
+func appendPhiArgs(header *ssa.Block, args []*ssa.Value) {
 	for i, v := range args {
-		phi := loop.target.Values[i]
+		phi := header.Values[i]
 		phi.Args = append(phi.Args, v)
 	}
 }
