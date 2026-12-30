@@ -28,6 +28,7 @@ import (
 // functions themselves (on arm64 with the runtime's LSE feature test); the
 // codegen fixture test covers only the pure output.
 func TestGcasmAtomicRmw(t *testing.T) {
+	t.Parallel()
 	bin := testfixture.Wasm(t, "cg_atomics_rmw.wasm")
 	args := []uint64{1, 0xffffffffffffffff, 0x8000000000000001, 0x123456789}
 	exports := []string{"add", "sub", "and", "or", "xor", "xchg", "cmpxchg"}

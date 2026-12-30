@@ -65,6 +65,7 @@ func mapped(addr uintptr) bool {
 // module's limit alone would let those accesses through. An empty memory
 // handed in cannot grow. Both backends.
 func TestMem64InstanceLimit(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" || !strings.HasSuffix(runtime.GOARCH, "64") {
 		t.Skip("guarded reservations need a 64-bit linux or darwin host")
 	}
@@ -149,6 +150,7 @@ func main() {
 // much plus the guard; and 0, NewWithWASI's, whose instance has the
 // module's limit.
 func TestMem64InstanceLimitFromReserve(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" || !strings.HasSuffix(runtime.GOARCH, "64") {
 		t.Skip("guarded reservations need a 64-bit linux or darwin host")
 	}
@@ -212,6 +214,7 @@ func main() {
 // Options.Memory64InstanceLimit: the runtime copies it into a reservation
 // of that limit plus the guard, and no access gets past that reservation.
 func TestMem64InstanceLimitOfALongerMemory(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" || !strings.HasSuffix(runtime.GOARCH, "64") {
 		t.Skip("guarded reservations need a 64-bit linux or darwin host")
 	}
@@ -283,6 +286,7 @@ func main() {
 // of that limit plus the guard, so no access reaches past what it
 // reserved.
 func TestMem64InstanceLimitOfAForkChild(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" || !strings.HasSuffix(runtime.GOARCH, "64") {
 		t.Skip("guarded reservations need a 64-bit linux or darwin host")
 	}

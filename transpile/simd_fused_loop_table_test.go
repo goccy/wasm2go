@@ -17,6 +17,7 @@ import (
 // block k with u16 index k+1, table[k+1] = k+1, q = (1,2,3,4) and
 // f32(s) = 2: lane j is 2*(j+1)*(1+2+...+20) = 420*(j+1).
 func TestSimdFusedLoopReadsTheTable(t *testing.T) {
+	t.Parallel()
 	bin := testfixture.Wasm(t, "simd_fused_loop_table.wasm")
 	const mainSrc = `package main
 

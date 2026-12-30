@@ -38,11 +38,10 @@ func Wasm(t testing.TB, name string) []byte {
 	}
 
 	cacheMu.Lock()
+	defer cacheMu.Unlock()
 	if data, ok := cache[base]; ok {
-		cacheMu.Unlock()
 		return data
 	}
-	cacheMu.Unlock()
 
 	root := repoRoot()
 	watPath := filepath.Join(root, "testdata", base+".wat")
@@ -61,13 +60,8 @@ func Wasm(t testing.TB, name string) []byte {
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("testfixture: wat2wasm %s: %v\n%s", base, err, stderr.String())
 	}
-	data := stdout.Bytes()
-
-	cacheMu.Lock()
-	cache[base] = data
-	cacheMu.Unlock()
-
-	return data
+	cache[base] = stdout.Bytes()
+	return cache[base]
 }
 
 // wat2wasmFlags returns the flags that enable the features the fixtures

@@ -13,6 +13,7 @@ import (
 // pages, memory.grow reaches it and no further, the last byte below it is
 // the guest's and the first byte at it traps. Both backends.
 func TestMem64LimitFromOptions(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		opts transpile.Options

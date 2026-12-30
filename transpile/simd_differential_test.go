@@ -28,6 +28,7 @@ import (
 )
 
 func TestGcasmSimdDifferential(t *testing.T) {
+	t.Parallel()
 	bin := testfixture.Wasm(t, "cg_simd.wasm")
 
 	build := func(t *testing.T, pure bool) string {
