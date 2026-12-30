@@ -2,6 +2,7 @@ package wasm_test
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"math"
 	"slices"
@@ -451,6 +452,17 @@ func TestFuncTypeOfLocalOnly(t *testing.T) {
 		ft := m.FuncTypeOf(i)
 		if len(ft.Params) == 0 && len(ft.Results) == 0 {
 			t.Logf("FuncTypeOf(%d) = %+v (ok, some funcs have no params/results)", i, ft)
+		}
+	}
+}
+
+func TestUsableTable(t *testing.T) {
+	m := &wasm.Module{NumImportedTables: 1, Tables: make([]wasm.TableType, 2)}
+	for idx, want := range []string{
+		"table 0 is imported, which is not supported", "<nil>", "<nil>", "the module has no table 3",
+	} {
+		if got := fmt.Sprint(m.UsableTable(uint32(idx))); got != want {
+			t.Errorf("table %d: got %s, want %s", idx, got, want)
 		}
 	}
 }

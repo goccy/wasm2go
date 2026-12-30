@@ -124,8 +124,8 @@ const (
 	// OpCallDirect: Aux = callee name (string). args = [m, params..., mem].
 	// Result type is the callee's result (TypeTuple if >1 result).
 	OpCallDirect
-	// OpCallIndirect: args = [m, table-index, params..., mem]. Aux = the
-	// expected wasm type index for runtime check.
+	// OpCallIndirect: args = [index of the element, params...]. AuxInt = the
+	// indexes of the table and of the type of the callee (see PackIndexes).
 	OpCallIndirect
 	// OpCallImport: AuxInt = the callee's function index, which counts the
 	// function imports only. args = [m, params..., mem].
