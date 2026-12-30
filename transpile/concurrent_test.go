@@ -12,9 +12,11 @@ import (
 
 // TestConcurrentTranslations: a program can translate several modules at the
 // same time. `make test-race` runs this test, by its name, with the race
-// detector, which finds the variables that two of the translations use
-// without a lock. They start together, and some modules become one package
-// and some several.
+// detector, which can report a variable that two of the translations use
+// without a lock, but does not in every run. All translations start together,
+// and each module is translated twice, so that code that only one module
+// reaches runs in two goroutines too. Some modules become one package and some
+// several.
 func TestConcurrentTranslations(t *testing.T) {
 	defer transpile.SetMultiPackageThreshold(256)()
 	var wg sync.WaitGroup
@@ -34,12 +36,14 @@ func TestConcurrentTranslations(t *testing.T) {
 	} {
 		bin := testfixture.Wasm(t, fixture)
 		opts.Package, opts.OutputImportPath = "pkg", "example.com/pkg"
-		wg.Go(func() {
-			<-start
-			if _, err := transpile.Transpile(bytes.NewReader(bin), io.Discard, opts); err != nil {
-				t.Errorf("%s: %v", fixture, err)
-			}
-		})
+		for range 2 {
+			wg.Go(func() {
+				<-start
+				if _, err := transpile.Transpile(bytes.NewReader(bin), io.Discard, opts); err != nil {
+					t.Errorf("%s: %v", fixture, err)
+				}
+			})
+		}
 	}
 	close(start)
 	wg.Wait()
