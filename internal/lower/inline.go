@@ -83,7 +83,8 @@ type fnInlineInfo struct {
 }
 
 type inlineAnalysis struct {
-	fns map[uint32]*fnInlineInfo
+	fns   map[uint32]*fnInlineInfo
+	tails TailCalls
 }
 
 // inlineAnalysisCache maps *wasm.Module → *inlineAnalysis. LowerFunction
@@ -139,6 +140,7 @@ func analyzeModuleForInline(mod *wasm.Module) *inlineAnalysis {
 			info.leaf = false
 		}
 	}
+	a.tails = newTailCalls(mod, a.fns)
 	actual, _ := inlineAnalysisCache.LoadOrStore(mod, a)
 	return actual.(*inlineAnalysis)
 }

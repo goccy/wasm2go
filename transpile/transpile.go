@@ -30,6 +30,7 @@ import (
 	"github.com/goccy/wasm2go/internal/asmgen"
 	"github.com/goccy/wasm2go/internal/codegen"
 	"github.com/goccy/wasm2go/internal/gcasm"
+	"github.com/goccy/wasm2go/internal/lower"
 	"github.com/goccy/wasm2go/internal/wasm"
 )
 
@@ -150,6 +151,16 @@ func Translate(w io.Writer, m *Module, opts Options) (Result, error) {
 			Pending: res.DirectAsmExc.Pending,
 			Tag:     res.DirectAsmExc.Tag,
 			Vals:    res.DirectAsmExc.Vals,
+		}
+	}
+	if ovr != nil {
+		// A function that the loop of the recorded tail calls may call starts
+		// with what the translator put there (see codegen's tailPrologue).
+		reached := lower.TailCallsOf(m).Reached
+		for _, o := range ovr.Functions {
+			if reached[o.FuncIdx-m.NumImportedFuncs] {
+				res.GoBodies[o.FuncIdx] = true
+			}
 		}
 	}
 	gcasmFiles, gstats, err := gcasm.Build(m, mainBuf.Bytes(), treeIn, opts.OutputImportPath, res.FusedSimd, res.FusedLoops, res.Outlined, synthSigs, gcasm.Config{

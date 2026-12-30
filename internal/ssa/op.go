@@ -130,6 +130,11 @@ const (
 	// OpCallImport: AuxInt = the callee's function index, which counts the
 	// function imports only. args = [m, params..., mem].
 	OpCallImport
+	// OpTailCall records a tail call for the caller to make once the
+	// function has returned, which it does next. AuxInt = the node of the
+	// graph of tail calls that the call leads to (see lower.TailCalls).
+	// args = [params..., table-index for a call through a table].
+	OpTailCall
 
 	// --- Multi-result demultiplex ---
 	// OpSelect projects element i of a tuple. AuxInt = i.
@@ -330,6 +335,7 @@ var opNames = [...]string{
 	OpCallDirect:   "OpCallDirect",
 	OpCallIndirect: "OpCallIndirect",
 	OpCallImport:   "OpCallImport",
+	OpTailCall:     "OpTailCall",
 
 	OpSelect:      "OpSelect",
 	OpUnreachable: "OpUnreachable",
@@ -420,7 +426,7 @@ func (op Op) HasSideEffect() bool {
 	case OpStore8, OpStore16, OpStore32, OpStore64, OpStoreF32, OpStoreF64,
 		OpGlobalSet,
 		OpLocalSet, // writes a mutable local var (EH mutable-locals mode)
-		OpCallDirect, OpCallIndirect, OpCallImport,
+		OpCallDirect, OpCallIndirect, OpCallImport, OpTailCall,
 		OpHelperCall,                       // may trap (div, rem, non-saturating trunc-to-int)
 		OpAtomicCall,                       // synchronizes with other agents; never removable
 		OpSimdMemCall,                      // v128 loads/stores: keep statement order, may trap OOB

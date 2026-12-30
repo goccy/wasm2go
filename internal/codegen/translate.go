@@ -300,7 +300,8 @@ type Result struct {
 	// function.
 	OutlinedSigs map[string]OutlinedSig
 	// GoBodies has the indexes of the functions that call one with several
-	// results: the asm bundle keeps their Go bodies on every GOARCH.
+	// results, and of those in a cycle of tail calls: the asm bundle keeps
+	// their Go bodies on every GOARCH.
 	GoBodies map[uint32]bool
 	// DirectAsmSSA maps function names listed in Options.DirectAsmFuncs
 	// to their retained finalized SSA, for the asm bundle to emit via
@@ -493,15 +494,6 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	}
 	t.callees = callees
 
-	// Each round of a cycle of tail calls would keep the frames of its
-	// functions, until the stack is used up.
-	tails := lower.TailCallGraph(m)
-	for _, cycle := range tarjanSCC(uint32(len(tails)), tails) {
-		if len(cycle) > 1 { // the least node is a function, see TailCallGraph
-			return Result{}, fmt.Errorf("fn%d: tail calls through other functions or a table back to the function are not supported", m.NumImportedFuncs+slices.Min(cycle))
-		}
-	}
-
 	// Widest exception-tag arity in the module: the operand-slot count the
 	// Module's exception state needs. Zero when the module declares no
 	// tags, which also switches the whole EH machinery off.
@@ -631,6 +623,7 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 		return Result{}, err
 	}
 	out.Decls = append(out.Decls, bodyDecls...)
+	out.Decls = append(out.Decls, t.emitTailLoops()...)
 
 	// Package-level constant table for large memory offsets.
 	// Single-package mode uses currentChunk == 0 (its zero value); the
@@ -1406,7 +1399,11 @@ func (t *translator) funcRef(funcIdx uint32) ast.Expr {
 		if len(ft.Results) > 0 {
 			stmt = &ast.ReturnStmt{Results: []ast.Expr{call}}
 		}
-		return &ast.FuncLit{Type: t.funcSignature(ft, true), Body: &ast.BlockStmt{List: []ast.Stmt{stmt}}}
+		body := []ast.Stmt{stmt}
+		if t.tailNodes() != nil {
+			body = []ast.Stmt{t.setTailCall(0), stmt} // see tailPrologue
+		}
+		return &ast.FuncLit{Type: t.funcSignature(ft, true), Body: &ast.BlockStmt{List: body}}
 	}
 	if !t.multiPackage || t.plan == nil {
 		return newID(t.funcName(funcIdx))
@@ -1693,6 +1690,9 @@ func (t *translator) emitNamedSymbolForwards(callerChunk int) []ast.Decl {
 	for _, name := range symKeys {
 		sym := symForwards[name]
 		linknameTarget := fmt.Sprintf("%s/p%d.%s", t.opts.OutputImportPath, sym.targetChunk, name)
+		if sym.targetChunk == chunkMain {
+			linknameTarget = t.opts.OutputImportPath + "." + name
+		}
 		decls = append(decls, &ast.FuncDecl{
 			Doc: &ast.CommentGroup{List: []*ast.Comment{
 				{Text: fmt.Sprintf("//go:linkname %s %s", name, linknameTarget)},
@@ -1985,6 +1985,8 @@ func (t *translator) emitModuleStruct() ast.Decl {
 			Type:  goTypeOf(g.Type.Type),
 		})
 	}
+
+	fields = append(fields, t.tailFields()...)
 
 	for _, mod := range t.importedModules {
 		fields = append(fields, &ast.Field{
@@ -3433,6 +3435,7 @@ func (t *translator) emitOneDefinedFunction(funcIdx uint32) ([]ast.Decl, error) 
 		Type: t.funcSignature(ft, true /*withModuleParam*/),
 		Body: body,
 	}
+	body.List = append(t.tailPrologue(funcIdx), body.List...)
 	if t.goBodies[funcIdx] && !t.opts.PureOnly {
 		// gc must not copy the call that needs a Go body into a function
 		// that the asm bundle transforms.
@@ -3631,7 +3634,12 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32, fn wasm.Function) (*ast.B
 			t.goBodies[funcIdx] = true
 		}
 	}
-	t.retainDirectAsm(ssaFn, t.mod.Types[fn.TypeIdx])
+	if lower.TailCallsOf(t.mod).Cycle[funcIdx-t.mod.NumImportedFuncs] != 0 {
+		t.goBodies[funcIdx] = true // it calls the loop of the recorded calls
+	}
+	if !t.tailReached(funcIdx) { // direct asm has no tailPrologue
+		t.retainDirectAsm(ssaFn, t.mod.Types[fn.TypeIdx])
+	}
 	body, err := newSSAEmitter(t).emitFuncBody(ssaFn)
 	if err != nil {
 		return nil, fmt.Errorf("%w: emit: %w", lower.ErrSSAUnsupported, err)

@@ -1301,6 +1301,16 @@ func (em *ssaEmitter) emitSideEffectStmt(v *ssa.Value, emit func(*ssa.Value) (as
 			return &ast.AssignStmt{Tok: token.ASSIGN, Lhs: em.tupleVars(v), Rhs: []ast.Expr{expr}}, nil
 		}
 		return &ast.ExprStmt{X: expr}, nil
+	case ssa.OpTailCall:
+		var args []ast.Expr
+		for _, a := range v.Args {
+			arg, err := emit(a)
+			if err != nil {
+				return nil, err
+			}
+			args = append(args, arg)
+		}
+		return &ast.BlockStmt{List: em.recordTailCall(uint32(v.AuxInt), v.Args, args)}, nil
 	case ssa.OpUnreachable:
 		// Same out-of-line trap shape as BlockUnreachable above.
 		return &ast.ExprStmt{X: &ast.CallExpr{

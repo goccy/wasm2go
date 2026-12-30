@@ -144,7 +144,7 @@ func stepBlocksOf(f *ssa.Func) map[ssa.BlockID]bool {
 // host function.
 func isGuestCall(v *ssa.Value) bool {
 	switch v.Op {
-	case ssa.OpCallDirect, ssa.OpCallIndirect, ssa.OpCallImport:
+	case ssa.OpCallDirect, ssa.OpCallIndirect, ssa.OpCallImport, ssa.OpTailCall:
 		return true
 	}
 	return false

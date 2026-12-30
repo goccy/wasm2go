@@ -138,6 +138,7 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 	mainDecls := []ast.Decl{}
 	mainDecls = append(mainDecls, t.emitNewFuncs()...)
 	mainDecls = append(mainDecls, t.elemInitChunks...)
+	mainDecls = append(mainDecls, t.emitTailLoops()...)
 	exports, exportDecls, err := t.emitExportWrappers()
 	if err != nil {
 		return Result{}, err
@@ -414,11 +415,12 @@ func (t *translator) formatAliasFile(pkgName string, buildTag string, forwards [
 //
 //	pN/alias.go        ← asmhost.AsmConstraint of amd64 and of arm64
 //	                     wrapper pair (`_xFnN` linkname + `FnN`
-//	                     Go body) + named-symbol bare aliases
+//	                     Go body)
 //	pN/alias_pure.go   ← asmhost.GoConstraint
-//	                     wasm-fn bare aliases + named-symbol bare
-//	                     aliases (the named symbols also satisfy
-//	                     pure-Go fallback callers in pN_pure.go)
+//	                     wasm-fn bare aliases
+//	pN/alias_named.go  ← no constraint
+//	                     named-symbol bare aliases, for the functions
+//	                     with Go bodies of every build
 //
 // For callerChunk == chunkMain (main file) there is no asm caller, so only
 // one file is emitted with no build tag — the bare aliases work for
@@ -458,10 +460,7 @@ func (t *translator) emitChunkAliasFiles(pkgName string, callerChunk int, dir st
 	if asmgen.Plan9AsmPathSafe(t.opts.OutputImportPath) {
 		asmKind = linknameForwardDeclOnly
 	}
-	asmForwards := t.emitWasmFnForwards(callerChunk, asmKind)
-	asmDecls := append([]ast.Decl{}, asmForwards...)
-	asmDecls = append(asmDecls, named...)
-	asmFile, err := t.formatAliasFile(pkgName, asmhost.AsmConstraint(t.mod, "amd64")+" || "+asmhost.AsmConstraint(t.mod, "arm64"), asmDecls)
+	asmFile, err := t.formatAliasFile(pkgName, asmhost.AsmConstraint(t.mod, "amd64")+" || "+asmhost.AsmConstraint(t.mod, "arm64"), t.emitWasmFnForwards(callerChunk, asmKind))
 	if err != nil {
 		return nil, err
 	}
@@ -469,15 +468,20 @@ func (t *translator) emitChunkAliasFiles(pkgName string, callerChunk int, dir st
 		files[path.Join(dir, "alias.go")] = asmFile
 	}
 
-	bareWasm := t.emitWasmFnForwards(callerChunk, linknameForwardBare)
-	pureDecls := append([]ast.Decl{}, bareWasm...)
-	pureDecls = append(pureDecls, named...)
-	pureFile, err := t.formatAliasFile(pkgName, asmhost.GoConstraint(t.mod), pureDecls)
+	pureFile, err := t.formatAliasFile(pkgName, asmhost.GoConstraint(t.mod), t.emitWasmFnForwards(callerChunk, linknameForwardBare))
 	if err != nil {
 		return nil, err
 	}
 	if pureFile != nil {
 		files[path.Join(dir, "alias_pure.go")] = pureFile
+	}
+
+	namedFile, err := t.formatAliasFile(pkgName, "", named)
+	if err != nil {
+		return nil, err
+	}
+	if namedFile != nil {
+		files[path.Join(dir, "alias_named.go")] = namedFile
 	}
 	return files, nil
 }
