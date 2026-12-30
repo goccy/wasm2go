@@ -3,6 +3,7 @@ package transpile_test
 import (
 	"testing"
 
+	"github.com/goccy/wasm2go/internal/testfixture"
 	"github.com/goccy/wasm2go/transpile"
 )
 
@@ -40,6 +41,30 @@ func main() {
 			}
 		})
 	}
+}
+
+// A module that calls WASI and has no memory runs: a call that takes a
+// pointer fails with EFAULT.
+func TestWASIWithoutMemory(t *testing.T) {
+	bin := testfixture.Wasm(t, "wasi_without_memory")
+	const mainSrc = `package main
+
+import (
+	"fmt"
+
+	"prog/pkg"
+)
+
+func main() {
+	m := pkg.New()
+	fmt.Println($CALL{Run}())
+}
+`
+	multi, _ := writeProgram(t, bin, transpile.Options{}, true, mainSrc)
+	t.Parallel() // now: the size of a package is a setting of the process
+	single, _ := writeProgram(t, bin, transpile.Options{}, false, mainSrc)
+	requireOutput(t, multi, "126\n")
+	requireOutput(t, single, "126\n")
 }
 
 // An imported function that is exported, sits in an element segment or is
