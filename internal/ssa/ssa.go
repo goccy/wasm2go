@@ -277,7 +277,11 @@ func (v *Value) Indexes() (hi, lo uint32) {
 // NeedsGoBody reports whether a function with v keeps its Go body: assembly has
 // no call with several results, no references and no call with a slice.
 func (v *Value) NeedsGoBody() bool {
-	return v.Type == TypeTuple || v.Type == TypeRef || v.Op == OpTableCopy
+	switch v.Op {
+	case OpTableCopy, OpTableInit, OpElemDrop:
+		return true
+	}
+	return v.Type == TypeTuple || v.Type == TypeRef
 }
 
 // String produces a short "v3 = OpAdd32 v1 v2" rendering.

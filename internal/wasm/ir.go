@@ -159,8 +159,12 @@ type Global struct {
 
 // InitFunc returns the index of the function that g refers to initially, if it
 // refers to one.
-func (g Global) InitFunc() (uint32, bool) {
-	r := NewInstrReader(g.Init)
+func (g Global) InitFunc() (uint32, bool) { return constFunc(g.Init) }
+
+// constFunc returns the index of the function that the constant expression expr
+// refers to, if it refers to one.
+func constFunc(expr []byte) (uint32, bool) {
+	r := NewInstrReader(expr)
 	if op, err := r.ReadByte(); err != nil || op != OpRefFunc {
 		return 0, false
 	}
@@ -177,14 +181,27 @@ type Function struct {
 	Body    []byte
 }
 
-// ElementSegment is a (subset of) wasm element segment. We currently model
-// active segments with a const-expr offset and a vec(funcidx) payload, the
-// shape emitted by clang/wasi-libc for indirect-call tables. Other flavors
-// panic at parse time.
+// ElementSegment is a wasm element segment. An active one is copied to a table
+// when the module is instantiated, and has no elements after that. A passive
+// one waits for table.init and elem.drop. A declarative one only names
+// functions for ref.func: it is a passive one without elements here.
 type ElementSegment struct {
-	TableIdx uint32
-	Offset   []byte // raw const-expr including terminating 0x0b
-	FuncIdxs []uint32
+	Passive  bool
+	TableIdx uint32   // of an active segment
+	Offset   []byte   // of an active segment: raw const-expr including terminating 0x0b
+	FuncIdxs []uint32 // the functions its elements refer to; NullElem for null
+}
+
+// NullElem stands for a null reference in ElementSegment.FuncIdxs.
+const NullElem = ^uint32(0)
+
+// ForInit returns the elements that table.init finds in the segment until
+// elem.drop, like FuncIdxs.
+func (s ElementSegment) ForInit() []uint32 {
+	if !s.Passive {
+		return nil
+	}
+	return s.FuncIdxs
 }
 
 // DataSegment is a (subset of) wasm data segment. Active segments only.

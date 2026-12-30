@@ -213,12 +213,12 @@ func scanBodyForInline(body []byte, a *inlineAnalysis, info *fnInlineInfo) error
 			}
 			a.refs = append(a.refs, fn)
 		case wasm.OpTableSet, wasm.OpPrefixFC:
-			// table.copy, table.grow and table.fill
+			// table.init, table.copy, table.grow and table.fill
 			sub, err := wasm.NewInstrReader(r.Src()[r.Pos():]).ReadU32()
 			if err != nil {
 				return err
 			}
-			if op == wasm.OpTableSet || sub == 14 || sub == 15 || sub == 17 {
+			if op == wasm.OpTableSet || sub == 12 || sub == 14 || sub == 15 || sub == 17 {
 				a.changesTables = true
 			}
 			if err := r.SkipImmediates(op); err != nil {

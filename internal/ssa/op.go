@@ -156,6 +156,8 @@ const (
 	OpTableGrow // args = [ref, n]. Result: the size before, or -1
 	OpTableFill // args = [index, ref, n]
 	OpTableCopy // AuxInt = PackIndexes(dst, src). args = [dst, src, n]
+	OpTableInit // AuxInt = PackIndexes(table, element segment). args = [dst, src, n]
+	OpElemDrop  // AuxInt = element segment
 
 	// --- Control auxiliary (rare) ---
 	OpUnreachable
@@ -366,6 +368,8 @@ var opNames = [...]string{
 	OpTableGrow:   "OpTableGrow",
 	OpTableFill:   "OpTableFill",
 	OpTableCopy:   "OpTableCopy",
+	OpTableInit:   "OpTableInit",
+	OpElemDrop:    "OpElemDrop",
 	OpUnreachable: "OpUnreachable",
 
 	OpHelperCall: "OpHelperCall",
@@ -427,7 +431,7 @@ func (op Op) UsesAuxInt() bool {
 		OpGlobalGet, OpGlobalSet,
 		OpLocalGet, OpLocalSet,
 		OpSelect, OpRefFunc,
-		OpTableGet, OpTableSet, OpTableSize, OpTableGrow, OpTableFill, OpTableCopy,
+		OpTableGet, OpTableSet, OpTableSize, OpTableGrow, OpTableFill, OpTableCopy, OpTableInit, OpElemDrop,
 		OpMemoryInit, OpDataDrop,
 		OpCatchArg, OpExcVal:
 		return true
@@ -463,7 +467,7 @@ func (op Op) HasSideEffect() bool {
 		OpUnreachable,
 		OpTableGet,  // may trap, and reads what the others and calls write
 		OpTableSize, // the same without the trap
-		OpTableSet, OpTableGrow, OpTableFill, OpTableCopy,
+		OpTableSet, OpTableGrow, OpTableFill, OpTableCopy, OpTableInit, OpElemDrop,
 		OpMemGrow, OpMemoryCopy, OpMemoryFill, OpMemoryInit, OpDataDrop:
 		return true
 	}

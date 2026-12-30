@@ -482,80 +482,101 @@ func parseElementSection(m *Module, r byteReader) error {
 	if n > maxVectorLen {
 		return fmt.Errorf("element section: count %d exceeds %d-element cap", n, maxVectorLen)
 	}
-	m.Elements = make([]ElementSegment, 0, n)
-	readFuncs := func(withKind bool) ([]uint32, error) {
-		if withKind {
-			if kind, err := r.ReadByte(); err != nil {
-				return nil, err
-			} else if kind != 0x00 {
-				return nil, fmt.Errorf("unsupported elemkind 0x%02x", kind)
-			}
-		}
-		cnt, err := readU32(r)
-		if err != nil {
-			return nil, err
-		}
-		if cnt > maxVectorLen {
-			return nil, fmt.Errorf("count %d exceeds %d-byte cap", cnt, maxVectorLen)
-		}
-		idxs := make([]uint32, cnt)
-		for j := range idxs {
-			if idxs[j], err = readU32(r); err != nil {
-				return nil, err
-			}
-		}
-		return idxs, nil
-	}
-	for i := uint32(0); i < n; i++ {
-		flag, err := readU32(r)
-		if err != nil {
-			return err
-		}
-		switch flag {
-		case 0x00:
-			// active, table 0, offset, vec(funcidx)
-			off, err := readConstExpr(m, r)
-			if err != nil {
-				return fmt.Errorf("element[%d] offset: %w", i, err)
-			}
-			idxs, err := readFuncs(false)
-			if err != nil {
-				return fmt.Errorf("element[%d]: %w", i, err)
-			}
-			m.Elements = append(m.Elements, ElementSegment{
-				TableIdx: 0,
-				Offset:   off,
-				FuncIdxs: idxs,
-			})
-		case 0x02:
-			// active, tableidx, offset, elemkind, vec(funcidx)
-			tIdx, err := readU32(r)
-			if err != nil {
-				return err
-			}
-			off, err := readConstExpr(m, r)
-			if err != nil {
-				return err
-			}
-			idxs, err := readFuncs(true)
-			if err != nil {
-				return fmt.Errorf("element[%d]: %w", i, err)
-			}
-			m.Elements = append(m.Elements, ElementSegment{
-				TableIdx: tIdx,
-				Offset:   off,
-				FuncIdxs: idxs,
-			})
-		case 0x03:
-			// declarative: it names functions for ref.func, and fills no table
-			if _, err := readFuncs(true); err != nil {
-				return fmt.Errorf("element[%d]: %w", i, err)
-			}
-		default:
-			return fmt.Errorf("element[%d]: unsupported flag 0x%02x", i, flag)
+	m.Elements = make([]ElementSegment, n)
+	for i := range m.Elements {
+		if m.Elements[i], err = readElementSegment(m, r); err != nil {
+			return fmt.Errorf("element[%d]: %w", i, err)
 		}
 	}
 	return nil
+}
+
+// readElementSegment reads an element segment. It starts with flags:
+//
+//	bit 0: the segment is not active, but passive or, with bit 1, declarative
+//	bit 1: an active segment names its table
+//	bit 2: the elements are constant expressions, not indexes of functions
+//
+// A segment with bit 0 or bit 1 says what its elements are.
+func readElementSegment(m *Module, r byteReader) (ElementSegment, error) {
+	var seg ElementSegment
+	flags, err := readU32(r)
+	if err != nil {
+		return seg, err
+	}
+	if flags > 7 {
+		return seg, fmt.Errorf("unsupported flags 0x%02x", flags)
+	}
+	exprs := flags&4 != 0
+	seg.Passive = flags&1 != 0
+	if flags&3 == 2 {
+		if seg.TableIdx, err = readU32(r); err != nil {
+			return seg, err
+		}
+	}
+	if !seg.Passive {
+		if seg.Offset, err = readConstExpr(m, r); err != nil {
+			return seg, fmt.Errorf("offset: %w", err)
+		}
+	}
+	if flags&3 != 0 {
+		kind, err := r.ReadByte()
+		if err != nil {
+			return seg, err
+		}
+		if t := ValType(kind); exprs && t != ValFuncref && t != ValExternref || !exprs && kind != 0 {
+			return seg, fmt.Errorf("unsupported kind of elements 0x%02x", kind)
+		}
+	}
+	n, err := readU32(r)
+	if err != nil {
+		return seg, err
+	}
+	if n > maxVectorLen {
+		return seg, fmt.Errorf("count %d exceeds %d-element cap", n, maxVectorLen)
+	}
+	seg.FuncIdxs = make([]uint32, n)
+	for i := range seg.FuncIdxs {
+		if seg.FuncIdxs[i], err = readElement(m, r, exprs); err != nil {
+			return seg, fmt.Errorf("[%d]: %w", i, err)
+		}
+	}
+	if flags&3 == 3 {
+		seg.FuncIdxs = nil
+	}
+	return seg, nil
+}
+
+// readElement reads an element, a constant expression if isExpr and the index of
+// a function if not. It returns the index of the function that the element
+// refers to, or NullElem.
+func readElement(m *Module, r byteReader, isExpr bool) (uint32, error) {
+	var fn uint32
+	var err error
+	if !isExpr {
+		if fn, err = readU32(r); err != nil {
+			return 0, err
+		}
+	} else {
+		expr, err := readConstExpr(m, r)
+		if err != nil {
+			return 0, err
+		}
+		var ok bool
+		if fn, ok = constFunc(expr); !ok {
+			switch expr[0] {
+			case OpRefNull:
+				return NullElem, nil
+			case OpGlobalGet: // of an imported global: readConstExpr replaces the others
+				return 0, fmt.Errorf("a reference of an imported global is not supported")
+			}
+			return 0, fmt.Errorf("opcode 0x%02x gives no reference", expr[0])
+		}
+	}
+	if int64(fn) >= int64(m.NumImportedFuncs)+int64(len(m.Functions)) {
+		return 0, fmt.Errorf("function %d is out of range", fn)
+	}
+	return fn, nil
 }
 
 func parseCodeSection(m *Module, raw []byte) error {
