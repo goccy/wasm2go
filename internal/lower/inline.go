@@ -349,7 +349,7 @@ func (ls *lowerState) lowerInlineCall(funcIdx uint32, ft wasm.FuncType) error {
 	ls.localTypes = types
 	ls.inlinedBytes += len(fn.Body)
 
-	if err := ls.lowerBodyUntil(r, baseCtrl); err != nil {
+	if err := ls.lowerBodyUntil(r, fn.Offset, baseCtrl); err != nil {
 		return fmt.Errorf("inline fn%d: %w", funcIdx, err)
 	}
 

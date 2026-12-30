@@ -37,13 +37,9 @@ func buildMem64Main(t *testing.T, fixture, mainSrc string, opts transpile.Option
 // buildMem64Bin is buildMem64Main with the module itself.
 func buildMem64Bin(t *testing.T, bin []byte, mainSrc string, opts transpile.Options) string {
 	t.Helper()
-	m, err := transpile.Parse(bytes.NewReader(bin))
-	if err != nil {
-		t.Fatal(err)
-	}
 	var buf bytes.Buffer
 	opts.Package, opts.OutputImportPath = "pkg", "m64test/pkg"
-	res, err := transpile.Translate(&buf, m, opts)
+	res, err := transpile.Transpile(bytes.NewReader(bin), &buf, opts)
 	if err != nil {
 		t.Fatalf("translate: %v", err)
 	}

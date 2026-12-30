@@ -579,6 +579,7 @@ func extractLoop(f *Func, c *outlineCand, gname string) (*Func, error) {
 	// Entry block with the parameter values, then a clone site for
 	// outside constants.
 	entry := g.NewBlock(BlockPlain)
+	entry.Offset = h.Offset
 	g.SetEntry(entry)
 	paramOf := map[ValueID]*Value{}
 	for i, v := range c.liveIns {
@@ -719,6 +720,7 @@ func extractLoop(f *Func, c *outlineCand, gname string) (*Func, error) {
 	callArgs := append([]*Value(nil), c.liveIns...)
 	call := f.newValue(OpCallDirect, resType, callArgs, callBlk, -1, gname)
 	callBlk.Values = append(callBlk.Values, call)
+	call.Offset = h.Offset
 	var outVal *Value // decoded live-out replacing outside uses
 	if twoExit {
 		c32 := f.newValue(OpConst64, TypeI64, nil, callBlk, 32, nil)

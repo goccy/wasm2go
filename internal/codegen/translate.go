@@ -189,6 +189,15 @@ type Options struct {
 	// gcasm ABI0 marshalling.
 	PureOnly bool
 
+	// DWARFLines gives the statements of the translated functions the line
+	// numbers of the source the wasm was compiled from, which its DWARF has:
+	// in the traces of a panic, in a profile and in a debugger. The module
+	// must have been read with ParseDWARF. It costs speed: it implies
+	// PureOnly, and no memory accesses and no SIMD instructions of several
+	// statements are merged, so SIMDUnroll, FuseLoops and F16Table have no
+	// effect.
+	DWARFLines bool
+
 	// OutlineMinValues enables outlining of large loops into their own
 	// functions and sets the minimum loop body size (in SSA values)
 	// worth extracting. 0 disables outlining. Modules whose hot
@@ -284,6 +293,12 @@ type Result struct {
 	// (unlike Sidecars). The WASI runtime uses this for the per-platform
 	// wasip1_native_*.go companions whose //go:build tags are load-bearing.
 	AuxFiles map[string][]byte
+	// Lines has, with Options.DWARFLines, the source line of each statement
+	// of the translated functions, in the order of PositionedStmts, by the
+	// function's name after the directory of its package (fn1, p0/Fn1). The
+	// files do not have them yet: the caller adds them once nothing changes
+	// the files any more.
+	Lines map[string][]SourceLine
 	// FusedLoops maps synthetic fused-LOOP helper names to their loop
 	// descriptors.
 	FusedLoops map[string]*simdfuse.Loop
@@ -394,6 +409,9 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	}
 	if opts.StepBudget && (len(opts.DirectAsmFuncs) > 0 || opts.FuseLoops) {
 		return Result{}, fmt.Errorf("wasm2go: StepBudget cannot be combined with DirectAsmFuncs or FuseLoops: their loops are emitted without the code that takes the steps")
+	}
+	if err := t.setUpLines(); err != nil {
+		return Result{}, err
 	}
 	if len(opts.DirectAsmFuncs) > 0 {
 		t.directAsmSet = make(map[string]bool, len(opts.DirectAsmFuncs))
@@ -721,6 +739,7 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	res.Outlined = t.outlinedByChunk
 	res.OutlinedSigs = t.outlinedSigs
 	res.GoBodies = t.goBodies
+	res.Lines = t.lines
 	res.DirectAsmSSA = t.directAsmSSA
 	if len(t.directAsmSSA) > 0 {
 		res.DirectAsmGlobals = t.moduleGlobalOffsets()
@@ -1001,6 +1020,14 @@ type translator struct {
 	mod  *wasm.Module
 	opts Options
 	fset *token.FileSet
+
+	// With Options.DWARFLines (see stmtlines.go), and nil without: the
+	// module's line numbers, those of the statements of each function
+	// (Result.Lines), and where in the code section the instruction is that
+	// a statement of the current function is for.
+	lineTable   lineTable
+	lines       map[string][]SourceLine
+	stmtOffsets map[ast.Stmt]uint32
 
 	// f16TablesOK caches per-base verification of module-resident
 	// f16->f32 tables (see hasIEEEF16TableAt / the gather rewrite).
@@ -3448,6 +3475,7 @@ func (t *translator) emitOneDefinedFunction(funcIdx uint32) ([]ast.Decl, error) 
 		return nil, fmt.Errorf("ssa: function %d (%s): %w", funcIdx, fnName, err)
 	}
 	out = append(out, outlined...)
+	t.recordLines(out)
 	return out, nil
 }
 
@@ -3509,7 +3537,7 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32, fn wasm.Function) (*ast.B
 	// structured emitter to the goto form, whose flattened statements
 	// defeat tree fusion — a net loss until the structurer accepts the
 	// shape.
-	if k := t.opts.SIMDUnroll; k >= 2 {
+	if k := t.opts.SIMDUnroll; k >= 2 && !t.accessesHaveLines() {
 		if k > 8 {
 			k = 8
 		}
@@ -3573,7 +3601,7 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32, fn wasm.Function) (*ast.B
 	// memoryGrow, but a module whose declared MINIMUM already exceeds
 	// the cap would start out past it, so such modules keep per-load
 	// checks.
-	if t.simdBoundsMemOK() && pass.CoalesceSimdBounds(ssaFn) {
+	if t.simdBoundsMemOK() && !t.accessesHaveLines() && pass.CoalesceSimdBounds(ssaFn) {
 		if t.mod.Memory64() {
 			t.useHelper("simd_m64_v128_load_rng")
 			t.useHelper("simd_m64_v128_load_nc")
@@ -3584,7 +3612,7 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32, fn wasm.Function) (*ast.B
 	}
 	// f16 table-gather idiom -> pure lane conversion (bit-exact only
 	// against a verified IEEE table; see pass.RecognizeF16Gather).
-	if pass.RecognizeF16Gather(ssaFn, t.f16TableOK) {
+	if !t.accessesHaveLines() && pass.RecognizeF16Gather(ssaFn, t.f16TableOK) {
 		pass.DCE(ssaFn)
 	}
 	// f16 store-side idiom -> one packed conversion per four lanes
@@ -3598,7 +3626,7 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32, fn wasm.Function) (*ast.B
 	// value-side recognition and diamond folding are width-neutral,
 	// the store-merge walks Add64 chains, and the fused cvt+store op
 	// takes the module's own address width (simd_m64_* on memory64).
-	if pass.RecognizeF16Store(ssaFn) {
+	if !t.accessesHaveLines() && pass.RecognizeF16Store(ssaFn) {
 		pass.DCE(ssaFn)
 	}
 	// Idiom rewrites above delete the phis that justified their branch

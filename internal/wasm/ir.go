@@ -157,6 +157,7 @@ type Global struct {
 // terminating 0x0b. Codegen decodes on demand.
 type Function struct {
 	TypeIdx uint32
+	Offset  uint32 // where Body begins in the contents of the code section
 	Body    []byte
 }
 
@@ -196,6 +197,10 @@ type Module struct {
 	Elements  []ElementSegment
 	Datas     []DataSegment
 	Tags      []Tag // defined tags (section 13); tag index space is imported tags then these
+
+	// DWARF has the contents of the module's DWARF sections, by name. It is
+	// nil unless ParseDWARF read the module.
+	DWARF map[string][]byte
 
 	// Convenience: number of imported funcs (= count of Imports with Kind==ImportFunc).
 	// Function index space is [imported funcs ...] then Functions[i].
