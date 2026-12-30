@@ -3404,6 +3404,11 @@ func (t *translator) emitOneDefinedFunction(funcIdx uint32) ([]ast.Decl, error) 
 		Type: t.funcSignature(ft, true /*withModuleParam*/),
 		Body: body,
 	}
+	if t.goBodies[funcIdx] && !t.opts.PureOnly {
+		// gc must not copy the call that needs a Go body into a function
+		// that the asm bundle transforms.
+		fd.Doc = &ast.CommentGroup{List: []*ast.Comment{{Text: "//go:noinline"}}}
+	}
 	shortenNames(fd)
 	out := []ast.Decl{fd}
 	outlined, err := t.emitOutlinedDecls()

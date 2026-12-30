@@ -37,6 +37,7 @@ func main() {
 	fmt.Println(pkg.Indirect(m, 0, 17, 5), pkg.Indirect(m, 1, 17, 5))
 	fmt.Println(pkg.Host(m, 8, 2))
 	fmt.Println(pkg.All(m, 3))
+	fmt.Println(pkg.Last(m, 48))
 	fmt.Println(pkg.Try(m, 4), pkg.Try(m, 10))
 }
 `
@@ -51,6 +52,7 @@ func main() {
 2 3
 0.25
 18
+3
 112 90`
 	// The exports are methods of the module in the single-package output.
 	single := strings.NewReplacer("\t\"m64test/pkg/base\"\n", "", "base.Module", "pkg.Module", "pkg.New(", "pkg.New(", "pkg.", "(*pkg.Module).").Replace(src)

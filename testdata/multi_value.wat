@@ -151,6 +151,22 @@
     (f64.add (f64.convert_i64_s (local.get $l)))
     (f64.add (local.get $d)))
 
+  ;; $last is small enough for gc to copy it, with its call of $twice, into
+  ;; the export, which has no call with several results of its own.
+  (func $twice (param $a i64) (param $b i64) (result i64 i64)
+    (call_indirect (type $divmod) (local.get $a) (local.get $b) (i32.const 0))
+    (call_indirect (type $divmod) (i32.const 1)))
+  (func $last (param $a i64) (result i64)
+    (local $r i64)
+    (call $twice (local.get $a) (i64.const 5))
+    (local.set $r)
+    (drop)
+    (local.get $r))
+  (func $viaLast (param $a i64) (result i64)
+    (call $last (local.get $a)))
+  (func (export "last") (param $a i64) (result i64)
+    (call $viaLast (local.get $a)))
+
   ;; A try with parameters, around a call with several results that throws.
   (func $pair (param $x i32) (result i32 i32)
     (if (i32.gt_s (local.get $x) (i32.const 9))
