@@ -106,3 +106,23 @@ func TestStackArgs(t *testing.T) {
 		t.Fatalf("stack-arg gate failed: %v\n%s\n--- transformed body ---\n%s", err, out, body)
 	}
 }
+
+// Every way Go names a place in its frame is shifted by the area our calls
+// need, the address of its bottom, which is the stack pointer itself, too.
+func TestStackAddressesAreShifted(t *testing.T) {
+	for _, c := range []struct {
+		in    string
+		delta int
+		want  string
+	}{
+		{"MOVQ\tAX, 8(SP)", 32, "MOVQ\tAX, 40(SP)"},
+		{"MOVQ\tAX, (SP)", 32, "MOVQ\tAX, 32(SP)"},
+		{"LEAQ\t(SP), CX", 32, "LEAQ\t32(SP), CX"},
+		{"MOVQ\tSP, CX", 32, "LEAQ\t32(SP), CX"},
+		{"MOVQ\tSP, CX", 0, "MOVQ\tSP, CX"},
+	} {
+		if got := rewriteSPOffsets(c.in, 64, c.delta, nil, TransformOptions{}); got != c.want {
+			t.Errorf("%q by %d: got %q, want %q", c.in, c.delta, got, c.want)
+		}
+	}
+}

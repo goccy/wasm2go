@@ -6,10 +6,11 @@
   (import "env" "take" (func $take (type $ints)))
   (table funcref (elem $ints $floats))
   (global $depth (mut i32) (i32.const 1000000))
-  ;; pass — returns its argument. It calls itself, so that it is not inlined.
+  ;; pass — returns its argument. It calls itself once, since Go inlines one
+  ;; level of a call: the one in it stays a call.
   (func $pass (param i32) (result i32)
     (global.set $depth (i32.sub (global.get $depth) (i32.const 1)))
-    (if (i32.eqz (global.get $depth)) (then (drop (call $pass (local.get 0)))))
+    (if (i32.and (global.get $depth) (i32.const 1)) (then (return (call $pass (local.get 0)))))
     (local.get 0))
   ;; ints — the last arguments, one digit each.
   (func $ints (type $ints)
