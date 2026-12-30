@@ -1317,6 +1317,33 @@ func i64_extend8_s(x int64) int64  { return int64(int8(x)) }
 func i64_extend16_s(x int64) int64 { return int64(int16(x)) }
 func i64_extend32_s(x int64) int64 { return int64(int32(x)) }
 
+// ----- Wide arithmetic -----------------------------------------------------
+//
+// The high halves of 128-bit results. A 128-bit operand is two halves, the
+// low one first.
+
+func i64_add128_hi(aLo, aHi, bLo, bHi int64) int64 {
+	_, carry := bits.Add64(uint64(aLo), uint64(bLo), 0)
+	hi, _ := bits.Add64(uint64(aHi), uint64(bHi), carry)
+	return int64(hi)
+}
+
+func i64_sub128_hi(aLo, aHi, bLo, bHi int64) int64 {
+	_, borrow := bits.Sub64(uint64(aLo), uint64(bLo), 0)
+	hi, _ := bits.Sub64(uint64(aHi), uint64(bHi), borrow)
+	return int64(hi)
+}
+
+func i64_mul_hi_u(a, b int64) int64 {
+	hi, _ := bits.Mul64(uint64(a), uint64(b))
+	return int64(hi)
+}
+
+func i64_mul_hi_s(a, b int64) int64 {
+	hi, _ := bits.Mul64(uint64(a), uint64(b))
+	return int64(hi) - a>>63&b - b>>63&a
+}
+
 // ----- Bulk-memory ops ---------------------------------------------------
 //
 // memoryFill / memoryCopy delegate to the standard library — Go's slice

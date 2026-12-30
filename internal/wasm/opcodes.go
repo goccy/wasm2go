@@ -210,7 +210,7 @@ const (
 	OpRefNull byte = 0xd0
 	OpRefFunc byte = 0xd2
 
-	OpPrefixFC byte = 0xfc // saturating-trunc, bulk-memory
+	OpPrefixFC byte = 0xfc // saturating-trunc, bulk-memory, wide arithmetic
 	OpPrefixFD byte = 0xfd // SIMD proposal: v128 ops
 	OpPrefixFE byte = 0xfe // threads proposal: atomics
 )

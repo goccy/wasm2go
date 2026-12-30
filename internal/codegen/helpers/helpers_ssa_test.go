@@ -238,6 +238,24 @@ func TestSignExtend(t *testing.T) {
 	}
 }
 
+func TestWideArithmeticHighHalves(t *testing.T) {
+	if got := i64_add128_hi(-1, 2, 1, 3); got != 6 {
+		t.Errorf("i64_add128_hi with a carry = %d", got)
+	}
+	if got := i64_sub128_hi(0, 5, 1, 3); got != 1 {
+		t.Errorf("i64_sub128_hi with a borrow = %d", got)
+	}
+	if got := i64_mul_hi_u(-1, -1); got != -2 {
+		t.Errorf("i64_mul_hi_u(-1, -1) = %d", got)
+	}
+	if got := i64_mul_hi_s(-1, 1); got != -1 {
+		t.Errorf("i64_mul_hi_s(-1, 1) = %d", got)
+	}
+	if got := i64_mul_hi_s(1, -1); got != -1 {
+		t.Errorf("i64_mul_hi_s(1, -1) = %d", got)
+	}
+}
+
 func TestMemoryCopyFill(t *testing.T) {
 	m := newTestModule(make([]byte, 65536))
 	memoryFill(m, 10, 0x42, 4)
