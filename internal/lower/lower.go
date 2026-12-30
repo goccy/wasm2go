@@ -1251,26 +1251,65 @@ func (ls *lowerState) handleBr(r *wasm.InstrReader) error {
 	if err != nil {
 		return err
 	}
-	if int(depth) >= len(ls.ctrl) {
-		return fmt.Errorf("br %d: out of range (ctrl depth %d)", depth, len(ls.ctrl))
-	}
-	frame := ls.ctrl[len(ls.ctrl)-1-int(depth)]
-	ls.recordIncoming(frame.target, frame.branchArity())
-	// For loops, `br 0` is a back-edge into the header phi. Each
-	// header local phi gets one more incoming arg = current value.
-	if frame.kind == ctrlLoop {
-		ls.appendLoopBackArgs(frame)
+	return ls.branch(depth)
+}
+
+// branch ends the current block with a branch to the label depth.
+func (ls *lowerState) branch(depth uint32) error {
+	target, err := ls.branchTarget(depth)
+	if err != nil {
+		return err
 	}
 	cur := ls.b.Current()
 	cur.Kind = ssa.BlockPlain
-	ssa.AddEdge(cur, frame.target)
+	ssa.AddEdge(cur, target)
 	ls.unreachable = true
 	return nil
 }
 
+// labelArity returns the number of operands a branch to the label depth
+// carries. The label after those of the blocks is the function's own.
+func (ls *lowerState) labelArity(depth uint32) (int, error) {
+	switch i := len(ls.ctrl) - 1 - int(depth); {
+	case i >= 0:
+		return ls.ctrl[i].branchArity(), nil
+	case i == -1:
+		return len(ls.ft.Results), nil
+	default:
+		return 0, fmt.Errorf("branch to label %d: out of range (ctrl depth %d)", depth, len(ls.ctrl))
+	}
+}
+
+// branchTarget returns the block to which the current block branches for the
+// label depth, and records the operands and locals it passes on. The caller
+// adds the edge.
+func (ls *lowerState) branchTarget(depth uint32) (*ssa.Block, error) {
+	arity, err := ls.labelArity(depth)
+	if err != nil {
+		return nil, err
+	}
+	if int(depth) == len(ls.ctrl) { // the function's own label: a return
+		from := ls.b.Current()
+		ret := ls.b.NewBlock(ssa.BlockRet)
+		ls.b.SetCurrent(ret)
+		err := ls.handleReturn()
+		ls.unreachable = false
+		ls.b.SetCurrent(from)
+		return ret, err
+	}
+	frame := ls.ctrl[len(ls.ctrl)-1-int(depth)]
+	ls.recordIncoming(frame.target, arity)
+	// For loops this is a back-edge into the header phis. Each of them
+	// gets one more incoming arg = current value.
+	if frame.kind == ctrlLoop {
+		ls.appendLoopBackArgs(frame)
+	}
+	return frame.target, nil
+}
+
 // handleBrIf implements conditional `br_if N`. Behaves like br when
 // cond != 0 else falls through. The current block becomes an If
-// terminator: then-succ = frame.target, else-succ = a new continuation
+// terminator: then-succ = the label's target, else-succ = a new continuation
 // block. The current block tail is sealed; subsequent ops emit into the
 // continuation.
 func (ls *lowerState) handleBrIf(r *wasm.InstrReader) error {
@@ -1278,26 +1317,20 @@ func (ls *lowerState) handleBrIf(r *wasm.InstrReader) error {
 	if err != nil {
 		return err
 	}
-	if int(depth) >= len(ls.ctrl) {
-		return fmt.Errorf("br_if %d: out of range (ctrl depth %d)", depth, len(ls.ctrl))
-	}
 	cond, err := ls.pop()
 	if err != nil {
 		return err
 	}
-	frame := ls.ctrl[len(ls.ctrl)-1-int(depth)]
 	cont := ls.b.NewBlock(ssa.BlockPlain)
-
-	// Snapshot for the taken edge.
-	ls.recordIncoming(frame.target, frame.branchArity())
-	if frame.kind == ctrlLoop {
-		ls.appendLoopBackArgs(frame)
+	target, err := ls.branchTarget(depth)
+	if err != nil {
+		return err
 	}
 
 	cur := ls.b.Current()
 	cur.Kind = ssa.BlockIf
 	cur.Control = cond
-	ssa.AddEdge(cur, frame.target)
+	ssa.AddEdge(cur, target)
 	ssa.AddEdge(cur, cont)
 
 	ls.b.SetCurrent(cont)
@@ -1342,19 +1375,8 @@ func (ls *lowerState) handleBrTable(r *wasm.InstrReader) error {
 
 	// Validate every depth before we mutate any CFG state, so a bad
 	// depth surfaces as a clean error instead of a half-constructed
-	// chain of If blocks.
-	maxDepth := int(defaultDepth)
-	for _, d := range cases {
-		if int(d) > maxDepth {
-			maxDepth = int(d)
-		}
-	}
-	if maxDepth >= len(ls.ctrl) {
-		return fmt.Errorf("br_table: depth %d out of range (ctrl depth %d)", maxDepth, len(ls.ctrl))
-	}
-
-	// Validate that every target (cases + default) carries the same
-	// BRANCH arity. The wasm spec requires this — without the check a
+	// chain of If blocks, and that every target (cases + default) carries
+	// the same BRANCH arity. The wasm spec requires this — without it a
 	// malformed input would silently miscompile by passing the wrong
 	// stack-top values through one of the branches. NOTE: the branch
 	// arity is per-frame-kind — for a loop it is the loop's PARAMETER
@@ -1363,13 +1385,18 @@ func (ls *lowerState) handleBrTable(r *wasm.InstrReader) error {
 	// valid br_tables that mix a `loop (result T)` (result arity 1, param
 	// arity 0) with a `block` of result arity 0 — exactly what a
 	// computed-goto dispatch (e.g. a bytecode interpreter loop) emits.
-	defFrame := ls.ctrl[len(ls.ctrl)-1-int(defaultDepth)]
-	wantArity := defFrame.branchArity()
+	wantArity, err := ls.labelArity(defaultDepth)
+	if err != nil {
+		return err
+	}
 	for i, d := range cases {
-		f := ls.ctrl[len(ls.ctrl)-1-int(d)]
-		if f.branchArity() != wantArity {
+		arity, err := ls.labelArity(d)
+		if err != nil {
+			return err
+		}
+		if arity != wantArity {
 			return fmt.Errorf("%w: br_table target %d has branch arity %d, default has %d",
-				ErrSSAUnsupported, i, f.branchArity(), wantArity)
+				ErrSSAUnsupported, i, arity, wantArity)
 		}
 	}
 
@@ -1391,60 +1418,52 @@ func (ls *lowerState) handleBrTable(r *wasm.InstrReader) error {
 		cur := ls.b.Current()
 		cur.Kind = ssa.BlockBrTable
 		cur.Control = sel
-		succIdx := map[*ssa.Block]int{}
-		addTarget := func(depth uint32) int {
-			frame := ls.ctrl[len(ls.ctrl)-1-int(depth)]
-			if si, ok := succIdx[frame.target]; ok {
-				return si
+		succIdx := map[uint32]int{} // by label: no two have one target
+		addTarget := func(depth uint32) (int, error) {
+			if si, ok := succIdx[depth]; ok {
+				return si, nil
+			}
+			target, err := ls.branchTarget(depth)
+			if err != nil {
+				return 0, err
 			}
 			si := len(cur.Succs)
-			succIdx[frame.target] = si
-			ls.recordIncoming(frame.target, 0)
-			if frame.kind == ctrlLoop {
-				ls.appendLoopBackArgs(frame)
-			}
-			ssa.AddEdge(cur, frame.target)
+			succIdx[depth] = si
+			ssa.AddEdge(cur, target)
 			cur.TableCases = append(cur.TableCases, nil)
-			return si
+			return si, nil
 		}
 		for i, depth := range cases {
-			si := addTarget(depth)
+			si, err := addTarget(depth)
+			if err != nil {
+				return err
+			}
 			cur.TableCases[si] = append(cur.TableCases[si], int32(i))
 		}
-		cur.TableDefault = addTarget(defaultDepth)
+		cur.TableDefault, err = addTarget(defaultDepth)
 		ls.unreachable = true
-		return nil
+		return err
 	}
 
 	// Emit one If block per case index. The fall-through path of each
 	// If becomes the predecessor of the next comparison.
 	for i, depth := range cases {
-		frame := ls.ctrl[len(ls.ctrl)-1-int(depth)]
 		cont := ls.b.NewBlock(ssa.BlockPlain)
-		ls.recordIncoming(frame.target, frame.branchArity())
-		if frame.kind == ctrlLoop {
-			ls.appendLoopBackArgs(frame)
+		target, err := ls.branchTarget(depth)
+		if err != nil {
+			return err
 		}
 		eq := ls.b.NewValue(ssa.OpEq32, ssa.TypeBool, sel, ls.b.Const32(int32(i)))
 		cur := ls.b.Current()
 		cur.Kind = ssa.BlockIf
 		cur.Control = eq
-		ssa.AddEdge(cur, frame.target)
+		ssa.AddEdge(cur, target)
 		ssa.AddEdge(cur, cont)
 		ls.b.SetCurrent(cont)
 	}
 
 	// Default branch — the final block is sealed as Plain → default.
-	frame := ls.ctrl[len(ls.ctrl)-1-int(defaultDepth)]
-	ls.recordIncoming(frame.target, frame.branchArity())
-	if frame.kind == ctrlLoop {
-		ls.appendLoopBackArgs(frame)
-	}
-	cur := ls.b.Current()
-	cur.Kind = ssa.BlockPlain
-	ssa.AddEdge(cur, frame.target)
-	ls.unreachable = true
-	return nil
+	return ls.branch(defaultDepth)
 }
 
 // handleReturn implements explicit `return` — drains the operand stack
