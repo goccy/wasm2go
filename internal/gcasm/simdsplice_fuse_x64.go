@@ -839,6 +839,19 @@ func x64MemSizeCheck(b *strings.Builder, offs *ModuleOffsets) {
 	fmt.Fprintf(b, "\tJCS %s\n", x64SimdMemTrapLabel)
 }
 
+// x64AddConst adds c to the address in R12. The immediate of ADDQ has 32
+// signed bits, so a larger constant goes through AX.
+func x64AddConst(b *strings.Builder, c int64) {
+	switch {
+	case c == 0:
+	case c == int64(int32(c)):
+		fmt.Fprintf(b, "\tADDQ $%d, R12\n", c)
+	default:
+		fmt.Fprintf(b, "\tMOVQ $%d, AX\n", c)
+		b.WriteString("\tADDQ AX, R12\n")
+	}
+}
+
 // x64HoistMem pins m.M (and the memSize value) into free argument-tail
 // registers for one fused region or loop, returning the offsets the
 // member emitters should use. Free means beyond the region's argument
@@ -976,9 +989,7 @@ func x64FusedLoad(b *strings.Builder, n simdfuse.Node, scalarReg func(simdfuse.A
 		}
 		reg, c, isConst := arg(i)
 		if isConst {
-			if c != 0 {
-				fmt.Fprintf(b, "\tADDQ $%d, R12\n", int64(uint32(c)))
-			}
+			x64AddConst(b, int64(uint32(c)))
 			return
 		}
 		fmt.Fprintf(b, "\tMOVL %s, AX\n", reg)
@@ -1159,9 +1170,7 @@ func x64FusedLaneAddr(b *strings.Builder, n simdfuse.Node, scalarReg func(simdfu
 		}
 	}
 	if off := n.Args[1]; off.Kind == simdfuse.ArgConst {
-		if off.Const != 0 {
-			fmt.Fprintf(b, "\tADDQ $%d, R12\n", int64(uint32(off.Const)))
-		}
+		x64AddConst(b, int64(uint32(off.Const)))
 	} else {
 		fmt.Fprintf(b, "\tMOVL %s, AX\n", scalarReg(n.Args[1]))
 		b.WriteString("\tADDQ AX, R12\n")
@@ -1207,9 +1216,7 @@ func x64FusedStore(b *strings.Builder, n simdfuse.Node, scalarReg func(simdfuse.
 		}
 	}
 	if off := n.Args[1]; off.Kind == simdfuse.ArgConst {
-		if off.Const != 0 {
-			fmt.Fprintf(b, "\tADDQ $%d, R12\n", int64(uint32(off.Const)))
-		}
+		x64AddConst(b, int64(uint32(off.Const)))
 	} else {
 		fmt.Fprintf(b, "\tMOVL %s, AX\n", scalarReg(n.Args[1]))
 		b.WriteString("\tADDQ AX, R12\n")
@@ -1476,7 +1483,7 @@ func x64SpliceLoop(b *strings.Builder, loop *simdfuse.Loop, pool *ConstPool, off
 				for _, tm := range terms {
 					fmt.Fprintf(b, "\tADDQ %s, R12\n", x64FusedArgRegs[1+tm])
 				}
-				fmt.Fprintf(b, "\tADDQ $%d, R12\n", end)
+				x64AddConst(b, end)
 				x64MemSizeCheck(b, offs)
 				if post != "" {
 					fmt.Fprintf(b, "%s:\n", post)

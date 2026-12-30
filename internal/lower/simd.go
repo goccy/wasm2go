@@ -299,10 +299,7 @@ func (ls *lowerState) handleFDOp(r *wasm.InstrReader) error {
 
 	// Memory ops: memarg (+ optional lane byte).
 	if spec, ok := fdSimdMem[sub]; ok {
-		if _, err := r.ReadU32(); err != nil { // align (validated upstream)
-			return err
-		}
-		offset, err := r.ReadU64()
+		offset, err := ls.memOffset(r)
 		if err != nil {
 			return err
 		}

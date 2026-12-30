@@ -1629,11 +1629,23 @@ func memoryOpKind(op byte) memoryOpSpec {
 	return memoryOpSpec{ssa.OpInvalid, ssa.TypeInvalid, false}
 }
 
-// handleMemoryOp decodes a wasm load/store and emits the corresponding
-// SSA op. The memarg align is ignored (Go's helpers don't honor it),
-// the offset is recorded as AuxInt.
-func (ls *lowerState) handleMemoryOp(op byte, r *wasm.InstrReader) error {
+// memOffset reads the memarg of an instruction and returns its offset. The
+// align is ignored: Go's helpers don't honor it. For a 32-bit memory an offset
+// of more than 32 bits is invalid, and refused here: the code of a plain load
+// or store does not compare its address, and stays in the memory's reservation
+// only if the address and the offset have 32 bits each.
+func (ls *lowerState) memOffset(r *wasm.InstrReader) (uint64, error) {
 	_, offset, err := r.ReadMemArg()
+	if err == nil && offset > math.MaxUint32 && !ls.mem64 {
+		err = fmt.Errorf("offset %d of an access to a 32-bit memory", offset)
+	}
+	return offset, err
+}
+
+// handleMemoryOp decodes a wasm load/store and emits the corresponding
+// SSA op. The offset is recorded as AuxInt.
+func (ls *lowerState) handleMemoryOp(op byte, r *wasm.InstrReader) error {
+	offset, err := ls.memOffset(r)
 	if err != nil {
 		return err
 	}

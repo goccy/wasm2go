@@ -1016,7 +1016,11 @@ func a64FusedMemCheck(b *strings.Builder, n simdfuse.Node, scalarReg func(simdfu
 			if off.Const > 0 && off.Const < 4096 {
 				fmt.Fprintf(b, "\tADD $%d, R25, R25\n", off.Const)
 			} else {
-				fmt.Fprintf(b, "\tMOVD $%d, R26\n", int64(off.Const))
+				c := int64(off.Const)
+				if !addr64 {
+					c = int64(uint32(off.Const))
+				}
+				fmt.Fprintf(b, "\tMOVD $%d, R26\n", c)
 				b.WriteString("\tADD R26, R25, R25\n")
 			}
 		}
@@ -1483,6 +1487,14 @@ func a64SpliceLoop(b *strings.Builder, loop *simdfuse.Loop, pool *ConstPool, off
 	}
 	freePtrRegs = append(freePtrRegs, "R16")
 	hostPtrs := a64LoopHostPtrs(loop, freePtrRegs)
+	if !tree.Addr64 {
+		// The high half of the register of an int32 argument is undefined,
+		// and the pointers and range checks below use the whole register.
+		for _, hp := range a64SortedHostPtrs(hostPtrs) {
+			reg := a64FusedArgReg(1 + hp.scalar)
+			fmt.Fprintf(b, "\tMOVWU %s, %s\n", reg, reg)
+		}
+	}
 	// One iteration step: the region body, carried write-back, bumps
 	// and the counter decrement. Emitted once per unroll copy — the
 	// order of every memory operation is exactly the sequential

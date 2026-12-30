@@ -138,8 +138,9 @@ func (r *InstrReader) ReadF64() (float64, error) {
 }
 
 // ReadMemArg reads (align: u32, offset: u64). Both are unsigned
-// LEB128; the offset is 64-bit so memory64 memargs decode losslessly
-// (wasm32 offsets simply never exceed 32 bits).
+// LEB128; the offset is 64-bit so memory64 memargs decode losslessly.
+// That one of a 32-bit memory has no more than 32 bits is for the caller
+// to verify.
 func (r *InstrReader) ReadMemArg() (align uint32, offset uint64, err error) {
 	align, err = r.ReadU32()
 	if err != nil {
