@@ -555,6 +555,11 @@ var pureHelperNames = map[string]bool{
 	"i64_trunc_sat_f32_u": true,
 	"i64_trunc_sat_f64_s": true,
 	"i64_trunc_sat_f64_u": true,
+	// --- wide arithmetic ---
+	"i64_add128_hi": true,
+	"i64_sub128_hi": true,
+	"i64_mul_hi_s":  true,
+	"i64_mul_hi_u":  true,
 	// NOTE: trapping helpers intentionally omitted:
 	//   i32_div_s, i32_div_u_s, i32_rem_s, i32_rem_u_s,
 	//   i64_div_s, i64_div_u_s, i64_rem_s, i64_rem_u_s,

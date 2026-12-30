@@ -860,7 +860,7 @@ func (ls *lowerState) handleFEOp(r *wasm.InstrReader) error {
 }
 
 // handleFCOp dispatches the wasm 0xFC prefix opcodes: saturating-trunc
-// conversions and bulk-memory ops.
+// conversions, bulk-memory ops and wide arithmetic.
 func (ls *lowerState) handleFCOp(r *wasm.InstrReader) error {
 	sub, err := r.ReadU32()
 	if err != nil {
@@ -955,8 +955,32 @@ func (ls *lowerState) handleFCOp(r *wasm.InstrReader) error {
 		}
 		ls.b.NewValue(ssa.OpMemoryFill, ssa.TypeMem, dst, val, n)
 		return nil
+	case 19: // i64.add128
+		return ls.wideOp(4, ssa.OpAdd64, "i64_add128_hi")
+	case 20: // i64.sub128
+		return ls.wideOp(4, ssa.OpSub64, "i64_sub128_hi")
+	case 21: // i64.mul_wide_s
+		return ls.wideOp(2, ssa.OpMul64, "i64_mul_hi_s")
+	case 22: // i64.mul_wide_u
+		return ls.wideOp(2, ssa.OpMul64, "i64_mul_hi_u")
 	}
 	return fmt.Errorf("%w: prefix 0xfc sub-opcode %d not implemented", ErrSSAUnsupported, sub)
+}
+
+// wideOp handles an instruction of n operands with a 128-bit result, which
+// is two values, the low half first. The low half is low of the low halves
+// of the two numbers, and the helper high makes the high one.
+func (ls *lowerState) wideOp(n int, low ssa.Op, high string) error {
+	args := make([]*ssa.Value, n)
+	for i := n - 1; i >= 0; i-- {
+		var err error
+		if args[i], err = ls.pop(); err != nil {
+			return err
+		}
+	}
+	ls.push(ls.b.NewValue(low, ssa.TypeI64, args[0], args[n/2]))
+	ls.push(ls.b.NewValueAux(ssa.OpHelperCall, ssa.TypeI64, high, args...))
+	return nil
 }
 
 // handleBlock implements `block blocktype ... end`. The block opens a

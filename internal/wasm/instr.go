@@ -299,6 +299,8 @@ func (r *InstrReader) SkipImmediates(op byte) error {
 				return err
 			}
 			return nil
+		case 19, 20, 21, 22: // i64.add128 / i64.sub128 / i64.mul_wide_s / i64.mul_wide_u
+			return nil
 		}
 		return fmt.Errorf("unsupported 0xFC subop %d", sub)
 	}
