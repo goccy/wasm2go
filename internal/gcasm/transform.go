@@ -427,25 +427,25 @@ func findJumpTables(fnName string, insns []Insn, datas map[string]*DataSym, flag
 		if lm == nil {
 			continue
 		}
-		// The indirect JMP follows the LEAQ, possibly across NOPs
-		// (gc pads alignment between them).
-		j := i + 1
-		for j < len(insns) && insns[j].Text == "NOP" {
-			j++
-		}
-		if j >= len(insns) {
-			return nil, fmt.Errorf("%w: LEAQ %q at end of body", errUnsupportedJumpTable, in.Text)
-		}
-		jm := jtJmpRe.FindStringSubmatch(insns[j].Text)
-		if jm == nil || jm[1] != lm[2] {
-			return nil, fmt.Errorf("%w: LEAQ %q not followed by indirect JMP (got %q)", errUnsupportedJumpTable, in.Text, insns[j].Text)
-		}
 		tab, ok := datas[lm[1]]
 		if !ok {
 			return nil, fmt.Errorf("jump table %s not captured", lm[1])
 		}
 		if len(tab.Relocs) == 0 || len(tab.Relocs)*8 != tab.Size {
 			return nil, fmt.Errorf("jump table %s: %d relocs for size %d", lm[1], len(tab.Relocs), tab.Size)
+		}
+		// The indirect JMP follows the LEAQ, possibly across NOPs
+		// (gc pads alignment between them).
+		j := i + 1
+		for j < len(insns) && insns[j].Text == "NOP" {
+			j++
+		}
+		if j == len(insns) {
+			continue
+		}
+		jm := jtJmpRe.FindStringSubmatch(insns[j].Text)
+		if jm == nil || jm[1] != lm[2] {
+			continue // no dispatch: requireOwnLoads
 		}
 		site := &jtSite{idx: i, jmpIdx: j, idxReg: jm[2], baseReg: lm[2], entryCount: len(tab.Relocs)}
 		for k, r := range tab.Relocs {
@@ -547,19 +547,45 @@ func findJumpTables(fnName string, insns []Insn, datas map[string]*DataSym, flag
 		}
 		sites[i] = site
 	}
-	// Any indexed indirect JMP outside a detected site would be a
-	// missed dispatch — fail loudly rather than assemble a jump into
-	// data.
-	jmpOwned := map[int]bool{}
-	for _, site := range sites {
-		jmpOwned[site.jmpIdx] = true
-	}
-	for i, in := range insns {
-		if jtJmpRe.MatchString(in.Text) && !jmpOwned[i] {
-			return nil, fmt.Errorf("unmatched indexed indirect JMP %q at +%d", in.Text, in.Off)
+	return sites, requireOwnLoads(insns, sites, jtJmpRe, branchNumRe)
+}
+
+// requireOwnLoads returns an errUnsupportedJumpTable unless every indirect
+// jump of insns is the one of a site and is reached only through the load of
+// the table's address at the start of that site. gc computes the address for
+// the dispatch alone (JumpTable in its AMD64.rules and ARM64.rules), so a load
+// outside the sites is then unused: go1.27.5 leaves one on an edge that does
+// not dispatch. indirect matches the jumps, and the last group of branch is a
+// branch's target.
+func requireOwnLoads(insns []Insn, sites map[int]*jtSite, indirect, branch *regexp.Regexp) error {
+	targets := map[int]bool{}
+	for _, in := range insns {
+		if m := branch.FindStringSubmatch(in.Text); m != nil {
+			if off, err := strconv.Atoi(m[len(m)-1]); err == nil {
+				targets[off] = true
+			}
 		}
 	}
-	return sites, nil
+	jumps := map[int]bool{}
+	for _, site := range sites {
+		for _, r := range site.runs {
+			targets[r.target] = true
+		}
+		jumps[site.jmpIdx] = true
+	}
+	for _, site := range sites {
+		for _, in := range insns[site.idx+1 : site.jmpIdx+1] {
+			if targets[in.Off] {
+				return fmt.Errorf("%w: a branch to %q at +%d passes the load of the table", errUnsupportedJumpTable, in.Text, in.Off)
+			}
+		}
+	}
+	for i, in := range insns {
+		if indirect.MatchString(in.Text) && !jumps[i] {
+			return fmt.Errorf("%w: %q at +%d does not follow the load of its table", errUnsupportedJumpTable, in.Text, in.Off)
+		}
+	}
+	return nil
 }
 
 // emitJumpTree writes a binary search tree over the site's runs:
@@ -721,7 +747,6 @@ func Transform(fn *Fn, opts TransformOptions) (string, error) {
 
 	// Jump-table dispatch sites: LEAQ+JMP pairs replaced by binary
 	// search trees over the table's captured target offsets.
-	insns = dropDeadTableLoads(insns, resolveCallee)
 	jtSites, err := findJumpTables(fn.Name, insns, opts.Datas, opts.JT != nil)
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", fn.Name, err)
@@ -852,9 +877,10 @@ func Transform(fn *Fn, opts TransformOptions) (string, error) {
 			idx = site.jmpIdx // swallow padding NOPs + the indirect JMP
 			continue
 		}
-		if isInlineMark(insns, idx, nopAMD64) || in.Text == "NOP" {
+		if isInlineMark(insns, idx, nopAMD64) || in.Text == "NOP" || jtLeaqRe.MatchString(in.Text) {
 			// gc's NOP is padding the assembler does not reproduce: NOP
-			// assembles to no bytes.
+			// assembles to no bytes. The load of a table's address
+			// outside the sites is unused (requireOwnLoads).
 			ends = !fell
 			continue
 		}

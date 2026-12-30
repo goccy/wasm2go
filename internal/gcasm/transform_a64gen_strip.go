@@ -148,17 +148,24 @@ func a64FindJumpTables(fnName string, insns []Insn, datas map[string]*DataSym, f
 		if lm == nil {
 			continue
 		}
+		tab, ok := datas[lm[1]]
+		if !ok {
+			return nil, fmt.Errorf("jump table %s not captured", lm[1])
+		}
+		if len(tab.Relocs) == 0 || len(tab.Relocs)*8 != tab.Size {
+			return nil, fmt.Errorf("jump table %s: %d relocs for size %d", lm[1], len(tab.Relocs), tab.Size)
+		}
 		// Next non-NOP: the indexed load.
 		j := i + 1
 		for j < len(insns) && insns[j].Text == "NOP" {
 			j++
 		}
-		if j >= len(insns) {
-			return nil, fmt.Errorf("%w: load %q at end of body", errUnsupportedJumpTable, in.Text)
+		if j == len(insns) {
+			continue
 		}
 		dm := a64JtLdrRe.FindStringSubmatch(insns[j].Text)
 		if dm == nil || dm[1] != lm[2] {
-			return nil, fmt.Errorf("%w: %q not followed by indexed load (got %q)", errUnsupportedJumpTable, in.Text, insns[j].Text)
+			continue // no dispatch: requireOwnLoads
 		}
 		idxReg := dm[2]
 		tReg := dm[3]
@@ -166,16 +173,12 @@ func a64FindJumpTables(fnName string, insns []Insn, datas map[string]*DataSym, f
 		for k < len(insns) && insns[k].Text == "NOP" {
 			k++
 		}
+		if k == len(insns) {
+			continue
+		}
 		jm := a64JtJmpRe.FindStringSubmatch(insns[k].Text)
 		if jm == nil || jm[1] != tReg {
-			return nil, fmt.Errorf("%w: load %q not followed by indirect JMP (got %q)", errUnsupportedJumpTable, insns[j].Text, insns[k].Text)
-		}
-		tab, ok := datas[lm[1]]
-		if !ok {
-			return nil, fmt.Errorf("jump table %s not captured", lm[1])
-		}
-		if len(tab.Relocs) == 0 || len(tab.Relocs)*8 != tab.Size {
-			return nil, fmt.Errorf("jump table %s: %d relocs for size %d", lm[1], len(tab.Relocs), tab.Size)
+			continue
 		}
 		site := &jtSite{idx: i, jmpIdx: k, idxReg: idxReg, baseReg: lm[2], tReg: tReg, entryCount: len(tab.Relocs)}
 		for ri, r := range tab.Relocs {
@@ -272,16 +275,7 @@ func a64FindJumpTables(fnName string, insns []Insn, datas map[string]*DataSym, f
 		}
 		sites[i] = site
 	}
-	owned := map[int]bool{}
-	for _, s := range sites {
-		owned[s.jmpIdx] = true
-	}
-	for i, in := range insns {
-		if a64JtJmpRe.MatchString(in.Text) && !owned[i] {
-			return nil, fmt.Errorf("unmatched indirect JMP %q at +%d", in.Text, in.Off)
-		}
-	}
-	return sites, nil
+	return sites, requireOwnLoads(insns, sites, a64JtJmpRe, a64BranchRe)
 }
 
 // a64EmitJumpTree emits a binary search tree over the site's runs

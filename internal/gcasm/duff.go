@@ -20,9 +20,10 @@ var errUnsupportedDuff = errors.New("gcasm: DUFFZERO/DUFFCOPY pseudo-op unsuppor
 // errUnsupportedJumpTable signals that a captured body has a jump table that
 // the leaf assembly cannot reproduce: its consumed flag state cannot be
 // replayed (the flag-setter is a memory compare, or there is no clean
-// preceding setter), or its address is loaded apart from the dispatch. Like the duff
-// case, Build routes such a function to its pure fallback (a Go switch handles
-// the jump table fine) rather than aborting the whole bundle.
+// preceding setter), or the table's address is not loaded right before the
+// dispatch. Like the duff case, Build routes such a function to its pure
+// fallback (a Go switch handles the jump table fine) rather than aborting the
+// whole bundle.
 var errUnsupportedJumpTable = errors.New("gcasm: jump table not reproducible in hand-written asm")
 
 // errSimdPairUnspliced routes a function containing a pair-form SIMD

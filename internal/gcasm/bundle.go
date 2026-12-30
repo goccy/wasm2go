@@ -972,8 +972,8 @@ func buildPkg(
 			return text, st, err
 		}
 		// fallsBack reports whether err, from transforming this function,
-		// leaves it to its Go body: a duff body, a jump table whose flag
-		// state cannot be replayed at the leaf asm, or a SIMD call past
+		// leaves it to its Go body: a duff body, a jump table that the
+		// leaf asm cannot reproduce, or a SIMD call past
 		// what a splice can hold (transparent to callers), rather than
 		// aborting the whole bundle. Outlined bodies are the exception:
 		// they must not exist as pure Go on the asm GOARCHs, so nothing

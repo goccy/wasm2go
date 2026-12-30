@@ -133,7 +133,6 @@ func TransformARM64(fn *Fn, opts TransformOptions) (string, error) {
 		fmt.Fprintf(&b, "\t%s %s+%d(FP), %s\n", loadForARM64(a.Kind), opts.argName(i), a.StackOf, a.Reg)
 	}
 
-	insns = a64DropDeadTableLoads(insns, resolveCallee, fnResultReg)
 	jtSites, err := a64FindJumpTables(fn.Name, insns, opts.Datas, opts.JT != nil)
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", fn.Name, err)
@@ -254,8 +253,9 @@ func TransformARM64(fn *Fn, opts TransformOptions) (string, error) {
 			idx = site.jmpIdx
 			continue
 		}
-		if isInlineMark(insns, idx, nopARM64) || in.Text == "NOP" {
-			// gc's NOP assembles to no bytes.
+		if isInlineMark(insns, idx, nopARM64) || in.Text == "NOP" || a64JtLeaqRe.MatchString(in.Text) {
+			// gc's NOP assembles to no bytes. The load of a table's
+			// address outside the sites is unused (requireOwnLoads).
 			ends = !fell
 			continue
 		}
