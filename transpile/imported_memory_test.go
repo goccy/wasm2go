@@ -63,33 +63,19 @@ func main() {
 }
 
 // An entry-export list limits the per-export wrappers to the listed
-// exports, so two exports that mangle to one Go name translate as long
-// as the list does not name both.
+// exports, and their names to what the listed exports need.
 func TestEntryExportsLimitTheExportWrappers(t *testing.T) {
-	bin := testfixture.Wasm(t, "cg_imported_memory.wasm")
-	translate := func(entry []string) (string, error) {
-		m, err := transpile.Parse(bytes.NewReader(bin))
-		if err != nil {
-			t.Fatal(err)
-		}
-		var buf bytes.Buffer
-		_, err = transpile.Translate(&buf, m, transpile.Options{
-			Package: "pkg", OutputImportPath: "m64test/pkg", PureOnly: true, EntryExports: entry,
-		})
-		return buf.String(), err
-	}
-
-	if _, err := translate(nil); err == nil {
-		t.Fatal("translating every export succeeded, want the name collision of x_y and __x_y reported")
-	}
-	if _, err := translate([]string{"x_y", "__x_y"}); err == nil {
-		t.Fatal("translating both colliding entry exports succeeded, want the collision reported")
-	}
-	src, err := translate([]string{"load", "x_y"})
+	m, err := transpile.Parse(bytes.NewReader(testfixture.Wasm(t, "cg_imported_memory.wasm")))
 	if err != nil {
-		t.Fatalf("translate with one of the colliding exports as an entry: %v", err)
+		t.Fatal(err)
 	}
-	file, err := parser.ParseFile(token.NewFileSet(), "gen.go", src, parser.SkipObjectResolution)
+	var src bytes.Buffer
+	if _, err := transpile.Translate(&src, m, transpile.Options{
+		Package: "pkg", OutputImportPath: "m64test/pkg", PureOnly: true, EntryExports: []string{"load", "__x_y"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	file, err := parser.ParseFile(token.NewFileSet(), "gen.go", src.Bytes(), parser.SkipObjectResolution)
 	if err != nil {
 		t.Fatalf("parse the generated source: %v", err)
 	}
@@ -104,7 +90,7 @@ func TestEntryExportsLimitTheExportWrappers(t *testing.T) {
 			t.Errorf("generated source lacks the wrapper %s of an entry export", want)
 		}
 	}
-	for _, unwanted := range []string{"Pages", "Sum"} {
+	for _, unwanted := range []string{"Pages", "Sum", "XY_2"} {
 		if methods[unwanted] {
 			t.Errorf("generated source has the wrapper %s of an export that is not an entry", unwanted)
 		}

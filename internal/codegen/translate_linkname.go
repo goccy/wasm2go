@@ -7,6 +7,7 @@ import (
 	"go/format"
 	"go/token"
 	"path"
+	"slices"
 	"strconv"
 
 	"github.com/goccy/wasm2go/internal/asmgen"
@@ -137,12 +138,14 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 	mainDecls := []ast.Decl{}
 	mainDecls = append(mainDecls, t.emitNewFuncs()...)
 	mainDecls = append(mainDecls, t.elemInitChunks...)
-	exportDecls, err := t.emitExportWrappers()
+	exports, exportDecls, err := t.emitExportWrappers()
 	if err != nil {
 		return Result{}, err
 	}
 	mainDecls = append(mainDecls, exportDecls...)
 	mainDecls = append(mainDecls, t.emitSidecarDecls()...)
+	t.nameExports(exports, slices.Concat(mainDecls,
+		t.emitWasmFnForwards(chunkMain, linknameForwardBare), t.emitNamedSymbolForwards(chunkMain)))
 	t.resolveImportNames(append([]ast.Decl{moduleStruct}, mainDecls...))
 
 	// Step 5: serialize per-chunk files.
