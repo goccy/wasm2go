@@ -185,9 +185,9 @@ func CollectHoistedRefs(v *ssa.Value, hoist map[ssa.ValueID]bool, out map[ssa.Va
 // (a real Go value, not the Mem state token, Tuple, or Invalid).
 func IsScalarType(t ssa.Type) bool {
 	switch t {
-	case ssa.TypeI32, ssa.TypeI64, ssa.TypeF32, ssa.TypeF64, ssa.TypeBool, ssa.TypeV128:
-		// v128 counts: a [2]uint64 works as a hoisted local exactly like a
-		// scalar does.
+	case ssa.TypeI32, ssa.TypeI64, ssa.TypeF32, ssa.TypeF64, ssa.TypeBool, ssa.TypeV128, ssa.TypeRef:
+		// v128 and references count: a [2]uint64 or an any works as a
+		// hoisted local exactly like a scalar does.
 		return true
 	}
 	return false

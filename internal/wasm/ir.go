@@ -33,6 +33,9 @@ func (v ValType) String() string {
 	return "?"
 }
 
+// IsRef reports whether v is the type of a reference.
+func (v ValType) IsRef() bool { return v == ValFuncref || v == ValExternref }
+
 // FuncType is a wasm function signature.
 type FuncType struct {
 	Params  []ValType
@@ -150,6 +153,17 @@ type Export struct {
 type Global struct {
 	Type GlobalType
 	Init []byte // raw init expression bytes (terminating 0x0b included)
+}
+
+// InitFunc returns the index of the function that g refers to initially, if it
+// refers to one.
+func (g Global) InitFunc() (uint32, bool) {
+	r := NewInstrReader(g.Init)
+	if op, err := r.ReadByte(); err != nil || op != OpRefFunc {
+		return 0, false
+	}
+	idx, err := r.ReadU32()
+	return idx, err == nil
 }
 
 // Function is a defined wasm function. Body is the raw bytes of the function's

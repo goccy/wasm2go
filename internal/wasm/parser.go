@@ -422,6 +422,9 @@ func parseGlobalSection(m *Module, r byteReader) error {
 		if err != nil {
 			return fmt.Errorf("global[%d] init: %w", i, err)
 		}
+		if ValType(vt).IsRef() && expr[0] == OpGlobalGet {
+			return fmt.Errorf("global[%d] init: a reference of an imported global is not supported", i)
+		}
 		m.Globals = append(m.Globals, Global{
 			Type: GlobalType{Type: ValType(vt), Mutable: mut == 1},
 			Init: expr,
@@ -466,6 +469,29 @@ func parseElementSection(m *Module, r byteReader) error {
 		return fmt.Errorf("element section: count %d exceeds %d-element cap", n, maxVectorLen)
 	}
 	m.Elements = make([]ElementSegment, 0, n)
+	readFuncs := func(withKind bool) ([]uint32, error) {
+		if withKind {
+			if kind, err := r.ReadByte(); err != nil {
+				return nil, err
+			} else if kind != 0x00 {
+				return nil, fmt.Errorf("unsupported elemkind 0x%02x", kind)
+			}
+		}
+		cnt, err := readU32(r)
+		if err != nil {
+			return nil, err
+		}
+		if cnt > maxVectorLen {
+			return nil, fmt.Errorf("count %d exceeds %d-byte cap", cnt, maxVectorLen)
+		}
+		idxs := make([]uint32, cnt)
+		for j := range idxs {
+			if idxs[j], err = readU32(r); err != nil {
+				return nil, err
+			}
+		}
+		return idxs, nil
+	}
 	for i := uint32(0); i < n; i++ {
 		flag, err := readU32(r)
 		if err != nil {
@@ -478,20 +504,9 @@ func parseElementSection(m *Module, r byteReader) error {
 			if err != nil {
 				return fmt.Errorf("element[%d] offset: %w", i, err)
 			}
-			cnt, err := readU32(r)
+			idxs, err := readFuncs(false)
 			if err != nil {
-				return err
-			}
-			if cnt > maxVectorLen {
-				return fmt.Errorf("element[%d]: count %d exceeds %d-byte cap", i, cnt, maxVectorLen)
-			}
-			idxs := make([]uint32, cnt)
-			for j := range idxs {
-				v, err := readU32(r)
-				if err != nil {
-					return err
-				}
-				idxs[j] = v
+				return fmt.Errorf("element[%d]: %w", i, err)
 			}
 			m.Elements = append(m.Elements, ElementSegment{
 				TableIdx: 0,
@@ -508,33 +523,20 @@ func parseElementSection(m *Module, r byteReader) error {
 			if err != nil {
 				return err
 			}
-			elemKind, err := r.ReadByte()
+			idxs, err := readFuncs(true)
 			if err != nil {
-				return err
-			}
-			if elemKind != 0x00 {
-				return fmt.Errorf("element[%d]: unsupported elemkind 0x%02x", i, elemKind)
-			}
-			cnt, err := readU32(r)
-			if err != nil {
-				return err
-			}
-			if cnt > maxVectorLen {
-				return fmt.Errorf("element[%d]: count %d exceeds %d-byte cap", i, cnt, maxVectorLen)
-			}
-			idxs := make([]uint32, cnt)
-			for j := range idxs {
-				v, err := readU32(r)
-				if err != nil {
-					return err
-				}
-				idxs[j] = v
+				return fmt.Errorf("element[%d]: %w", i, err)
 			}
 			m.Elements = append(m.Elements, ElementSegment{
 				TableIdx: tIdx,
 				Offset:   off,
 				FuncIdxs: idxs,
 			})
+		case 0x03:
+			// declarative: it names functions for ref.func, and fills no table
+			if _, err := readFuncs(true); err != nil {
+				return fmt.Errorf("element[%d]: %w", i, err)
+			}
 		default:
 			return fmt.Errorf("element[%d]: unsupported flag 0x%02x", i, flag)
 		}

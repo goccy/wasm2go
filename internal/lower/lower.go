@@ -588,6 +588,26 @@ func (ls *lowerState) handleOp(op byte, r *wasm.InstrReader) error {
 		cur.Kind = ssa.BlockUnreachable
 		ls.unreachable = true
 		return nil
+	case op == wasm.OpRefNull:
+		if _, err := r.ReadByte(); err != nil { // the type
+			return err
+		}
+		ls.push(ls.b.NewValue(ssa.OpRefNull, ssa.TypeRef))
+		return nil
+	case op == wasm.OpRefFunc:
+		idx, err := r.ReadU32()
+		if err != nil {
+			return err
+		}
+		ls.push(ls.b.NewValueAuxInt(ssa.OpRefFunc, ssa.TypeRef, int64(idx)))
+		return nil
+	case op == wasm.OpRefIsNull:
+		ref, err := ls.pop()
+		if err != nil {
+			return err
+		}
+		ls.push(ls.b.NewValue(ssa.OpRefIsNull, ssa.TypeBool, ref))
+		return nil
 	case op == wasm.OpNop:
 		return nil
 	case op == wasm.OpDrop:
@@ -1076,6 +1096,10 @@ func (ls *lowerState) blockType(r *wasm.InstrReader) (bt wasm.FuncType, params [
 		bt.Results = []wasm.ValType{wasm.ValF64}
 	case -0x05: // v128 (encoded as 0x7b → s33 -5)
 		bt.Results = []wasm.ValType{wasm.ValV128}
+	case -0x10: // funcref (0x70)
+		bt.Results = []wasm.ValType{wasm.ValFuncref}
+	case -0x11: // externref (0x6f)
+		bt.Results = []wasm.ValType{wasm.ValExternref}
 	default: // the index of a function type
 		if t < 0 || t >= int64(len(ls.mod.Types)) {
 			return bt, nil, fmt.Errorf("%w: block type %d", ErrSSAUnsupported, t)
@@ -1270,7 +1294,7 @@ func (ls *lowerState) tagOperandTypes(tagIdx uint32) ([]ssa.Type, error) {
 	out := make([]ssa.Type, len(params))
 	for i, p := range params {
 		t := toSSAType(p)
-		if t == ssa.TypeInvalid {
+		if t == ssa.TypeInvalid || t == ssa.TypeRef { // a reference does not fit in a slot
 			return nil, fmt.Errorf("tag %d operand %d has unsupported type %v", tagIdx, i, p)
 		}
 		out[i] = t
@@ -1514,10 +1538,11 @@ func (ls *lowerState) handleThrow(r *wasm.InstrReader) error {
 	if err != nil {
 		return err
 	}
-	n, err := ls.tagOperandCount(tagIdx)
+	types, err := ls.tagOperandTypes(tagIdx)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrSSAUnsupported, err)
 	}
+	n := len(types)
 	if len(ls.stack) < n {
 		return fmt.Errorf("%w: throw tag %d needs %d operands, stack has %d", ErrSSAUnsupported, tagIdx, n, len(ls.stack))
 	}
@@ -1526,15 +1551,6 @@ func (ls *lowerState) handleThrow(r *wasm.InstrReader) error {
 	ls.stack = ls.stack[:len(ls.stack)-n]
 	ls.raiseAndGo(ls.b.Const32(int32(tagIdx)), operands...)
 	return nil
-}
-
-// tagOperandCount returns how many operands the exception tag tagIdx carries.
-func (ls *lowerState) tagOperandCount(tagIdx uint32) (int, error) {
-	params, err := ls.tagOperandParams(tagIdx)
-	if err != nil {
-		return 0, err
-	}
-	return len(params), nil
 }
 
 // tagOperandParams returns the operand value types of exception tag tagIdx (the
@@ -2293,6 +2309,8 @@ func zeroValueOf(b *ssa.FuncBuilder, t ssa.Type) *ssa.Value {
 		return b.NewValueAuxInt(ssa.OpConstF64, ssa.TypeF64, 0)
 	case ssa.TypeV128:
 		return b.NewValueAux(ssa.OpSimdConst, ssa.TypeV128, [2]uint64{0, 0})
+	case ssa.TypeRef:
+		return b.NewValue(ssa.OpRefNull, ssa.TypeRef)
 	}
 	return b.Const32(0)
 }
@@ -2318,6 +2336,8 @@ func toSSAType(t wasm.ValType) ssa.Type {
 		return ssa.TypeF64
 	case wasm.ValV128:
 		return ssa.TypeV128
+	case wasm.ValFuncref, wasm.ValExternref:
+		return ssa.TypeRef
 	}
 	return ssa.TypeInvalid
 }
@@ -2355,22 +2375,7 @@ func setupLocals(b *ssa.FuncBuilder, fn wasm.Function, ft wasm.FuncType) ([]*ssa
 			return nil, nil, fmt.Errorf("%w: local block %d has unsupported type 0x%02x", ErrSSAUnsupported, i, t)
 		}
 		for j := uint32(0); j < count; j++ {
-			var zero *ssa.Value
-			switch st {
-			case ssa.TypeI32:
-				zero = b.Const32(0)
-			case ssa.TypeI64:
-				zero = b.Const64(0)
-			case ssa.TypeF32:
-				zero = b.NewValueAuxInt(ssa.OpConstF32, ssa.TypeF32, 0)
-			case ssa.TypeF64:
-				zero = b.NewValueAuxInt(ssa.OpConstF64, ssa.TypeF64, 0)
-			case ssa.TypeV128:
-				zero = b.NewValueAux(ssa.OpSimdConst, ssa.TypeV128, [2]uint64{0, 0})
-			default:
-				return nil, nil, fmt.Errorf("%w: zero-init local of type %v", ErrSSAUnsupported, st)
-			}
-			locals = append(locals, zero)
+			locals = append(locals, zeroValueOf(b, st))
 			types = append(types, st)
 		}
 	}

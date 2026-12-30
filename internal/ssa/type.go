@@ -14,6 +14,7 @@ const (
 	TypeBool         // boolean (only result of comparison ops; lowers to i32 at emit time)
 	TypeTuple        // multi-value return from a call; accessed via OpSelect{0,1,...}
 	TypeV128         // wasm v128 (SIMD); lowers to [2]uint64 at emit time
+	TypeRef          // wasm reference (funcref, externref); lowers to any at emit time
 )
 
 // String renders the canonical short type name used in IR dumps.
@@ -37,6 +38,8 @@ func (t Type) String() string {
 		return "tuple"
 	case TypeV128:
 		return "v128"
+	case TypeRef:
+		return "ref"
 	}
 	return "<?>"
 }
