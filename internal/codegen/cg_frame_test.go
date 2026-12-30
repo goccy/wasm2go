@@ -346,9 +346,9 @@ func TestBitTestBranchRuntime(t *testing.T) {
 	})
 }
 
-// TestLargeMemoryOffsetRuntime drives cg_largeoff — store/load
-// pairs whose `offset=` immediate exceeds the codegen's
-// largeConstThreshold (4096). The pure-Go fallback routes the
+// TestLargeMemoryOffsetRuntime drives cg_largeoff — a store and a
+// load at a constant address that reaches the codegen's
+// constAddrThreshold (1<<24). The pure-Go fallback routes the
 // constant through a `_consts[N]` table on every such site, and
 // this test guarantees a fixture exists that traverses the table
 // emit + lookup paths end-to-end (constsIndexExpr / useLargeConst
@@ -358,8 +358,8 @@ func TestBitTestBranchRuntime(t *testing.T) {
 func TestLargeMemoryOffsetRuntime(t *testing.T) {
 	i32 := wasm.ValI32
 	runExportMatrix(t, "cg_largeoff.wasm", []call{
-		{export: "write_at_8192", args: []uint64{42}, argTypes: []wasm.ValType{i32}, resType: 0},
-		{export: "read_at_8192", args: nil, argTypes: nil, resType: i32},
+		{export: "write_at_16m", args: []uint64{42}, argTypes: []wasm.ValType{i32}, resType: 0},
+		{export: "read_at_16m", args: nil, argTypes: nil, resType: i32},
 	})
 }
 
