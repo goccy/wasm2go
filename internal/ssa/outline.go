@@ -311,7 +311,7 @@ func checkOutlineCand(f *Func, h *Block, body map[BlockID]bool, minValues int, d
 			return r
 		}
 		rematMemo[v.ID] = false // cycle guard (phis are excluded anyway)
-		ok := outlineRemat(v)
+		ok := outlineRemat(v) && (v.Op != OpMemSize || !MayGrowBefore(v, h.Preds[c.prei].Block, nil))
 		for _, a := range v.Args {
 			if !ok {
 				break
@@ -519,7 +519,8 @@ func isOutlineConst(v *Value) bool {
 // which keeps loops with outside-defined bool feeders ineligible:
 // admitting them was measured as a ~1% decode regression on the largest
 // module — the bigger loops it unlocks absorb inner loops that are
-// worth more as separate extractions.
+// worth more as separate extractions. The caller excludes a read of the
+// memory's size that a growth may come after.
 func outlineRemat(v *Value) bool {
 	if v.HasSideEffect() {
 		return false

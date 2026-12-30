@@ -343,13 +343,10 @@ func funcTouchesMemory(f *ssa.Func) bool {
 // OpMemGrow is the grow itself. Everything else — loads, stores,
 // arithmetic, pure helpers (div/rot/float), memory.size, and the
 // memory.copy/fill builtins (which move bytes but never resize) —
-// cannot.
+// cannot. An atomic op lets this thread see that another one grew the
+// memory, which is a shared one then and does not move.
 func opCanGrowMemory(op ssa.Op) bool {
-	switch op {
-	case ssa.OpCallDirect, ssa.OpCallImport, ssa.OpCallIndirect, ssa.OpMemGrow:
-		return true
-	}
-	return false
+	return op.MayGrowMemory() && op != ssa.OpAtomicCall
 }
 
 // maybeMemBaseRefresh appends `mBase = m.M` to stmts when the just-
@@ -862,10 +859,7 @@ func phiTempName(phi *ssa.Value) string { return fmt.Sprintf("__phi%d", phi.ID) 
 // Bool values are produced only by comparison ops; if v is a comparison
 // we inline its operator on the operands.
 func (em *ssaEmitter) emitBoolCond(v *ssa.Value, emitExpr func(*ssa.Value) (ast.Expr, error)) (ast.Expr, error) {
-	switch v.Op {
-	case ssa.OpEq32, ssa.OpEq64, ssa.OpNe32, ssa.OpNe64,
-		ssa.OpLtS32, ssa.OpLtS64, ssa.OpLeS32, ssa.OpLeS64,
-		ssa.OpLtU32, ssa.OpLtU64, ssa.OpLeU32, ssa.OpLeU64:
+	if emit.ComparesInts(v.Op) {
 		lhs, err := emitExpr(v.Args[0])
 		if err != nil {
 			return nil, err

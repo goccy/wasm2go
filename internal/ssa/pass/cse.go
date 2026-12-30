@@ -9,7 +9,8 @@ import (
 // CSE is common-subexpression elimination. Within a block, two pure
 // values that compute the same thing — same op, type, immediates, and
 // (canonicalised) operands — are merged: the later one is marked dead
-// and every reference to it is rewritten to the earlier one.
+// and every reference to it is rewritten to the earlier one. Two reads of
+// the memory's size compute the same thing if it cannot grow between them.
 //
 // Scope is intentionally intra-block: cross-block CSE needs dominance
 // information and is deferred. Side-effecting values, phis and the
@@ -42,7 +43,7 @@ func CSE(f *ssa.Func) bool {
 				continue
 			}
 			key := cseKey(v, resolve)
-			if prev, ok := seen[key]; ok {
+			if prev, ok := seen[key]; ok && (v.Op != ssa.OpMemSize || !ssa.MayGrowBefore(prev, b, v)) {
 				canon[v.ID] = prev
 				changed = true
 			} else {
