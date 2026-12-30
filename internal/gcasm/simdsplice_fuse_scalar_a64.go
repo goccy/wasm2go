@@ -244,15 +244,13 @@ func (p *a64ScalarPre) emit(i int, n *simdfuse.Node) error {
 			fmt.Fprintf(p.b, "\t%s $%d, %s, %s\n", addOp, imm, g, g)
 		case simdfuse.ArgScalar:
 			fmt.Fprintf(p.b, "\t%s %s, %s, %s\n", addOp, p.scalarReg(r), g, g)
-		case simdfuse.ArgNode:
+		default:
 			g2, err := p.takeGpr(r)
 			if err != nil {
 				return err
 			}
 			fmt.Fprintf(p.b, "\t%s %s, %s, %s\n", addOp, g2, g, g)
 			p.freeGpr = append(p.freeGpr, g2)
-		default:
-			return fmt.Errorf("fused splice %s: bad scalar_i32_add operand", p.tree.Name)
 		}
 		p.gprOf[i] = g
 	case "scalar_f32_load":

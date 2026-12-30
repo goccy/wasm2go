@@ -285,7 +285,7 @@ func x64SpliceFusedCore(b *strings.Builder, tree *simdfuse.Tree, pool *ConstPool
 			if aerr != nil {
 				return nil, false, aerr
 			}
-			if err := x64FusedStore(b, n, scalarReg, pairRegs, offs, pool, tree.Addr64, dst0Src(loc, n), areg); err != nil {
+			if err := x64FusedStore(b, n, scalarReg, pairRegs, offs, pool, tree.Addr64, dst0Src(loc, carried, n), areg); err != nil {
 				return nil, false, err
 			}
 			needsTrap = true
@@ -302,7 +302,7 @@ func x64SpliceFusedCore(b *strings.Builder, tree *simdfuse.Tree, pool *ConstPool
 			freePool = freePool[:len(freePool)-1]
 		}
 		if n.Op == "v128_load32_lane" {
-			if src := dst0Src(loc, n); src < 0 {
+			if src := dst0Src(loc, carried, n); src < 0 {
 				lo, hi := pairRegs(n.Args[3])
 				fmt.Fprintf(b, "\tMOVQ %s, X%d\n", lo, dst)
 				fmt.Fprintf(b, "\tPINSRQ $1, %s, X%d\n", hi, dst)

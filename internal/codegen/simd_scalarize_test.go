@@ -75,3 +75,28 @@ func f() {
 		t.Error("v: expected reads counted")
 	}
 }
+
+func TestCountCarryLoopReadsAfterNestedLoop(t *testing.T) {
+	// What follows a loop reads what the loop left, whatever the body around
+	// the loop had assigned before it.
+	src := `package p
+
+func f() {
+	for {
+		p := q
+		for {
+			p = q
+			sink(p)
+		}
+		sink(p)
+	}
+}`
+	file, err := parser.ParseFile(token.NewFileSet(), "t.go", src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reads, inCarry := countCarryLoopReads(file.Decls[0].(*ast.FuncDecl).Body)
+	if reads["p"] != 2 || inCarry["p"] != 1 {
+		t.Errorf("p: reads=%d inCarry=%d, want 2 and only the one in the nested loop", reads["p"], inCarry["p"])
+	}
+}
