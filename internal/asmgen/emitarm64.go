@@ -849,6 +849,11 @@ func emitMemAddrARM64(b *strings.Builder, v *ssa.Value, size int, plan *funcPlan
 		fmt.Fprintf(b, "\tADD R3, R2, R2\n")
 		return
 	}
+	if addr, ok := constAddr32(v); ok {
+		fmt.Fprintf(b, "\tMOVD $%d, R3\n", addr)
+		b.WriteString("\tADD R3, R2, R2\n")
+		return
+	}
 	off := int32(aux)
 	fmt.Fprintf(b, "\tMOVWU %s, R3\n", operandSrc32ARM64(baseArg, plan, frame))
 	if off != 0 {
