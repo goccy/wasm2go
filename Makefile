@@ -20,7 +20,7 @@ GORELEASER := go tool -modfile=tools/go.mod goreleaser
 # own gates plus the transpile end-to-end test and the consumer e2e.
 COVERAGE_THRESHOLD ?= 83
 
-.PHONY: build test test-cover lint vet release release/check install/wat2wasm clean
+.PHONY: build test test-cover test-cover/total FORCE lint vet release release/check install/wat2wasm clean
 
 # build compiles the wasm2go CLI into ./bin.
 build: | $(BIN)
@@ -33,8 +33,21 @@ $(BIN):
 test:
 	go test -race -timeout 20m ./...
 
+# The suite is run with coverage in parts, each with a profile of its own,
+# coverage.<part>.out. CI runs the parts as jobs at the same time. The two
+# slowest packages are parts, and `others` is every other package.
+COVER_PARTS := transpile codegen others simdmatrix
+cover_packages.transpile  = ./transpile
+cover_packages.codegen    = ./internal/codegen
+cover_packages.others     = $(filter-out $(shell go list ./transpile ./internal/codegen),$(shell go list ./...))
+cover_packages.simdmatrix = -tags simdmatrix ./internal/codegen/helpers
+
 # test-cover runs the suite with coverage and fails if total statement
 # coverage drops below COVERAGE_THRESHOLD.
+test-cover: $(COVER_PARTS:%=coverage.%.out)
+	$(MAKE) test-cover/total
+
+# coverage.<part>.out runs a part of the suite.
 #
 # `-coverpkg=./...` measures cross-package coverage: a statement in
 # package A is counted as covered when any test (in A or anywhere
@@ -49,13 +62,17 @@ test:
 # depending on what the CI runner's restored build cache contained.
 #
 # `-timeout 20m`, as for `test`: with the race detector and atomic
-# coverage, the transpile and codegen packages each take 6 to 8 minutes
-# on a CI runner, and a runner a third slower than usual took transpile
-# past go test's default of 10.
-test-cover:
-	go test -count=1 -race -timeout 20m -covermode=atomic -coverpkg=./... -coverprofile=coverage.out ./...
-	go test -count=1 -race -timeout 20m -covermode=atomic -tags simdmatrix -coverpkg=./... -coverprofile=coverage.simdmatrix.out ./internal/codegen/helpers/
-	@tail -n +2 coverage.simdmatrix.out >> coverage.out
+# coverage, transpile has taken longer than go test's default of 10
+# minutes on CI runners.
+coverage.%.out: FORCE
+	go test -count=1 -race -timeout 20m -covermode=atomic -coverpkg=./... -coverprofile=$@ $(cover_packages.$*)
+
+FORCE:
+
+# test-cover/total merges the profiles of the parts and compares the total
+# with COVERAGE_THRESHOLD.
+test-cover/total:
+	@awk 'NR == 1 || FNR > 1' $(COVER_PARTS:%=coverage.%.out) > coverage.out
 	@go tool cover -func=coverage.out | tail -1
 	@total=$$(go tool cover -func=coverage.out | awk '/^total:/ {print $$3}' | tr -d '%'); \
 	awk -v t="$$total" -v th="$(COVERAGE_THRESHOLD)" 'BEGIN { \
@@ -115,4 +132,4 @@ install/wat2wasm:
 if_sudo = $$(command -v sudo >/dev/null 2>&1 && echo sudo || true)
 
 clean:
-	rm -rf $(BIN) coverage.out dist
+	rm -rf $(BIN) coverage.out $(COVER_PARTS:%=coverage.%.out) dist

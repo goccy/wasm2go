@@ -10,8 +10,31 @@ permissions:
   contents: read
 
 jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build
+        run: make build
+
+      - name: Vet
+        run: make vet
+
+  # The parts of the suite, COVER_PARTS in the Makefile. The coverage job
+  # merges their profiles.
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [transpile, codegen, others, simdmatrix]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -26,16 +49,37 @@ jobs:
       - name: Install wat2wasm
         run: make install/wat2wasm
 
-      - name: Build
-        run: make build
-
-      - name: Vet
-        run: make vet
-
       - name: Test with coverage
-        run: make test-cover
+        run: make coverage.${{ matrix.part }}.out
 
-  # The default job runs the amd64 assembly in programs built at
+      - name: Upload the coverage profile
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ matrix.part }}
+          path: coverage.${{ matrix.part }}.out
+
+  coverage:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Download the coverage profiles
+        uses: actions/download-artifact@v4
+        with:
+          pattern: coverage-*
+          merge-multiple: true
+
+      - name: Compare the total coverage with the threshold
+        run: make test-cover/total
+
+  # The test job runs the amd64 assembly in programs built at
   # GOAMD64=v1. These jobs run the execution-heavy suites with programs
   # built at v2, where gc compiles the Go code around the assembly
   # differently, and on arm64 hardware — the gates that
