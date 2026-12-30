@@ -142,8 +142,7 @@ const a64SimdMemTrapLabel = "gcasmsimdoob"
 // check, leaving the checked HOST address in R27. m/addr/offset arrive
 // in R0/R1/R2 (ABIInternal; the v128 store/lane params never displace
 // them). Clobbers R25–R27 and the flags — all dead at a call site.
-// addr64 selects the memory64 form: full-width i64 address operands
-// with overflow-checked sums instead of zero-extended i32 ones.
+// addr64 selects the memory64 form.
 func a64MemPreamble(b *strings.Builder, size int, offs *ModuleOffsets, addr64 bool) {
 	a64MemPreambleRegs(b, size, offs, "R0", "R1", "R2", addr64)
 }
@@ -152,23 +151,21 @@ func a64MemPreamble(b *strings.Builder, size int, offs *ModuleOffsets, addr64 bo
 // (m, addr, offset) as parameters, for callers whose arguments do not
 // sit at the front of the ABI sequence (fused splices).
 func a64MemPreambleRegs(b *strings.Builder, size int, offs *ModuleOffsets, mReg, addrReg, offReg string, addr64 bool) {
-	// The ONLY width difference: the address/offset operands are
-	// zero-extended from i32 (MOVWU) on wasm32 and full i64 (MOVD) on
-	// memory64. The effective-address arithmetic and the ea+size ≤
-	// memSize bounds check are identical, and neither width needs a
-	// wrap guard — a memory64's memory is capped at 2^48 (mem64HardCap)
-	// so every valid ea is well below 2^63, and the comparison catches
-	// every out-of-range access. (The one address that could wrap a
-	// u64 is one the guest builds near 2^64, which real code never
-	// produces and which resolves within the module's own memory
-	// slice anyway.)
-	movAddr := "MOVWU"
+	// The i32 operands of wasm32 are zero-extended (MOVWU), so their sum
+	// cannot wrap. On memory64 the address may be so close to 2^64 that
+	// the end of the access wraps to a small number, so a carry traps too;
+	// the offset is at most mem64HardCap (see lower), so its sum with size
+	// does not carry.
+	cmp := "CMP R27, R26"
 	if addr64 {
-		movAddr = "MOVD"
+		cmp = "CCMP LO, R26, R27, $0" // a carry compares as lower
+		fmt.Fprintf(b, "\tADD $%d, %s, R27\n", size, offReg)
+		fmt.Fprintf(b, "\tADDS %s, R27, R27\n", addrReg)
+	} else {
+		fmt.Fprintf(b, "\tMOVWU %s, R25\n", addrReg)
+		fmt.Fprintf(b, "\tMOVWU %s, R26\n", offReg)
+		b.WriteString("\tADD R26, R25, R25\n")
 	}
-	fmt.Fprintf(b, "\t%s %s, R25\n", movAddr, addrReg)
-	fmt.Fprintf(b, "\t%s %s, R26\n", movAddr, offReg)
-	b.WriteString("\tADD R26, R25, R25\n")
 	// A plain load of the atomic memSize is sound here: aligned 64-bit
 	// loads are single-copy atomic on arm64, and reading a pre-grow
 	// value only fails MORE accesses.
@@ -178,14 +175,21 @@ func a64MemPreambleRegs(b *strings.Builder, size int, offs *ModuleOffsets, mReg,
 		fmt.Fprintf(b, "\tMOVD %d(%s), R26\n", offs.MemSize, mReg)
 		b.WriteString("\tMOVD (R26), R26\n")
 	}
-	fmt.Fprintf(b, "\tADD $%d, R25, R27\n", size)
-	b.WriteString("\tCMP R27, R26\n")
+	if !addr64 {
+		fmt.Fprintf(b, "\tADD $%d, R25, R27\n", size)
+	}
+	fmt.Fprintf(b, "\t%s\n", cmp)
 	fmt.Fprintf(b, "\tBLO %s\n", a64SimdMemTrapLabel)
-	if offs.HoistM != "" {
-		fmt.Fprintf(b, "\tADD R25, %s, R27\n", offs.HoistM)
-	} else {
+	base := offs.HoistM
+	if base == "" {
+		base = "R26"
 		fmt.Fprintf(b, "\tMOVD %d(%s), R26\n", offs.M, mReg)
-		b.WriteString("\tADD R25, R26, R27\n")
+	}
+	if addr64 {
+		fmt.Fprintf(b, "\tADD %s, %s, R27\n", addrReg, base)
+		fmt.Fprintf(b, "\tADD %s, R27, R27\n", offReg)
+	} else {
+		fmt.Fprintf(b, "\tADD R25, %s, R27\n", base)
 	}
 }
 

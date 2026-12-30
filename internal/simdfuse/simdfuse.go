@@ -151,9 +151,9 @@ type Tree struct {
 	// splice then needs the Module field offsets and the trap stub).
 	NeedsMem bool
 	// Addr64 marks a memory64 module's tree: every scalar parameter is
-	// int64, the addresses/offsets of memory members ride as OPAQUE
-	// scalars (the builder never const-folds them — Arg.Const is
-	// 32-bit), the fallback body calls the simd_m64_* helpers, and the
+	// int64, a constant address of a vector access and an offset that does
+	// not fit the 32 bits of Arg.Const are ones, the fallback body calls
+	// the simd_m64_* helpers, and the
 	// splicers widen the address glue with carry-checked sums. The
 	// vector node bodies are identical either way.
 	Addr64 bool

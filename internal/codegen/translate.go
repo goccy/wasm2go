@@ -1695,13 +1695,9 @@ const wasmMemHardCapBytes = (1 << 32) - (1 << 17)
 // past the cap (65535/65536 pages) disqualifies a module.
 func (t *translator) simdBoundsMemOK() bool {
 	if t.mod.Memory64() {
-		// The coalesced range check is exact on memory64 without any
-		// size precondition: linear memory is capped at 2^48
-		// (mem64HardCap, enforced by memoryGrow and the constructor),
-		// so ea+span can never wrap a u64 and ea+span ≤ memSize is the
-		// same exact bound the wasm32 form relies on. The m64
-		// load_rng/load_nc splices mirror the wasm32 ones with the
-		// address load widened MOVWU→MOVD.
+		// Linear memory is capped at 2^48 (mem64HardCap, enforced by
+		// memoryGrow and the constructor), far below the addresses
+		// whose sums with the constants of a group wrap.
 		return true
 	}
 	for _, mem := range t.mod.MemorySpace() {

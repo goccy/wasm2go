@@ -21,31 +21,39 @@ const x64SimdMemTrapLabel = "gcasmsimdoob"
 // check, leaving the checked HOST address in R11. m/addr/offset arrive
 // in AX/BX/CX (ABIInternal). Clobbers R10–R12 and the flags — all dead
 // at a call site — and preserves DI/SI/R8 (value and lane arguments).
-// The ONLY width difference is the address/offset move: MOVL
-// (zero-extend i32) on wasm32, MOVQ (full i64) on memory64. The
-// arithmetic and bounds check are identical, and neither needs a wrap
-// guard — see a64MemPreambleRegs (the arm64 twin).
+// The i32 operands of wasm32 are zero-extended (MOVL), so their sum
+// cannot wrap. On memory64 the address may be so close to 2^64 that the
+// end of the access wraps to a small number, so a carry traps too; the
+// offset is at most mem64HardCap (see lower), so its sum with size does
+// not carry.
 func x64MemPreamble(b *strings.Builder, size int, offs *ModuleOffsets, addr64 bool) {
-	movAddr := "MOVL"
 	if addr64 {
-		movAddr = "MOVQ"
+		fmt.Fprintf(b, "\tLEAQ %d(CX), R12\n", size)
+		b.WriteString("\tADDQ BX, R12\n")
+		fmt.Fprintf(b, "\tJCS %s\n", x64SimdMemTrapLabel)
+	} else {
+		b.WriteString("\tMOVL BX, R10\n")
+		b.WriteString("\tMOVL CX, R11\n")
+		b.WriteString("\tADDQ R11, R10\n")
+		fmt.Fprintf(b, "\tLEAQ %d(R10), R12\n", size)
 	}
-	fmt.Fprintf(b, "\t%s BX, R10\n", movAddr)
-	fmt.Fprintf(b, "\t%s CX, R11\n", movAddr)
-	b.WriteString("\tADDQ R11, R10\n")
 	// if ea+size > m.memSize.Load() → trap. A plain aligned 64-bit
 	// load is single-copy atomic on amd64; reading a pre-grow value
 	// only fails MORE accesses.
 	fmt.Fprintf(b, "\tMOVQ %d(AX), R11\n", offs.MemSize)
 	b.WriteString("\tMOVQ (R11), R11\n")
-	fmt.Fprintf(b, "\tLEAQ %d(R10), R12\n", size)
 	// amd64 Go asm compares first-minus-second: flags of
 	// memSize-(ea+size); carry (unsigned borrow) ⇔ memSize < ea+size
 	// ⇔ out of bounds.
 	b.WriteString("\tCMPQ R11, R12\n")
 	fmt.Fprintf(b, "\tJCS %s\n", x64SimdMemTrapLabel)
 	fmt.Fprintf(b, "\tMOVQ %d(AX), R11\n", offs.M)
-	b.WriteString("\tADDQ R10, R11\n")
+	if addr64 {
+		b.WriteString("\tADDQ BX, R11\n")
+		b.WriteString("\tADDQ CX, R11\n")
+	} else {
+		b.WriteString("\tADDQ R10, R11\n")
+	}
 }
 
 // x64SplicePair emits the inline amd64 body for a pair-form SIMD call.

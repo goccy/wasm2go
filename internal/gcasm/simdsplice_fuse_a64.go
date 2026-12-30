@@ -964,129 +964,111 @@ func dst0Src(loc []fusedLoc, n simdfuse.Node) int {
 	return loc[a.Index].pool
 }
 
-// a64FusedStore emits one member store: address like a checked load,
-// value from v0/pool/a pair build into v1 (dead between nodes), then
-// the register-offset str.
-// a64FusedMemCheck materializes a member's checked effective address
-// into R25: the base plus the memarg offset (a small bounded constant,
-// or rarely a scalar), then the ea+size ≤ memSize range check. The
-// wasm32 and memory64 paths share the SAME arithmetic and bounds
-// check; the ONLY difference is how the base is loaded — a
-// zero-extended i32 (MOVWU, in the caller) versus a full i64 (MOVD).
-//
-// No wrap guard is needed on either width: a memory64's linear memory
-// is capped at 2^48 bytes (mem64HardCap), so every valid address is
-// well below 2^63, the offset/size are small, and the ea+size ≤
-// memSize comparison catches every out-of-range access. The only
-// address that could wrap a u64 is one the guest deliberately computes
-// near 2^64, which real (wasi-sdk-compiled) code never produces and
-// which — even then — resolves within the module's own memory slice,
-// never outside it. This matches wasm2go's existing bounds model.
-func a64FusedMemCheck(b *strings.Builder, n simdfuse.Node, scalarReg func(simdfuse.Arg) string, span int, addr64 bool, addrReg string) error {
-	if addrReg != "" {
-		// Chain-computed address (see a64FusedLoad).
-		if addr64 {
-			fmt.Fprintf(b, "\tMOVD %s, R25\n", addrReg)
-		} else {
-			fmt.Fprintf(b, "\tMOVWU %s, R25\n", addrReg)
-		}
-	} else if addr64 {
-		switch a := n.Args[0]; a.Kind {
-		case simdfuse.ArgScalar:
-			fmt.Fprintf(b, "\tMOVD %s, R25\n", scalarReg(a))
-		case simdfuse.ArgSum:
-			// base+const at full width (see a64FusedLoad's addr64 arm).
-			if a.Const == 0 {
-				fmt.Fprintf(b, "\tMOVD %s, R25\n", scalarReg(a))
-			} else if a.Const > 0 && a.Const < 4096 {
-				fmt.Fprintf(b, "\tADD $%d, %s, R25\n", a.Const, scalarReg(a))
-			} else {
-				fmt.Fprintf(b, "\tMOVD $%d, R22\n", int64(a.Const))
-				fmt.Fprintf(b, "\tADD R22, %s, R25\n", scalarReg(a))
-			}
-		default:
-			return fmt.Errorf("fused addr64 %s: folded base form", n.Op)
-		}
-	} else {
-		fmt.Fprintf(b, "\tMOVWU %s, R25\n", scalarReg(n.Args[0]))
+// a64FusedAddr moves the address operand of a member into R25: an i32,
+// zero-extended, or the i64 of a memory64 tree. A constant folded into the
+// operand is part of the guest's address computation, and wraps as it does.
+func a64FusedAddr(b *strings.Builder, n simdfuse.Node, scalarReg func(simdfuse.Arg) string, addr64 bool, addrReg string) error {
+	a := n.Args[0]
+	mov, add, c := "MOVWU", "ADDW", int64(uint32(a.Const))
+	if addr64 {
+		mov, add, c = "MOVD", "ADD", int64(a.Const)
 	}
-	switch off := n.Args[1]; off.Kind {
-	case simdfuse.ArgConst:
-		if off.Const != 0 {
-			if off.Const > 0 && off.Const < 4096 {
-				fmt.Fprintf(b, "\tADD $%d, R25, R25\n", off.Const)
-			} else {
-				c := int64(off.Const)
-				if !addr64 {
-					c = int64(uint32(off.Const))
-				}
-				fmt.Fprintf(b, "\tMOVD $%d, R26\n", c)
-				b.WriteString("\tADD R26, R25, R25\n")
-			}
-		}
-	case simdfuse.ArgScalar:
-		if addr64 {
-			fmt.Fprintf(b, "\tMOVD %s, R26\n", scalarReg(off))
-		} else {
-			fmt.Fprintf(b, "\tMOVWU %s, R26\n", scalarReg(off))
-		}
-		b.WriteString("\tADD R26, R25, R25\n")
+	switch {
+	case addrReg != "":
+		// Computed by a scalar chain, whose terminal this is.
+		fmt.Fprintf(b, "\t%s %s, R25\n", mov, addrReg)
+	case a.Kind == simdfuse.ArgConst && addr64:
+		return fmt.Errorf("fused addr64 %s: folded address form", n.Op)
+	case a.Kind == simdfuse.ArgConst:
+		fmt.Fprintf(b, "\tMOVD $%d, R25\n", c)
+	case c == 0:
+		fmt.Fprintf(b, "\t%s %s, R25\n", mov, scalarReg(a))
+	case c > 0 && c < 4096:
+		fmt.Fprintf(b, "\t%s $%d, %s, R25\n", add, c, scalarReg(a))
 	default:
-		return fmt.Errorf("fused %s: bad offset form", n.Op)
+		fmt.Fprintf(b, "\tMOVD $%d, R22\n", c)
+		fmt.Fprintf(b, "\t%s R22, %s, R25\n", add, scalarReg(a))
 	}
-	fmt.Fprintf(b, "\tADD $%d, R25, R27\n", span)
-	b.WriteString("\tCMP R27, R21\n")
-	fmt.Fprintf(b, "\tBLO %s\n", a64SimdMemTrapLabel)
 	return nil
 }
 
+// a64AddOff adds the offset operand of a member to the address in R25.
+func a64AddOff(b *strings.Builder, off simdfuse.Arg, scalarReg func(simdfuse.Arg) string, addr64 bool) {
+	c := int64(uint32(off.Const))
+	switch {
+	case off.Kind != simdfuse.ArgConst && addr64:
+		fmt.Fprintf(b, "\tMOVD %s, R26\n", scalarReg(off))
+	case off.Kind != simdfuse.ArgConst:
+		fmt.Fprintf(b, "\tMOVWU %s, R26\n", scalarReg(off))
+	case c == 0:
+		return
+	case c < 4096:
+		fmt.Fprintf(b, "\tADD $%d, R25, R25\n", c)
+		return
+	default:
+		fmt.Fprintf(b, "\tMOVD $%d, R26\n", c)
+	}
+	b.WriteString("\tADD R26, R25, R25\n")
+}
+
+// a64TrapPast traps unless the c bytes at the address in reg are in memory.
+// It leaves their end in R27. An address of a 64-bit memory (carry) may be so
+// close to 2^64 that the end wraps to a small number, so a carry traps too: it
+// compares as lower.
+func a64TrapPast(b *strings.Builder, reg string, c int64, carry bool) {
+	add, cmp := "ADD", "CMP R27, R21"
+	if carry {
+		add, cmp = "ADDS", "CCMP LO, R21, R27, $0"
+	}
+	if c < 4096 {
+		fmt.Fprintf(b, "\t%s $%d, %s, R27\n", add, c, reg)
+	} else {
+		fmt.Fprintf(b, "\tMOVD $%d, R27\n", c)
+		fmt.Fprintf(b, "\t%s %s, R27, R27\n", add, reg)
+	}
+	fmt.Fprintf(b, "\t%s\n", cmp)
+	fmt.Fprintf(b, "\tBLO %s\n", a64SimdMemTrapLabel)
+}
+
+// a64FusedEnd adds the offset operand of a member to the address in R25 and
+// traps unless the size bytes there are in memory.
+func a64FusedEnd(b *strings.Builder, off simdfuse.Arg, size int64, scalarReg func(simdfuse.Arg) string, addr64 bool) {
+	switch {
+	case !addr64:
+		a64AddOff(b, off, scalarReg, addr64)
+		a64TrapPast(b, "R25", size, false)
+		return
+	case off.Kind == simdfuse.ArgConst:
+		a64TrapPast(b, "R25", int64(uint32(off.Const))+size, true)
+		if off.Const == 0 {
+			return
+		}
+	default:
+		// An offset is at most mem64HardCap (see lower).
+		fmt.Fprintf(b, "\tADD $%d, %s, R26\n", size, scalarReg(off))
+		b.WriteString("\tADDS R26, R25, R27\n")
+		b.WriteString("\tCCMP LO, R21, R27, $0\n")
+		fmt.Fprintf(b, "\tBLO %s\n", a64SimdMemTrapLabel)
+	}
+	fmt.Fprintf(b, "\tSUB $%d, R27, R25\n", size)
+}
+
+// a64FusedStore emits one member store: address like a checked load,
+// value from v0/pool/a pair build into v1 (dead between nodes), then
+// the register-offset str.
 func a64FusedStore(b *strings.Builder, n simdfuse.Node, scalarReg func(simdfuse.Arg) string,
 	pairRegs func(simdfuse.Arg) (string, string), loc []fusedLoc, src int, addr64 bool, addrReg string) error {
 	if len(n.Args) != 3 {
 		return fmt.Errorf("fused store: %d args, want 3", len(n.Args))
 	}
-	span := 16
+	if err := a64FusedAddr(b, n, scalarReg, addr64, addrReg); err != nil {
+		return err
+	}
+	size := int64(16)
 	if n.Op == "v128_f16x4_cvt_store" {
-		span = 8
+		size = 8
 	}
-	if addr64 || addrReg != "" {
-		if err := a64FusedMemCheck(b, n, scalarReg, span, addr64, addrReg); err != nil {
-			return err
-		}
-	} else {
-		// Address into R25 (same forms as a64FusedLoad).
-		switch a := n.Args[0]; a.Kind {
-		case simdfuse.ArgConst:
-			fmt.Fprintf(b, "\tMOVD $%d, R25\n", int64(uint32(a.Const)))
-		case simdfuse.ArgSum:
-			if a.Const == 0 {
-				fmt.Fprintf(b, "\tMOVWU %s, R25\n", scalarReg(a))
-			} else if a.Const > 0 && a.Const < 4096 {
-				fmt.Fprintf(b, "\tADDW $%d, %s, R25\n", a.Const, scalarReg(a))
-			} else {
-				fmt.Fprintf(b, "\tMOVD $%d, R22\n", int64(uint32(a.Const)))
-				fmt.Fprintf(b, "\tADDW R22, %s, R25\n", scalarReg(a))
-			}
-		default:
-			fmt.Fprintf(b, "\tMOVWU %s, R25\n", scalarReg(a))
-		}
-		if off := n.Args[1]; off.Kind == simdfuse.ArgConst {
-			if off.Const != 0 {
-				if off.Const > 0 && off.Const < 4096 {
-					fmt.Fprintf(b, "\tADD $%d, R25, R25\n", off.Const)
-				} else {
-					fmt.Fprintf(b, "\tMOVD $%d, R26\n", int64(uint32(off.Const)))
-					b.WriteString("\tADD R26, R25, R25\n")
-				}
-			}
-		} else {
-			fmt.Fprintf(b, "\tMOVWU %s, R26\n", scalarReg(n.Args[1]))
-			b.WriteString("\tADD R26, R25, R25\n")
-		}
-		fmt.Fprintf(b, "\tADD $%d, R25, R27\n", span)
-		b.WriteString("\tCMP R27, R21\n")
-		fmt.Fprintf(b, "\tBLO %s\n", a64SimdMemTrapLabel)
-	}
+	a64FusedEnd(b, n.Args[1], size, scalarReg, addr64)
 	if src < 0 {
 		// Pair input: build into v1, which is dead between node bodies.
 		lo, hi := pairRegs(n.Args[2])
@@ -1131,44 +1113,10 @@ func a64FusedStore(b *strings.Builder, n simdfuse.Node, scalarReg func(simdfuse.
 // R27 = M-base plus address for the structure load (ld1 has no
 // register-offset form).
 func a64FusedLaneAddr(b *strings.Builder, n simdfuse.Node, scalarReg func(simdfuse.Arg) string, addr64 bool, addrReg string) error {
-	if addr64 || addrReg != "" {
-		if err := a64FusedMemCheck(b, n, scalarReg, 4, addr64, addrReg); err != nil {
-			return err
-		}
-		b.WriteString("\tADD R25, R20, R27\n")
-		return nil
+	if err := a64FusedAddr(b, n, scalarReg, addr64, addrReg); err != nil {
+		return err
 	}
-	switch a := n.Args[0]; a.Kind {
-	case simdfuse.ArgConst:
-		fmt.Fprintf(b, "\tMOVD $%d, R25\n", int64(uint32(a.Const)))
-	case simdfuse.ArgSum:
-		if a.Const == 0 {
-			fmt.Fprintf(b, "\tMOVWU %s, R25\n", scalarReg(a))
-		} else if a.Const > 0 && a.Const < 4096 {
-			fmt.Fprintf(b, "\tADDW $%d, %s, R25\n", a.Const, scalarReg(a))
-		} else {
-			fmt.Fprintf(b, "\tMOVD $%d, R22\n", int64(uint32(a.Const)))
-			fmt.Fprintf(b, "\tADDW R22, %s, R25\n", scalarReg(a))
-		}
-	default:
-		fmt.Fprintf(b, "\tMOVWU %s, R25\n", scalarReg(a))
-	}
-	if off := n.Args[1]; off.Kind == simdfuse.ArgConst {
-		if off.Const != 0 {
-			if off.Const > 0 && off.Const < 4096 {
-				fmt.Fprintf(b, "\tADD $%d, R25, R25\n", off.Const)
-			} else {
-				fmt.Fprintf(b, "\tMOVD $%d, R26\n", int64(uint32(off.Const)))
-				b.WriteString("\tADD R26, R25, R25\n")
-			}
-		}
-	} else {
-		fmt.Fprintf(b, "\tMOVWU %s, R26\n", scalarReg(n.Args[1]))
-		b.WriteString("\tADD R26, R25, R25\n")
-	}
-	b.WriteString("\tADD $4, R25, R27\n")
-	b.WriteString("\tCMP R27, R21\n")
-	fmt.Fprintf(b, "\tBLO %s\n", a64SimdMemTrapLabel)
+	a64FusedEnd(b, n.Args[1], 4, scalarReg, addr64)
 	b.WriteString("\tADD R25, R20, R27\n")
 	return nil
 }
@@ -1181,235 +1129,68 @@ func a64FusedLoad(b *strings.Builder, n simdfuse.Node, scalarReg func(simdfuse.A
 	if len(n.Args) != want {
 		return fmt.Errorf("fused load %s: %d args, want %d", n.Op, len(n.Args), want)
 	}
-	arg := func(i int) (reg string, c int32, isConst bool) {
-		a := n.Args[i]
-		if a.Kind == simdfuse.ArgConst {
-			return "", a.Const, true
-		}
-		return scalarReg(a), 0, false
+	if err := a64FusedAddr(b, n, scalarReg, addr64, addrReg); err != nil {
+		return err
 	}
-	// The address materializes into R25 as u32 — or full-width with a
-	// carry-checked sum on a memory64 tree (whose addr/offset are
-	// always opaque scalars; see a64FusedEA64). An ArgSum folds its
-	// descriptor constant with one W-form add: ADDW wraps mod 2^32 and
-	// zero-extends, exactly Add32.
-	if addrReg != "" {
-		// The address was computed by a glued scalar-node chain; its
-		// terminal register moves straight into the address slot.
-		// Full-width move on memory64; the chain already wrapped at
-		// i32 (ADDW) on wasm32, so MOVWU re-zero-extends exactly.
-		if addr64 {
-			fmt.Fprintf(b, "\tMOVD %s, R25\n", addrReg)
-		} else {
-			fmt.Fprintf(b, "\tMOVWU %s, R25\n", addrReg)
-		}
-	} else if addr64 {
-		switch a := n.Args[0]; a.Kind {
-		case simdfuse.ArgScalar:
-			fmt.Fprintf(b, "\tMOVD %s, R25\n", scalarReg(a))
-		case simdfuse.ArgSum:
-			// base+const at full width: the descriptor constant is a
-			// small reassociated memarg delta added as i64 — no wrap
-			// semantics needed, the sum stays far below 2^63 under
-			// the 2^48 memory cap.
-			if a.Const == 0 {
-				fmt.Fprintf(b, "\tMOVD %s, R25\n", scalarReg(a))
-			} else if a.Const > 0 && a.Const < 4096 {
-				fmt.Fprintf(b, "\tADD $%d, %s, R25\n", a.Const, scalarReg(a))
-			} else {
-				fmt.Fprintf(b, "\tMOVD $%d, R22\n", int64(a.Const))
-				fmt.Fprintf(b, "\tADD R22, %s, R25\n", scalarReg(a))
-			}
-		default:
-			return fmt.Errorf("fused addr64 load %s: folded address form", n.Op)
-		}
-	} else {
-		switch a := n.Args[0]; a.Kind {
-		case simdfuse.ArgConst:
-			fmt.Fprintf(b, "\tMOVD $%d, R25\n", int64(uint32(a.Const)))
-		case simdfuse.ArgSum:
-			if a.Const == 0 {
-				fmt.Fprintf(b, "\tMOVWU %s, R25\n", scalarReg(a))
-			} else if a.Const > 0 && a.Const < 4096 {
-				fmt.Fprintf(b, "\tADDW $%d, %s, R25\n", a.Const, scalarReg(a))
-			} else {
-				fmt.Fprintf(b, "\tMOVD $%d, R22\n", int64(uint32(a.Const)))
-				fmt.Fprintf(b, "\tADDW R22, %s, R25\n", scalarReg(a))
-			}
-		default:
-			fmt.Fprintf(b, "\tMOVWU %s, R25\n", scalarReg(a))
-		}
-	}
-	// Add the memarg offset into the effective address in R25. Both
-	// widths share this: a small bounded constant is a plain ADD; a
-	// scalar offset is materialized then added. A memory64 base rides
-	// in a full-width register (MOVD, above); the arithmetic is the
-	// same as wasm32's. See a64FusedMemCheck for why no wrap guard is
-	// needed.
-	addOffErr := error(nil)
-	addOff := func(i int) {
-		if addr64 {
-			a := n.Args[i]
-			switch a.Kind {
-			case simdfuse.ArgConst:
-				if a.Const == 0 {
-					return
-				}
-				if a.Const > 0 && a.Const < 4096 {
-					fmt.Fprintf(b, "\tADD $%d, R25, R25\n", a.Const)
-				} else {
-					fmt.Fprintf(b, "\tMOVD $%d, R26\n", int64(a.Const))
-					b.WriteString("\tADD R26, R25, R25\n")
-				}
-			case simdfuse.ArgScalar:
-				fmt.Fprintf(b, "\tMOVD %s, R26\n", scalarReg(a))
-				b.WriteString("\tADD R26, R25, R25\n")
-			default:
-				addOffErr = fmt.Errorf("fused addr64 load %s: bad offset form", n.Op)
-			}
-			return
-		}
-		reg, c, isConst := arg(i)
-		if isConst {
-			if c == 0 {
-				return
-			}
-			if c > 0 && c < 4096 {
-				fmt.Fprintf(b, "\tADD $%d, R25, R25\n", c)
-				return
-			}
-			fmt.Fprintf(b, "\tMOVD $%d, R26\n", int64(uint32(c)))
-			b.WriteString("\tADD R26, R25, R25\n")
-			return
-		}
-		fmt.Fprintf(b, "\tMOVWU %s, R26\n", reg)
-		b.WriteString("\tADD R26, R25, R25\n")
-	}
-	// The single bounds check, identical for both widths: trap unless
-	// ea+size ≤ memSize. See a64FusedMemCheck's note on why memory64
-	// needs no additional wrap guard here.
-	checked := func(size int) {
-		fmt.Fprintf(b, "\tADD $%d, R25, R27\n", size)
-		b.WriteString("\tCMP R27, R21\n")
-		fmt.Fprintf(b, "\tBLO %s\n", a64SimdMemTrapLabel)
-	}
+	off := n.Args[1]
+	checked := func(size int64) { a64FusedEnd(b, off, size, scalarReg, addr64) }
 	switch n.Op {
 	case "v128_load":
-		addOff(1)
 		checked(16)
 	case "v128_load32_zero":
 		// ldr s<dst>, [x20, x25]: loads 4 bytes, upper lanes zeroed —
 		// exactly the wasm op.
-		addOff(1)
 		checked(4)
 		fmt.Fprintf(b, "\tFMOVS (R20)(R25), F%d\n", dst)
-		return addOffErr
+		return nil
 	case "v128_load64_zero":
 		// 8-byte load into the low half, upper lanes zeroed — exactly
 		// the wasm op (ldr d writes the D register, clearing the top).
-		addOff(1)
 		checked(8)
 		fmt.Fprintf(b, "\tFMOVD (R20)(R25), F%d\n", dst)
-		return addOffErr
+		return nil
 	case "v128_load32_splat":
 		// 4-byte load broadcast to every lane: ldr s + dup.
-		addOff(1)
 		checked(4)
 		fmt.Fprintf(b, "\tFMOVS (R20)(R25), F%d\n", dst)
 		enc := 0x4E040400 | uint32(dst)<<5 | uint32(dst)
 		fmt.Fprintf(b, "\tWORD $0x%08x // dup v%d.4s, v%d.s[0]\n", enc, dst, dst)
-		return addOffErr
+		return nil
 	case "v128_load16x4_u":
 		// 8-byte load into the low half, then unsigned widen in place.
 		// immh=0b0010 selects the 4h -> 4s widen (0x2F10A400, matching
 		// the pair table); 0x2F08A400 is the 8b -> 8h form.
-		addOff(1)
 		checked(8)
 		fmt.Fprintf(b, "\tFMOVD (R20)(R25), F%d\n", dst)
 		enc := 0x2F10A400 | uint32(dst)<<5 | uint32(dst)
 		fmt.Fprintf(b, "\tWORD $0x%08x // ushll v%d.4s, v%d.4h, #0\n", enc, dst, dst)
-		return addOffErr
+		return nil
 	case "v128_load_nc":
-		addOff(1)
+		a64AddOff(b, off, scalarReg, addr64)
 	case "v128_load_rng":
-		if addr64 {
-			// R25 = addr (full width). start = addr + rlo (rlo a small
-			// signed const), trap on start<0 or start+span > memSize;
-			// then ea = addr + offset. A NON-NEGATIVE rlo can never
-			// make start negative (addr ≥ 0 under the 2^48 cap), so the
-			// sign trap is emitted only for a negative rlo.
-			_, rloC, rloConst := arg(2)
-			_, spanC, spanConst := arg(3)
-			if !rloConst || !spanConst {
-				return fmt.Errorf("fused addr64 load %s: non-const rng window", n.Op)
-			}
-			startReg := "R26"
-			switch {
-			case rloC == 0:
-				startReg = "R25"
-			case rloC > 0 && rloC < 4096:
-				fmt.Fprintf(b, "\tADD $%d, R25, R26\n", rloC)
-			default:
-				fmt.Fprintf(b, "\tMOVD $%d, R27\n", int64(rloC))
-				b.WriteString("\tADD R27, R25, R26\n")
-				if rloC < 0 {
-					fmt.Fprintf(b, "\tTBNZ $63, R26, %s\n", a64SimdMemTrapLabel)
-				}
-			}
-			if spanC >= 0 && spanC < 4096 {
-				fmt.Fprintf(b, "\tADD $%d, %s, R27\n", spanC, startReg)
-			} else {
-				fmt.Fprintf(b, "\tMOVD $%d, R27\n", int64(uint32(spanC)))
-				fmt.Fprintf(b, "\tADD %s, R27, R27\n", startReg)
-			}
-			b.WriteString("\tCMP R27, R21\n")
-			fmt.Fprintf(b, "\tBLO %s\n", a64SimdMemTrapLabel)
-			addOff(1)
-			break
+		// The window [address+rlo, address+rlo+span) covers the loads of a
+		// group, this one included.
+		rlo, span := n.Args[2], n.Args[3]
+		if rlo.Kind != simdfuse.ArgConst || span.Kind != simdfuse.ArgConst {
+			return fmt.Errorf("fused load %s: non-constant rng window (walker contract violated)", n.Op)
 		}
-		// start = u32(addr) + sxtw(rlo); trap on start<0 or
-		// start+span > memSize; then ea = u32(addr)+u32(offset).
-		// A non-negative constant rlo cannot make start negative
-		// (u32(addr) >= 0), so the sign trap drops out and small
-		// constants fold into the adds as immediates.
-		rloReg, rloC, rloConst := arg(2)
-		startReg := "R26"
-		switch {
-		case rloConst && rloC == 0:
-			startReg = "R25"
-		case rloConst && rloC > 0 && rloC < 4096:
-			fmt.Fprintf(b, "\tADD $%d, R25, R26\n", rloC)
-		case rloConst:
-			fmt.Fprintf(b, "\tMOVD $%d, R26\n", int64(rloC))
-			b.WriteString("\tADD R26, R25, R26\n")
-			if rloC < 0 {
-				fmt.Fprintf(b, "\tTBNZ $63, R26, %s\n", a64SimdMemTrapLabel)
-			}
-		default:
-			fmt.Fprintf(b, "\tMOVW %s, R26\n", rloReg)
+		if rlo.Const < 0 {
+			// A start below 0 stays out of memory in all the window.
+			fmt.Fprintf(b, "\tMOVD $%d, R26\n", rlo.Const)
 			b.WriteString("\tADD R26, R25, R26\n")
 			fmt.Fprintf(b, "\tTBNZ $63, R26, %s\n", a64SimdMemTrapLabel)
-		}
-		spanReg, spanC, spanConst := arg(3)
-		if spanConst && spanC >= 0 && spanC < 4096 {
-			fmt.Fprintf(b, "\tADD $%d, %s, R27\n", spanC, startReg)
-		} else if spanConst {
-			fmt.Fprintf(b, "\tMOVD $%d, R27\n", int64(uint32(spanC)))
-			fmt.Fprintf(b, "\tADD %s, R27, R27\n", startReg)
+			a64TrapPast(b, "R26", int64(uint32(span.Const)), false)
 		} else {
-			fmt.Fprintf(b, "\tMOVWU %s, R27\n", spanReg)
-			fmt.Fprintf(b, "\tADD %s, R27, R27\n", startReg)
+			a64TrapPast(b, "R25", int64(rlo.Const)+int64(uint32(span.Const)), addr64)
 		}
-		b.WriteString("\tCMP R27, R21\n")
-		fmt.Fprintf(b, "\tBLO %s\n", a64SimdMemTrapLabel)
-		addOff(1)
+		a64AddOff(b, off, scalarReg, addr64)
 	}
 	// ldr q<dst>, [x20, x25] — the register-offset form the Go
 	// assembler has no mnemonic for; one instruction instead of
 	// ADD+FMOVQ.
 	enc := 0x3CE06800 | uint32(25)<<16 | uint32(20)<<5 | uint32(dst)
 	fmt.Fprintf(b, "\tWORD $0x%08x // ldr q%d, [x20, x25]\n", enc, dst)
-	return addOffErr
+	return nil
 }
 
 // a64SpliceLoop synthesizes a whole fused countdown loop: prologue,
