@@ -1,6 +1,7 @@
 package pass
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/goccy/wasm2go/internal/ssa"
@@ -105,6 +106,17 @@ func TestRecognizeF16Gather(t *testing.T) {
 	}
 	if err := ssa.Verify(f); err != nil {
 		t.Fatalf("post-rewrite verify: %v", err)
+	}
+}
+
+func TestRecognizeF16GatherMovesNoLoadAcrossWrites(t *testing.T) {
+	for _, tt := range between {
+		f, tail, _, _ := buildF16GatherFunc()
+		b := tail.Block
+		b.NewValueBefore(f, slices.Index(b.Values, tail), tt.op, ssa.TypeI32, 0, tt.aux)
+		if ok := RecognizeF16Gather(f, func(uint32) bool { return true }); ok != tt.loads {
+			t.Errorf("%s %v between the loads: recognized = %t, want %t", tt.op, tt.aux, ok, tt.loads)
+		}
 	}
 }
 
