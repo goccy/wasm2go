@@ -3,7 +3,8 @@ package transpile_test
 import (
 	"bytes"
 	"io"
-	"strings"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/goccy/wasm2go/internal/testfixture"
@@ -125,24 +126,208 @@ func TestTailCallOfNothingIsAnError(t *testing.T) {
 	t.Log("function 100 in the table:", translate(wasm.OpI32Const, 0, wasm.OpEnd, 1))
 }
 
-func TestCyclesOfTailCallsAreRefused(t *testing.T) {
-	t.Parallel()
-	for name, wat := range map[string]string{
-		"two functions": `(module
-  (func $a (export "a") (param i32) (return_call $b (local.get 0)))
-  (func $b (param i32) (return_call $a (local.get 0))))`,
-		"through a table": `(module
-  (type $t (func))
-  (table funcref (elem $a))
-  (func $a (export "a") (type $t) (return_call_indirect (type $t) (i32.const 0))))`,
+func TestCyclesOfTailCalls(t *testing.T) {
+	const wat = `(module
+  (type $step (func (param i32 i64) (result i32)))
+  (import "env" "host" (func $host (type $step)))
+  (memory 1)
+  (tag $e (param i32))
+  (table 8 funcref)
+  (elem (i32.const 0) $even $odd $outside $host $viaTable)
+
+  (func $even (export "even") (type $step)
+    (if (i32.eqz (local.get 0)) (then (return (i32.const 1))))
+    (return_call $odd (i32.sub (local.get 0) (i32.const 1)) (local.get 1)))
+  (func $odd (type $step)
+    (if (i32.eqz (local.get 0)) (then (return (i32.const 0))))
+    (return_call $even (i32.sub (local.get 0) (i32.const 1)) (local.get 1)))
+
+  ;; Calls itself through the table, and at the end the function there that
+  ;; the second operand names.
+  (func $viaTable (export "viaTable") (type $step)
+    (if (i32.eqz (local.get 0)) (then
+      (return_call_indirect (type $step) (i32.const 6) (local.get 1) (i32.wrap_i64 (local.get 1)))))
+    (return_call_indirect (type $step)
+      (i32.sub (local.get 0) (i32.const 1)) (local.get 1) (i32.const 4)))
+  ;; In no cycle: it is called through the table and in the ordinary way.
+  (func $outside (export "outside") (type $step)
+    (i32.add (call $even (local.get 0) (i64.const 0)) (i32.const 10)))
+
+  ;; An operand of the recorded call runs a cycle too.
+  (func $nested (export "nested") (type $step)
+    (if (i32.eqz (local.get 0)) (then (return (i32.wrap_i64 (local.get 1)))))
+    (return_call $nestedToo (i32.sub (local.get 0) (i32.const 1))
+      (i64.add (i64.mul (local.get 1) (i64.const 2)) (i64.extend_i32_s (call $even (local.get 0) (i64.const 0))))))
+  (func $nestedToo (type $step) (return_call $nested (local.get 0) (local.get 1)))
+
+  ;; Operands of each type, and no result.
+  (global $sum (mut f64) (f64.const 0))
+  (func $mix (param $n i32) (param $i i64) (param $f f32) (param $d f64) (param $v v128)
+    (if (i32.eqz (local.get $n)) (then
+      (global.set $sum
+        (f64.add (f64.convert_i64_s (local.get $i))
+          (f64.add (f64.promote_f32 (local.get $f))
+            (f64.add (local.get $d) (f64x2.extract_lane 1 (local.get $v))))))
+      (return)))
+    (return_call $mixed (local.get $v) (local.get $d) (local.get $f) (local.get $i) (i32.sub (local.get $n) (i32.const 1))))
+  (func $mixed (param $v v128) (param $d f64) (param $f f32) (param $i i64) (param $n i32)
+    (return_call $mix (local.get $n) (i64.sub (local.get $i) (i64.const 1)) (local.get $f) (local.get $d)
+      (f64x2.add (local.get $v) (v128.const f64x2 0 0.5))))
+  (func (export "mix") (param i32) (result f64)
+    (call $mix (local.get 0) (i64.const -100) (f32.const 0.25) (f64.const 1000) (v128.const f64x2 1 2))
+    (global.get $sum))
+
+  (func $pair (param i32 i32) (result i32 i64)
+    (if (i32.eqz (local.get 0)) (then (return (local.get 1) (i64.const 40))))
+    (return_call $otherPair (local.get 0) (i32.add (local.get 1) (i32.const 1))))
+  (func $otherPair (param i32 i32) (result i32 i64)
+    (return_call $pair (i32.sub (local.get 0) (i32.const 1)) (local.get 1)))
+  (func (export "pair") (param i32) (result i64)
+    (local $second i64)
+    (local.set $second (call $pair (local.get 0) (i32.const 0)))
+    (i64.sub (i64.extend_i32_s) (local.get $second)))
+
+  ;; The exception at the end of the cycle leaves all of it.
+  (func $throws (param i32) (result i32)
+    (if (i32.eqz (local.get 0)) (then (throw $e (i32.const 5))))
+    (try (result i32)
+      (do (return_call $throwsToo (local.get 0)))
+      (catch_all (i32.const 1))))
+  (func $throwsToo (param i32) (result i32)
+    (return_call $throws (i32.sub (local.get 0) (i32.const 1))))
+  (func (export "caught") (param i32) (result i32)
+    (try (result i32)
+      (do (call $throws (local.get 0)))
+      (catch $e (i32.add (i32.const 100))))))`
+	requireOfEachLayout(t, testfixture.WasmOf(t, wat), `package main
+
+import (
+	"fmt"
+
+	"m64test/pkg"
+	"m64test/pkg/base"
+)
+
+type env struct{}
+
+func (env) Host(m *base.Module, n int32, _ int64) int32 {
+	return 100*n + 10*pkg.Even(m, 4, 0) + pkg.ViaTable(m, 2, 0)
+}
+
+func main() {
+	m := pkg.New(env{})
+	fmt.Println(pkg.Even(m, 30_000_001, 0), pkg.ViaTable(m, 30_000_001, 0), pkg.ViaTable(m, 3, 2), pkg.Outside(m, 3, 0), pkg.ViaTable(m, 3, 3))
+	func() {
+		defer func() { fmt.Println("trapped:", recover() != nil) }()
+		pkg.ViaTable(m, 3, 7)
+	}()
+	fmt.Println(pkg.Even(m, 3, 0), pkg.Nested(m, 4, 1), pkg.Mix(m, 4), pkg.Pair(m, 7), pkg.Caught(m, 3))
+}
+`, `0 1 11 10 611
+trapped: true
+0 26 900.25 -33 105`)
+}
+
+// A cycle of tail calls runs the function's Go body in place of an assembly
+// override, which does not tell the loop that no call follows.
+func TestCycleOfTailCallsCallsNoAsmOverride(t *testing.T) {
+	bin := testfixture.WasmOf(t, `(module
+  (type $t (func (param i32) (result i32)))
+  (memory 1)
+  (table funcref (elem $down $last))
+  (func $down (export "down") (type $t)
+    (return_call_indirect (type $t) (i32.sub (local.get 0) (i32.const 1)) (i32.eqz (local.get 0))))
+  (func $last (export "last") (type $t) (i32.mul (local.get 0) (i32.const 5))))`)
+	dir := t.TempDir()
+	for name, data := range map[string]string{
+		"overrides.json": `{"version": 1, "memory64": false, "functions": [{
+  "export": "last", "params": ["i32"], "result": "i32", "bodies": [
+    {"arch": "arm64", "feature": "neon", "frame": 0, "file": "arm64.s"},
+    {"arch": "amd64", "feature": "sse4", "frame": 0, "file": "amd64.s"}]}]}`,
+		"arm64.s": "\tB\tovr_oob\n",
+		"amd64.s": "\tJMP\tovr_oob\n",
 	} {
-		m, err := transpile.Parse(bytes.NewReader(testfixture.WasmOf(t, wat)))
-		if err != nil {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		_, err = transpile.Translate(io.Discard, m, transpile.Options{Package: "pkg", OutputImportPath: "prog/pkg"})
-		if err == nil || !strings.Contains(err.Error(), "tail calls") {
-			t.Errorf("%s: err = %v, want a refusal of the tail calls", name, err)
-		}
+	}
+	prog := buildMem64Bin(t, bin, `package main
+
+import (
+	"fmt"
+
+	"m64test/pkg"
+)
+
+func main() { fmt.Println(pkg.New().Down(100)) }
+`, transpile.Options{AsmOverrides: filepath.Join(dir, "overrides.json")})
+	t.Parallel()
+	if got := runMem64(t, prog); got != "-5" {
+		t.Fatalf("got %s, want -5", got)
+	}
+}
+
+// The calls of a cycle are steps, so that the limit and Interrupt end one that
+// does not end by itself.
+func TestTailCallsTakeSteps(t *testing.T) {
+	const wat = `(module
+  (type $t (func (param i32) (result i32)))
+  (table funcref (elem $p $q))
+  (func $a (export "direct") (type $t)
+    (if (i32.eqz (local.get 0)) (then (return (i32.const 1))))
+    (return_call $b (i32.add (local.get 0) (i32.const 2))))
+  (func $b (type $t) (return_call $a (local.get 0)))
+  (func $p (export "indirect") (type $t)
+    (if (i32.eqz (local.get 0)) (then (return (i32.const 1))))
+    (return_call_indirect (type $t) (i32.add (local.get 0) (i32.const 2)) (i32.const 1)))
+  (func $q (type $t) (return_call_indirect (type $t) (local.get 0) (i32.const 0)))
+  (func $s (export "self") (type $t)
+    (if (i32.eqz (local.get 0)) (then (return (i32.const 1))))
+    (return_call $s (i32.add (local.get 0) (i32.const 1)))))`
+	const src = `package main
+
+import (
+	"errors"
+	"fmt"
+	"time"
+
+	"m64test/pkg"
+)
+
+func stopped(f func(int32) int32) (err any) {
+	defer func() { err = recover() }()
+	f(1)
+	return nil
+}
+
+func main() {
+	m := pkg.New()
+	for _, f := range []func(int32) int32{m.Direct, m.Indirect, m.Self} {
+		before := m.Steps()
+		f(-1000)
+		short := m.Steps() - before
+		f(-2000)
+		fmt.Print(m.Steps()-before-2*short, " ")
+		m.SetStepLimit(1000)
+		err, _ := stopped(f).(error)
+		fmt.Print(errors.Is(err, pkg.ErrStepLimit), " ")
+		m.SetStepLimit(0)
+		time.AfterFunc(time.Millisecond, m.Interrupt)
+		err, _ = stopped(f).(error)
+		fmt.Println(errors.Is(err, pkg.ErrInterrupted), f(0))
+	}
+}
+`
+	for name, opts := range map[string]transpile.Options{
+		"pure": {PureOnly: true, StepBudget: true},
+		"asm":  {StepBudget: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := buildMem64Bin(t, testfixture.WasmOf(t, wat), src, opts)
+			t.Parallel()
+			if got, want := runMem64(t, dir), "1000 true true 1\n1000 true true 1\n1000 true true 1"; got != want {
+				t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+			}
+		})
 	}
 }

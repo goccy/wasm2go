@@ -1809,8 +1809,11 @@ func maxTagArity(m *wasm.Module) int {
 // last stack value is the table index; the values below it are the
 // call's parameters.
 func (ls *lowerState) handleCallIndirect(r *wasm.InstrReader) error {
-	typeIdx, err := ls.callIndirect(r)
+	typeIdx, err := readCallIndirect(r)
 	if err != nil {
+		return err
+	}
+	if err := ls.callIndirect(typeIdx); err != nil {
 		return err
 	}
 	if ls.mayThrowIndirect(typeIdx) {
@@ -1819,31 +1822,33 @@ func (ls *lowerState) handleCallIndirect(r *wasm.InstrReader) error {
 	return nil
 }
 
-// callIndirect lowers a call through a table, which may leave an exception
-// pending, and returns the type of the callee.
-func (ls *lowerState) callIndirect(r *wasm.InstrReader) (uint32, error) {
+// readCallIndirect reads the immediates of a call through a table, and
+// returns the type of the callee.
+func readCallIndirect(r *wasm.InstrReader) (uint32, error) {
 	typeIdx, err := r.ReadU32()
 	if err != nil {
 		return 0, err
 	}
-	tableIdx, err := r.ReadU32()
-	if err != nil {
-		return 0, err
-	}
-	_ = tableIdx
+	_, err = r.ReadU32() // the table
+	return typeIdx, err
+}
+
+// callIndirect lowers a call through a table of a function of type typeIdx,
+// which may leave an exception pending.
+func (ls *lowerState) callIndirect(typeIdx uint32) error {
 	ft := ls.mod.Types[typeIdx]
 	if len(ls.stack) < 1+len(ft.Params) {
-		return 0, fmt.Errorf("call_indirect: stack underflow")
+		return fmt.Errorf("call_indirect: stack underflow")
 	}
 	tableArg, err := ls.pop()
 	if err != nil {
-		return 0, err
+		return err
 	}
 	argStart := len(ls.stack) - len(ft.Params)
 	args := []*ssa.Value{tableArg}
 	args = append(args, ls.stack[argStart:]...)
 	ls.stack = ls.stack[:argStart]
-	return typeIdx, ls.pushCall(ssa.OpCallIndirect, typeIdx, args, ft.Results)
+	return ls.pushCall(ssa.OpCallIndirect, typeIdx, args, ft.Results)
 }
 
 // globalType returns the SSA type of global index idx, or TypeInvalid

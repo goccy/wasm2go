@@ -900,6 +900,23 @@ func buildPkg(
 		var hasRes bool
 		var res ArgKind
 		var declParams []wasm.ValType
+		ov := overrideOf(name)
+		// useGoBody leaves the function to its Go body, which also takes the
+		// place of an assembly override: a body without a lowered one has
+		// nothing to run on a CPU it does not cover. A failed attempt
+		// may already have registered jump-table sites under syms; their
+		// stubs will not exist in the emitted asm, so the registrations
+		// must go with it.
+		useGoBody := func(syms ...string) {
+			for _, sym := range syms {
+				jt.Drop(sym)
+			}
+			fallbackNames[name] = true
+			stats.Fallback++
+			if ov != nil {
+				fmt.Fprintf(os.Stderr, "wasm2go: assembly override %s (%s) is not used: the function has no lowered assembly body to go with it\n", ov.Export, arch.name)
+			}
+		}
 		if ss, isSynth := synth[name]; isSynth {
 			seenSynth[name] = true
 			if ss.Packed {
@@ -938,8 +955,7 @@ func buildPkg(
 			}
 			idx := uint32(idx64)
 			if isFallbackSig(idx) {
-				fallbackNames[name] = true
-				stats.Fallback++
+				useGoBody()
 				continue
 			}
 			params, names, hasRes, res = fnKinds(idx)
@@ -984,23 +1000,6 @@ func buildPkg(
 		fallsBack := func(err error) bool {
 			_, isSynth := synth[name]
 			return !isSynth && (errors.Is(err, errUnsupportedDuff) || errors.Is(err, errUnsupportedJumpTable) || errors.Is(err, errSimdPairUnspliced))
-		}
-		ov := overrideOf(name)
-		// useGoBody leaves the function to its Go body, which also takes the
-		// place of an assembly override: a body without a lowered one has
-		// nothing to run on a CPU it does not cover. A failed attempt
-		// may already have registered jump-table sites under syms; their
-		// stubs will not exist in the emitted asm, so the registrations
-		// must go with it.
-		useGoBody := func(syms ...string) {
-			for _, sym := range syms {
-				jt.Drop(sym)
-			}
-			fallbackNames[name] = true
-			stats.Fallback++
-			if ov != nil {
-				fmt.Fprintf(os.Stderr, "wasm2go: assembly override %s (%s) is not used: the function has no lowered assembly body to go with it\n", ov.Export, arch.name)
-			}
 		}
 		// Direct-asm body: emitted straight from the retained SSA by
 		// internal/asmgen (see emitDirectAsmBody); replaces the
