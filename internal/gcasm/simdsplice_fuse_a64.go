@@ -1293,8 +1293,7 @@ func a64SpliceLoop(b *strings.Builder, loop *simdfuse.Loop, pool *ConstPool, off
 	}
 	step := func() error {
 		for _, hp := range a64SortedHostPtrs(hostPtrs) {
-			fmt.Fprintf(b, "\tADD R20, %s, %s\n", a64FusedArgReg(1+hp.scalar), hp.reg)
-			hp.bias = 0
+			hp.start(b)
 		}
 		var err error
 		var trap bool
@@ -1326,7 +1325,7 @@ func a64SpliceLoop(b *strings.Builder, loop *simdfuse.Loop, pool *ConstPool, off
 			} else if bump.Delta >= 0 && bump.Delta < 4096 {
 				fmt.Fprintf(b, "\t%s $%d, %s, %s\n", bumpImm, bump.Delta, reg, reg)
 			} else {
-				fmt.Fprintf(b, "\tMOVD $%d, R22\n", int64(uint32(bump.Delta)))
+				fmt.Fprintf(b, "\tMOVD $%d, R22\n", bump.Delta)
 				fmt.Fprintf(b, "\t%s R22, %s, %s\n", bumpAdd, reg, reg)
 			}
 		}
@@ -1354,28 +1353,34 @@ func a64SpliceLoop(b *strings.Builder, loop *simdfuse.Loop, pool *ConstPool, off
 		// program's.
 		mainLabel := "gcasmfxlm" + site
 		tailLabel := "gcasmfxlt" + site
-		fmt.Fprintf(b, "%s:\n", mainLabel)
 		fmt.Fprintf(b, "\t%s $%d, %s\n", cmpOp, loop.Dec*int32(unroll), counterReg)
 		fmt.Fprintf(b, "\tBLO %s\n", tailLabel)
+		fmt.Fprintf(b, "%s:\n", mainLabel)
 		for k := 0; k < unroll; k++ {
 			if err := step(); err != nil {
 				return false, false, err
 			}
 		}
-		fmt.Fprintf(b, "\tB %s\n", mainLabel)
-		fmt.Fprintf(b, "%s:\n", tailLabel)
+		fmt.Fprintf(b, "\t%s $%d, %s\n", cmpOp, loop.Dec*int32(unroll), counterReg)
+		fmt.Fprintf(b, "\tBHS %s\n", mainLabel)
 		if loop.PreTest {
+			fmt.Fprintf(b, "%s:\n", tailLabel)
 			fmt.Fprintf(b, "\t%s $%d, %s\n", cmpOp, loop.Dec, counterReg)
 			fmt.Fprintf(b, "\tBLO %s\n", exitLabel)
+			if err := step(); err != nil {
+				return false, false, err
+			}
+			fmt.Fprintf(b, "\tB %s\n", tailLabel)
 		} else {
-			// Do-while callers guarantee a non-zero multiple of Dec, so
-			// the fast lane may have consumed everything.
+			// The fast lane may have consumed everything. A do-while loop
+			// that enters with 0 runs, and its counter wraps.
 			fmt.Fprintf(b, "\t%s %s, %s\n", cbzOp, counterReg, exitLabel)
+			fmt.Fprintf(b, "%s:\n", tailLabel)
+			if err := step(); err != nil {
+				return false, false, err
+			}
+			fmt.Fprintf(b, "\t%s %s, %s\n", cbnzOp, counterReg, tailLabel)
 		}
-		if err := step(); err != nil {
-			return false, false, err
-		}
-		fmt.Fprintf(b, "\tB %s\n", tailLabel)
 		fmt.Fprintf(b, "%s:\n", exitLabel)
 	} else {
 		fmt.Fprintf(b, "%s:\n", loopLabel)

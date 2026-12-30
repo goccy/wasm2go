@@ -83,6 +83,112 @@ func TestA64LoopCheckHoisting(t *testing.T) {
 	}
 }
 
+// The address operand of a load may wrap at 2^32 while the lowest one of the
+// pointer is in memory only if it is more than 2^17 ahead of it. The loads
+// then keep their own range tests. The offset of an access never wraps.
+func TestLoopTestWithFarLoad(t *testing.T) {
+	for _, tt := range []struct {
+		name            string
+		operand, offset int32
+		addr64          bool
+		tests           int
+	}{
+		{"operand 2^17 ahead", 1 << 17, 0, false, 2},
+		{"operand further ahead", 1<<17 + 1, 0, false, 1},
+		{"operand further ahead, memory64", 1<<17 + 1, 0, true, 2},
+		{"offset further ahead", 0, 1<<17 + 1, false, 2},
+	} {
+		loop := hoistLoop(false)
+		loop.Tree.Addr64 = tt.addr64
+		loop.Tree.Nodes[1].Args = []simdfuse.Arg{
+			{Kind: simdfuse.ArgSum, Index: 0, Const: tt.operand}, {Kind: simdfuse.ArgConst, Const: tt.offset},
+		}
+		var b strings.Builder
+		spliced, _, err := a64SpliceLoop(&b, loop, &ConstPool{}, fuseTestOffs, "0", false)
+		if err != nil || !spliced {
+			t.Fatalf("%s: spliced=%v err=%v", tt.name, spliced, err)
+		}
+		if pro, _ := prologueAndBody(t, b.String()); strings.Count(pro, "BLO "+a64SimdMemTrapLabel) != tt.tests {
+			t.Errorf("%s: want the tests of %d pointers before the loop:\n%s", tt.name, tt.tests, pro)
+		}
+	}
+}
+
+// A load that relies on the range test of the load before it must not start
+// from an address that only a later load tests: the sum of the later one may
+// wrap at another address, and the load would then read 4 GiB too far.
+func TestHostPointerStartsFromTestedAddress(t *testing.T) {
+	cst := func(c int32) simdfuse.Arg { return simdfuse.Arg{Kind: simdfuse.ArgConst, Const: c} }
+	load := func(op string, at int32, window ...simdfuse.Arg) simdfuse.Node {
+		return simdfuse.Node{Op: op, Args: append([]simdfuse.Arg{{Kind: simdfuse.ArgSum, Const: at}, cst(0)}, window...)}
+	}
+	for _, tt := range []struct {
+		name  string
+		nodes []simdfuse.Node
+		low   int64
+	}{
+		{"a group of loads", []simdfuse.Node{
+			load("v128_load_rng", 48, cst(-48), cst(64)), load("v128_load_nc", 32), load("v128_load_nc", 0),
+		}, 0},
+		{"a load after the group", []simdfuse.Node{
+			load("v128_load_rng", 48, cst(-16), cst(32)), load("v128_load_nc", 32), load("v128_load32_splat", 0),
+		}, 32},
+		{"two groups", []simdfuse.Node{
+			load("v128_load_rng", 48, cst(-16), cst(32)), load("v128_load_nc", 32),
+			load("v128_load_rng", 16, cst(-16), cst(32)), load("v128_load_nc", 0),
+		}, 32},
+	} {
+		loop := &simdfuse.Loop{
+			Tree:  &simdfuse.Tree{NumScalars: 1, Nodes: tt.nodes},
+			Bumps: []simdfuse.LoopBump{{Scalar: 0, Delta: 64, DeltaScalar: -1}},
+		}
+		if hp := a64LoopHostPtrs(loop, []string{"R11"})[0]; hp == nil || hp.low != tt.low {
+			t.Errorf("%s: the pointer is %+v, want it to start at %d", tt.name, hp, tt.low)
+		}
+	}
+}
+
+// A loop may run so often that a pointer goes 2^64 or further. It then traps
+// at the pages past the memory, also where the test before the loop takes the
+// distance for a short one: only the text shows whether the test sees it.
+func TestLoopTestOfLongDistance(t *testing.T) {
+	wide, narrow := hoistLoop(true), hoistLoop(true)
+	wide.CounterWide, wide.Tree.Addr64 = true, true
+	narrow.Tree.Addr64 = true
+	for _, tt := range []struct {
+		name   string
+		splice func(*strings.Builder) (bool, bool, error)
+		want   string
+	}{
+		{"amd64", func(b *strings.Builder) (bool, bool, error) {
+			return x64SpliceLoop(b, wide, &ConstPool{}, fuseTestOffs, "0", false, 0)
+		}, "\tIMUL3Q $32, AX, AX\n\tJCS " + x64SimdMemTrapLabel + "\n"},
+		{"arm64", func(b *strings.Builder) (bool, bool, error) {
+			return a64SpliceLoop(b, wide, &ConstPool{}, fuseTestOffs, "0", false)
+		}, "\tUMULH R26, R27, R22\n\tCBNZ R22, " + a64SimdMemTrapLabel + "\n"},
+		// A counter of 32 bits that starts at 0 stands for 2^32 iterations.
+		{"arm64, from 0", func(b *strings.Builder) (bool, bool, error) {
+			return a64SpliceLoop(b, hoistLoop(false), &ConstPool{}, fuseTestOffs, "0", false)
+		}, "\tSUBW $1, " + a64FusedArgReg(3) + ", R27\n"},
+		// The lowest counter is the highest one after the first iteration.
+		{"amd64, to a floor", func(b *strings.Builder) (bool, bool, error) {
+			return x64SpliceLoop(b, narrow, &ConstPool{}, fuseTestOffs, "0", false, 0)
+		}, "\tLEAL -1(" + x64FusedArgRegs[3] + "), AX\n\tSUBL $1, AX\n\tJLT "},
+		{"arm64, to a floor", func(b *strings.Builder) (bool, bool, error) {
+			return a64SpliceLoop(b, narrow, &ConstPool{}, fuseTestOffs, "0", false)
+		}, "\tSUBW $1, " + a64FusedArgReg(3) + ", R27\n\tSUBSW $1, R27, R27\n\tCSEL GE, R27, ZR, R27\n"},
+	} {
+		var b strings.Builder
+		spliced, _, err := tt.splice(&b)
+		if err != nil || !spliced {
+			t.Fatalf("%s: spliced=%v err=%v", tt.name, spliced, err)
+		}
+		if pro, _ := prologueAndBody(t, b.String()); !strings.Contains(pro, tt.want) {
+			t.Errorf("%s: no\n%sbefore the loop:\n%s", tt.name, tt.want, pro)
+		}
+	}
+}
+
 func TestA64LoopCheckHoistingSkipsPreTest(t *testing.T) {
 	l := hoistLoop(false)
 	l.PreTest = true

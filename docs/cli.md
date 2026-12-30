@@ -43,7 +43,7 @@ runtime) is derived from the input.
 | `-pure` | Emit Go bodies only: no assembly, no architecture build constraints. |
 | `-outline` | Outline loops of at least this many SSA values into their own functions (0 disables). |
 | `-simd-unroll` | Unroll eligible SIMD loops by this factor (2..8; 0 disables). |
-| `-fuse-loops` | Fuse countdown loops around fused SIMD regions into single assembly splices. |
+| `-fuse-loops` | Fuse countdown loops around fused SIMD regions into single assembly splices. On amd64, such a loop of a memory64 module that would leave memory traps before its first iteration, so the stores of its earlier iterations are not done. |
 | `-fuse-loop-unroll` | In-splice unroll factor for fused loops (2..8; 0 disables). |
 | `-f16-table` | Replace the reads of the module's f16->f32 lookup table (found from the module) with the conversion instruction. Only for a module whose table holds the IEEE conversion whenever it is read: the translator cannot know what memory holds at run time. |
 | `-fast-math` | Allow assembly splices that trade wasm bit-exactness for native-style rounding. |

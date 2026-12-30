@@ -225,8 +225,8 @@ func (t *Tree) F32Homes() ([]int, int) {
 // each iteration the counter scalar is decremented by Dec, the bump
 // scalars advance by their deltas (mod 2^32, like Add32), the carried
 // pair inputs take their mapped roots' values, and the loop repeats
-// while the counter is non-zero. Callers guarantee the initial
-// counter is non-zero and a multiple of Dec.
+// while the counter is non-zero. An initial counter of zero, or one that
+// is no multiple of Dec, wraps like any other.
 type Loop struct {
 	Tree *Tree
 	// CarriedPairs maps pair-argument index -> node index: at entry
@@ -252,8 +252,8 @@ type Loop struct {
 	// the pointers and counter the code after the loop still reads.
 	ExitScalars []int
 	// PreTest marks the while-form (counter tested BEFORE the first
-	// iteration); false is the do-while form, whose callers guarantee
-	// a non-zero initial counter.
+	// iteration); false is the do-while form, whose first iteration
+	// runs whatever the counter is: one of 0 wraps.
 	PreTest bool
 	// ExitGT switches the do-while backedge from the exact-zero
 	// (non-equal) test to a SIGNED greater-than test against
