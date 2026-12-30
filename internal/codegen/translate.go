@@ -2682,17 +2682,8 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 				Rhs: []ast.Expr{maxRhs},
 			})
 		} else {
-			// No declared maximum: cap at the wasm32 4 GiB limit; a
-			// memory64 is unlimited here (memoryGrow64 applies the
-			// mem64 hard cap), which is the entire point of memory64.
-			maxRhs := ast.Expr(uintLit(1 << 32))
-			if mem.Is64 {
-				maxRhs = uintLit(0)
-				if t.memInstanceLimit() {
-					// The limit the instance's accesses are compared with.
-					maxRhs = uintLit(t.linearMemoryLimit())
-				}
-			}
+			// No declared maximum: cap at the limit of the module's memory.
+			maxRhs := ast.Expr(uintLit(t.linearMemoryLimit()))
 			if memFromArg {
 				maxRhs = handedMaxExpr
 			}

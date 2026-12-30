@@ -1012,7 +1012,7 @@ func memoryGrow(m *Module, n int32) int32 {
 		return -1
 	}
 	want := cur + uint64(n)*65536
-	if m.maxMem != 0 && want > m.maxMem {
+	if want > m.maxMem {
 		return -1
 	}
 	if want > wasmMemHardCap() {
@@ -1059,12 +1059,7 @@ func memoryGrow(m *Module, n int32) int32 {
 	if newCap < want {
 		newCap = want
 	}
-	if m.maxMem != 0 && newCap > m.maxMem {
-		newCap = m.maxMem
-	}
-	if newCap > wasmMemHardCap() {
-		newCap = wasmMemHardCap()
-	}
+	newCap = min(newCap, m.maxMem, wasmMemHardCap())
 	// The new backing array is a guarded reservation where the host has
 	// them, so a caller-supplied memory that outgrows itself stays confined.
 	grown, err := adoptLinearMemory(m, want, newCap)
@@ -3750,14 +3745,9 @@ func memoryGrow64(m *Module, n int64) int64 {
 		return -1
 	}
 	want := cur + uint64(n)*65536
-	if want < cur || want > mem64HardCap() || want > linearMemoryLimit {
+	if want < cur || want > m.maxMem || want > mem64HardCap() || want > linearMemoryLimit {
 		// linearMemoryLimit is the most the memory may grow to, in every
 		// build: past it, its accesses are no longer confined.
-		return -1
-	}
-	// maxMem 0 is no maximum, except where it is the instance's limit
-	// (linearMemoryInstanceLimit): its accesses are compared with it.
-	if (m.maxMem != 0 || linearMemoryInstanceLimit) && want > m.maxMem {
 		return -1
 	}
 	if m.memShared {
@@ -3792,10 +3782,7 @@ func memoryGrow64(m *Module, n int64) int64 {
 	if newCap < want {
 		newCap = want
 	}
-	if m.maxMem != 0 && newCap > m.maxMem {
-		newCap = m.maxMem
-	}
-	newCap = min(newCap, mem64HardCap(), linearMemoryLimit)
+	newCap = min(newCap, m.maxMem, mem64HardCap(), linearMemoryLimit)
 	// As memoryGrow: the new backing array is a guarded reservation where
 	// the host has them.
 	grown, err := adoptLinearMemory(m, want, newCap)

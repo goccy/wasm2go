@@ -19,6 +19,7 @@ import (
 func newTestModule(memory []byte) *Module {
 	m := &Module{
 		memory:  memory,
+		maxMem:  1 << 32,
 		memMu:   &sync.Mutex{},
 		memSize: &atomic.Uint64{},
 		threads: &threadPool{},
