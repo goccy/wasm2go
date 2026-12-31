@@ -34,6 +34,7 @@ func TestGcasmSimdDifferential(t *testing.T) {
 
 import (
 	"fmt"
+	"math"
 
 	"prog/pkg"
 )
@@ -41,12 +42,14 @@ import (
 func main() {
 	m := pkg.New()
 	fmt.Println(m.Intarith(-123456, 789), m.Widen(-32768, 32767), m.Memv(0), m.Shuf(0x55), m.Cmpmask(-5, 3))
+	fmt.Printf("%#x\n", uint64(m.Minmaxnan(math.Float64frombits(0x7ff8000000000000), math.Float32frombits(0x7fc00000))))
 }
 `
 
 	// Values verified against the wazero reference in the codegen
-	// fixture test; every configuration must reproduce them.
-	const want = "1646524174 2147451134 437725748 176 131342"
+	// fixture test; every configuration must reproduce them. The last
+	// one is 4 * 0x7ff8000000000000 + 4 * 0x7fc000007fc00000.
+	const want = "1646524174 2147451134 437725748 176 131342\n0xfee00001ff000000"
 
 	// Two backends over the same fixed expectations: the gcasm asm
 	// bundle (with fused splices) and the pure ABIInternal reference.

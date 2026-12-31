@@ -249,6 +249,7 @@ var fixtures = []fixture{
 			{export: "fcmp", args: []uint64{0x7fc00000 /* NaN */, 0x3f800000 /* 1.0 */}, argTypes: []wasm.ValType{wasm.ValF32, wasm.ValF32}, resType: wasm.ValI32},
 			{export: "fcmp", args: []uint64{0x80000000 /* -0 */, 0x00000000 /* +0 */}, argTypes: []wasm.ValType{wasm.ValF32, wasm.ValF32}, resType: wasm.ValI32},
 			{export: "fcmp", args: []uint64{0x3f800000, 0x40000000}, argTypes: []wasm.ValType{wasm.ValF32, wasm.ValF32}, resType: wasm.ValI32},
+			{export: "minmaxnan", args: []uint64{0x7ff8000000000000 /* NaN */, 0x7fc00000 /* NaN */}, argTypes: []wasm.ValType{wasm.ValF64, wasm.ValF32}, resType: wasm.ValI64},
 			{export: "conv", args: []uint64{0x4f800000 /* 2^32 */}, argTypes: []wasm.ValType{wasm.ValF32}, resType: wasm.ValI32},
 			{export: "conv", args: []uint64{0xcf000000 /* -2^31 */}, argTypes: []wasm.ValType{wasm.ValF32}, resType: wasm.ValI32},
 			{export: "conv", args: []uint64{0x7fc00000 /* NaN */}, argTypes: []wasm.ValType{wasm.ValF32}, resType: wasm.ValI32},

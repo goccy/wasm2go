@@ -1,8 +1,8 @@
 ;; SIMD coverage fixture, differential-tested against wazero: each export
 ;; builds vectors from its scalar arguments, runs one op family, and folds
 ;; the result back to a scalar. NaN-producing float results are only
-;; observed through comparisons/bitmasks so the reference run compares
-;; bit-exactly.
+;; observed through comparisons/bitmasks, or without their sign where the
+;; NaN is canonical, so the reference run compares bit-exactly.
 (module
   (memory 1)
   (data (i32.const 64) "\01\02\03\04\05\06\07\08\09\0a\0b\0c\0d\0e\0f\10")
@@ -192,6 +192,31 @@
         (f32x4.max (local.get $a) (local.get $b))
         (f32x4.max (local.get $a) (local.get $b))))))
     (local.get $r))
+
+  ;; The sum of the bits of the NaNs that min and max give, without their signs,
+  ;; which the specification leaves open. The NaN is the first and the second
+  ;; operand; the other one has a bit set where a canonical NaN has none.
+  (func (export "minmaxnan") (param f64 f32) (result i64)
+    (local $a v128) (local $b v128) (local $c v128)
+    (local.set $a (f64x2.splat (local.get 0)))
+    (local.set $b (f32x4.splat (local.get 1)))
+    (local.set $c (v128.const i32x4 1 1 1 1))
+    (i64x2.extract_lane 0
+      (i64x2.add
+        (i64x2.add
+          (i64x2.add
+            (f64x2.abs (f64x2.min (local.get $a) (local.get $c)))
+            (f64x2.abs (f64x2.min (local.get $c) (local.get $a))))
+          (i64x2.add
+            (f64x2.abs (f64x2.max (local.get $a) (local.get $c)))
+            (f64x2.abs (f64x2.max (local.get $c) (local.get $a)))))
+        (i64x2.add
+          (i64x2.add
+            (f32x4.abs (f32x4.min (local.get $b) (local.get $c)))
+            (f32x4.abs (f32x4.min (local.get $c) (local.get $b))))
+          (i64x2.add
+            (f32x4.abs (f32x4.max (local.get $b) (local.get $c)))
+            (f32x4.abs (f32x4.max (local.get $c) (local.get $b))))))))
 
   ;; trunc_sat conversions.
   (func (export "conv") (param f32) (result i32)
