@@ -1145,8 +1145,10 @@ func hostConnect(fd int, a wasiSockAddr, hostPath string) error {
 // hostConnectDone reports whether the connection socket fd started has
 // ended (again: not yet), and how: as Go's package net finds out (netFD's
 // connect), SO_ERROR gives the failure, and with none, getpeername tells a
-// connection made from one still under way.
+// connection made from one still under way. It is asked for the peer first:
+// macOS has EINVAL for one that failed, whose failure SO_ERROR then gives.
 func hostConnectDone(fd int) (again bool, err error) {
+	_, noPeer := syscall.Getpeername(fd)
 	failure, err := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_ERROR)
 	if err != nil {
 		return false, os.NewSyscallError("getsockopt", err)
@@ -1156,13 +1158,13 @@ func hostConnectDone(fd int) (again bool, err error) {
 		return true, nil
 	case 0:
 		// woken without the connection made (Go's issues 14548, 19289)
-		switch _, err := syscall.Getpeername(fd); err {
+		switch noPeer {
 		case nil:
 			return false, nil
 		case syscall.ENOTCONN:
 			return true, nil
 		default:
-			return false, os.NewSyscallError("getpeername", err)
+			return false, os.NewSyscallError("getpeername", noPeer)
 		}
 	default:
 		return false, os.NewSyscallError("connect", e)

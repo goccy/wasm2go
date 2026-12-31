@@ -174,7 +174,18 @@ func TestOpenOfAFIFOThatCannotBeUnblocked(t *testing.T) {
 		t.Fatal(err)
 	}
 	closeAtEnd(t, reader)
-	if n, err := reader.Read(make([]byte, 1)); n != 0 || err == nil {
+	// The reads do not wait: macOS sometimes does not wake a read that waits
+	// when the last writer closes.
+	fd := int(reader.Fd())
+	if err := syscall.SetNonblock(fd, true); err != nil {
+		t.Fatal(err)
+	}
+	n, err := syscall.Read(fd, make([]byte, 1))
+	for errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EINTR) {
+		runtime.Gosched()
+		n, err = syscall.Read(fd, make([]byte, 1))
+	}
+	if n != 0 || err != nil {
 		t.Fatalf("read = %d, %v; want the end of input", n, err)
 	}
 }
