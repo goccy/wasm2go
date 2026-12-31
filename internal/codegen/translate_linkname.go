@@ -134,8 +134,10 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 	// Step 4: main pass. Populates chunkExtraDecls + linkname forwards
 	// on callerChunk == chunkMain. Mutates t.imports with main's own needs.
 	t.currentChunk = chunkMain
-	mainDecls := []ast.Decl{}
-	mainDecls = append(mainDecls, t.emitNewFuncs()...)
+	mainDecls, err := t.emitNewFuncs()
+	if err != nil {
+		return Result{}, err
+	}
 	mainDecls = append(mainDecls, t.elemInitChunks...)
 	mainDecls = append(mainDecls, t.emitTailLoops()...)
 	exports, exportDecls, err := t.emitExportWrappers()
