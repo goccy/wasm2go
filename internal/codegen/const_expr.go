@@ -14,10 +14,9 @@ import (
 
 // evalConstExprI64 evaluates a wasm constant expression that must produce an
 // integer value (i32 or i64). Used for data/element segment offsets and
-// integer global initializers. The value of an imported global, which is not
-// known here, is an error: as an offset it is not supported yet, and a global
-// has it from Global.InitGlobal. The expression bytes include the trailing
-// 0x0b end byte.
+// integer global initializers. The value of an imported global is not known
+// here (see wasm.ConstGlobal). The expression bytes include the trailing 0x0b
+// end byte.
 func evalConstExprI64(expr []byte, m *wasm.Module) (int64, error) {
 	if len(expr) == 0 {
 		return 0, fmt.Errorf("empty const expr")
@@ -36,8 +35,6 @@ func evalConstExprI64(expr []byte, m *wasm.Module) (int64, error) {
 			return 0, err
 		}
 		return v, nil
-	case 0x23: // global.get
-		return 0, fmt.Errorf("an offset that is the value of an imported global is not supported")
 	}
 	return 0, fmt.Errorf("unsupported const-expr opcode 0x%02x", op)
 }

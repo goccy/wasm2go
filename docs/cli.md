@@ -73,9 +73,14 @@ copies of the variables, whatever the host returns for it. An `Inv_*` function
 that ends with a trap sets the variables back to what they were, like the
 module's own.
 
+Data and element segments can take their offsets from an imported global, as
+position-independent modules do. Every constructor copies such a data segment,
+and the active ones after it, into the memory, also `NewWithMemory`;
+`NewFromSnapshot` has them in its memory. `InstallDataSegments` leaves them out.
+
 A global that is a function reference, and a variable in a module that starts
-threads, cannot be imported. Data and element segments cannot take their
-offsets from an imported global.
+threads, cannot be imported. The elements of a 64-bit table cannot take their
+offsets from an imported global, nor follow elements that do.
 
 ## Diagnostics
 

@@ -72,7 +72,9 @@ The host runs the joined instances and waits for them itself
 instances use the first instance's WASI host, and only the first gives the
 memory back (`ReleaseMemory`). `NewWithMemory` runs a joined instance's start
 function before `JoinAgent` joins it, so the memory must be initialized by
-then.
+then. It also copies the data segments whose place an
+[imported global](cli.md#imports) gives, and the active ones after them, over
+what the first instance has written there.
 
 ## Platforms
 

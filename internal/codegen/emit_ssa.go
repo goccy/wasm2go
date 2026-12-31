@@ -1419,10 +1419,7 @@ func (em *ssaEmitter) emitSideEffectStmt(v *ssa.Value, emit func(*ssa.Value) (as
 			Args: []ast.Expr{newID("m"), dst, val, n},
 		}}, nil
 	case ssa.OpMemoryInit:
-		initName := "memoryInit"
-		if em.mem64 {
-			initName = "memoryInit64"
-		}
+		initName := em.t.memoryInit()
 		em.useHelper(initName)
 		dst, err := emit(v.Args[0])
 		if err != nil {
