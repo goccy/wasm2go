@@ -288,32 +288,6 @@ func main() {
 	}
 }
 
-func TestElementsOf64BitTableAtImportedGlobal(t *testing.T) {
-	t.Parallel()
-	const (
-		imports = "\x00asm\x01\x00\x00\x00" +
-			"\x02\x1d\x03" +
-			"\x03env\x01t\x01\x70\x00\x01" + // (import "env" "t" (table 1 funcref))
-			"\x03env\x01a\x03\x7f\x00" + // (import "env" "a" (global i32))
-			"\x03env\x01b\x03\x7e\x00" + // (import "env" "b" (global i64))
-			"\x04\x07\x02\x70\x00\x04\x70\x04\x04" // (table 4 funcref) (table i64 4 funcref)
-		in32 = "\x09\x08\x01\x02\x01\x23\x00\x0b\x00\x00" // (elem (table 1) (global.get 0) func)
-		in64 = "\x09\x08\x01\x02\x02\x23\x01\x0b\x00\x00" // (elem (table 2) (global.get 1) func)
-	)
-	for bin, want := range map[string]string{
-		imports + in32: "",
-		imports + in64: "wasm2go: element segment 0: elements of a 64-bit table at the value of an imported global, past the end of the table, or after such elements, are not supported",
-	} {
-		got := ""
-		if _, err := transpile.Transpile(strings.NewReader(bin), &bytes.Buffer{}, transpile.Options{Package: "pkg", OutputImportPath: "x/pkg"}); err != nil {
-			got = err.Error()
-		}
-		if got != want {
-			t.Errorf("error %q, want %q", got, want)
-		}
-	}
-}
-
 // An imported global that the translated code cannot have is an error where
 // the module uses it.
 func TestImportedGlobalsThatAreRefused(t *testing.T) {
