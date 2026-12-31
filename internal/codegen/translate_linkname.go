@@ -94,7 +94,8 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 		}
 	}
 
-	// Step 2: emit helpers (adds helpers' stdlib imports to t.imports).
+	// Step 2: emit base's helpers (adds their stdlib imports to t.imports).
+	t.currentChunk = chunkBase
 	helpers, err := t.emitHelpers()
 	if err != nil {
 		return Result{}, err
@@ -104,7 +105,6 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 	// wasm imports wasi_snapshot_preview1). Lives in base/ so NewWASI
 	// can return *WasiStubs alongside *Module. Imports merged into
 	// t.imports so they land in the snapshot below.
-	t.currentChunk = chunkBase
 	wasiDecls, wasiImports, err := t.emitWasip1Native()
 	if err != nil {
 		return Result{}, err

@@ -23,13 +23,21 @@ type importedGlobal struct {
 	field uint32
 }
 
-// findImportedGlobals sets t.importedGlobals. It returns an error for a global
-// that the host cannot give.
-func (t *translator) findImportedGlobals() error {
-	used, err := lower.UsedImportedGlobals(t.mod, t.funcReachable)
+// findImports finds the globals and tables that the module has from the host.
+func (t *translator) findImports() error {
+	globals, tables, err := lower.UsedImports(t.mod, t.funcReachable)
 	if err != nil {
 		return err
 	}
+	if err := t.findImportedGlobals(globals); err != nil {
+		return err
+	}
+	return t.shareTables(tables)
+}
+
+// findImportedGlobals sets t.importedGlobals to those of used. It returns an
+// error for a global that the host cannot give.
+func (t *translator) findImportedGlobals(used map[uint32]wasm.Import) error {
 	t.importedGlobals = map[uint32]importedGlobal{}
 	fields := map[importKey]uint32{}
 	for idx := range t.mod.NumImportedGlobals {

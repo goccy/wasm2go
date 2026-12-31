@@ -1870,9 +1870,6 @@ func readCallIndirect(r *wasm.InstrReader) (call IndirectCall, err error) {
 // callIndirect lowers a call through a table, which may leave an exception
 // pending.
 func (ls *lowerState) callIndirect(call IndirectCall) error {
-	if err := ls.mod.UsableTable(call.Table); err != nil {
-		return fmt.Errorf("call_indirect: %w", err)
-	}
 	ft := ls.mod.Types[call.Type]
 	if slices.ContainsFunc(slices.Concat(ft.Params, ft.Results), wasm.ValType.IsTypedRef) {
 		// The function called must be of this type, of which only a part is known.

@@ -139,7 +139,8 @@ type Options struct {
 	// A non-nil list also limits the per-export wrappers to the named
 	// exports and the fork child export; bulk-dispatch exports are not
 	// affected. An exported global the list names gets an accessor that
-	// returns its value.
+	// returns its value, and a table one that returns what an instance that
+	// imports it takes.
 	EntryExports []string
 	// Memory64Max is the most bytes a memory64 linear memory that declares
 	// no maximum may grow to; 0 is 4 GiB. Rounded up to whole wasm pages.
@@ -345,11 +346,6 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 			return Result{}, fmt.Errorf("wasm2go: table %d: a minimum of %d elements is not supported", m.NumImportedTables+uint32(i), tab.Limits.Min)
 		}
 	}
-	for i, elem := range m.Elements {
-		if err := m.UsableTable(elem.TableIdx); err != nil && elem.Offset != nil && (elem.Passive || len(elem.FuncIdxs) > 0) {
-			return Result{}, fmt.Errorf("wasm2go: element[%d]: %w", i, err)
-		}
-	}
 	t.collectImportModules()
 	if t.wasmImportsWasi() && len(m.MemorySpace()) == 0 {
 		// The WASI implementation works on the memory of the guest. One
@@ -449,29 +445,6 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	}
 	t.callees = callees
 
-	// The operand-slot count the Module's exception state needs. Zero when
-	// the module declares no tags, which also switches the whole EH
-	// machinery off.
-	t.excSlots = lower.ExceptionSlots(m)
-	if t.excSlots > 0 {
-		// Which functions can leave an exception pending — the set the
-		// lowering consults to decide where a post-call check is needed.
-		abs := map[uint32][]uint32{}
-		for i, cs := range callees {
-			idx := m.NumImportedFuncs + uint32(i)
-			out := make([]uint32, 0, len(cs))
-			for _, c := range cs {
-				out = append(out, m.NumImportedFuncs+c)
-			}
-			abs[idx] = out
-		}
-		ts, err := lower.ComputeThrowSet(m, abs)
-		if err != nil {
-			return Result{}, fmt.Errorf("throw analysis: %w", err)
-		}
-		t.throwSet = ts
-	}
-
 	// Whole-function dead-code elimination: compute which functions are
 	// reachable from the module's entry points, so the dead ones (a
 	// C++→wasm build leaves thousands) are never emitted.
@@ -503,11 +476,35 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 			return Result{}, err
 		}
 	}
-	if err := t.findImportedGlobals(); err != nil {
+	if err := t.findImports(); err != nil {
 		return Result{}, err
 	}
 	if err := t.findFuncrefs(); err != nil {
 		return Result{}, err
+	}
+
+	// The operand-slot count the Module's exception state needs. Zero when
+	// the module declares no tags, which also switches the whole EH
+	// machinery off.
+	t.excSlots = lower.ExceptionSlots(m)
+	if t.excSlots > 0 {
+		// Which functions can leave an exception pending — the set the
+		// lowering consults to decide where a post-call check is needed. It
+		// depends on the tables that others can change (see findImports).
+		abs := map[uint32][]uint32{}
+		for i, cs := range callees {
+			idx := m.NumImportedFuncs + uint32(i)
+			out := make([]uint32, 0, len(cs))
+			for _, c := range cs {
+				out = append(out, m.NumImportedFuncs+c)
+			}
+			abs[idx] = out
+		}
+		ts, err := lower.ComputeThrowSet(m, abs)
+		if err != nil {
+			return Result{}, fmt.Errorf("throw analysis: %w", err)
+		}
+		t.throwSet = ts
 	}
 	t.nameImports()
 	for _, imp := range m.Imports {
@@ -1168,11 +1165,6 @@ func (t *translator) fieldRef(field string) ast.Expr {
 	return &ast.SelectorExpr{X: newID("m"), Sel: newID(t.fieldName(field))}
 }
 
-// tableRef returns the field of the table at the given table index.
-func (t *translator) tableRef(idx uint32) ast.Expr {
-	return t.fieldRef(fmt.Sprintf("t%d", idx-t.mod.NumImportedTables))
-}
-
 // importFieldRef returns `m.<field>` of the field that holds the host's
 // implementation of the import module mod.
 func (t *translator) importFieldRef(mod string) ast.Expr {
@@ -1815,10 +1807,10 @@ func (t *translator) emitImportInterfaces() []ast.Decl {
 	if len(t.mod.Imports) == 0 {
 		return nil
 	}
-	// Functions and globals become interface methods, which the Go embedder
-	// implements. Imports of other kinds (tags for EH, e.g. __c_longjmp, plus
-	// table/memory) and internal ones (goroutine-backed thread-spawn) never
-	// surface. An import made more than once is one method:
+	// Functions, globals and tables become interface methods, which the Go
+	// embedder implements. Imports of other kinds (tags for EH, e.g.
+	// __c_longjmp, and memories) and internal ones (goroutine-backed
+	// thread-spawn) never surface. An import made more than once is one method:
 	// wasip1_posix_extension's join wasi_snapshot_preview1's interface (see
 	// servingModule), for one.
 	methods := map[string][]*ast.Field{}
@@ -1830,11 +1822,15 @@ func (t *translator) emitImportInterfaces() []ast.Decl {
 		}
 		seen[key] = true
 		var sig *ast.FuncType
-		if imp.Kind == wasm.ImportGlobal {
-			sig = t.funcSignature(wasm.FuncType{}, true /*withModuleParam*/)
-			sig.Results = &ast.FieldList{List: []*ast.Field{{Type: importedGlobalType(imp)}}}
-		} else {
+		if imp.Kind == wasm.ImportFunc {
 			sig = t.funcSignature(t.mod.Types[imp.TypeIdx], true /*withModuleParam*/)
+		} else {
+			typ := tableType(imp.Table)
+			if imp.Kind == wasm.ImportGlobal {
+				typ = importedGlobalType(imp)
+			}
+			sig = t.funcSignature(wasm.FuncType{}, true /*withModuleParam*/)
+			sig.Results = &ast.FieldList{List: []*ast.Field{{Type: typ}}}
 		}
 		methods[key.module] = append(methods[key.module], &ast.Field{
 			Names: []*ast.Ident{newID(t.importMethodName(imp))},
@@ -1957,12 +1953,9 @@ func (t *translator) emitModuleStruct() ast.Decl {
 			})
 	}
 
-	for i := range t.mod.Tables {
-		fields = append(fields, &ast.Field{
-			Names: []*ast.Ident{newID(t.fieldName(fmt.Sprintf("t%d", i)))},
-			Type:  &ast.ArrayType{Elt: newID("any")},
-		})
-	}
+	t.eachTable(func(_ uint32, field string, tab wasm.TableType) {
+		fields = append(fields, &ast.Field{Names: []*ast.Ident{newID(t.fieldName(field))}, Type: tableType(tab)})
+	})
 	for i := range t.passiveElements() {
 		fields = append(fields, &ast.Field{
 			Names: []*ast.Ident{newID(t.fieldName(fmt.Sprintf("e%d", i)))},
@@ -2198,8 +2191,8 @@ func (t *translator) forkChildExport() (funcIdx uint32, ok bool) {
 // isForkChild reports whether funcIdx, the function of the export
 // forkChildExportName, can be a fork child entry: it is of type () -> i32,
 // and mod has what a fork needs, the wasi runtime and a linear memory. The
-// constructor of the child must not place elements where the host says: it can
-// say something else each time.
+// constructor of the child must not place elements where the host says, which
+// can be another place each time, nor into a table of the host.
 func isForkChild(mod *wasm.Module, funcIdx uint32) bool {
 	if len(mod.MemorySpace()) == 0 || !slices.ContainsFunc(mod.Imports, func(imp wasm.Import) bool {
 		return !importHandledInternally(imp) && servedByWASI(imp.Module)
@@ -2799,19 +2792,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 		t.use("unsafe")
 	}
 
-	for i, tab := range t.mod.Tables {
-		body.List = append(body.List, &ast.AssignStmt{
-			Tok: token.ASSIGN,
-			Lhs: []ast.Expr{t.tableRef(t.mod.NumImportedTables + uint32(i))},
-			Rhs: []ast.Expr{&ast.CallExpr{
-				Fun: newID("make"),
-				Args: []ast.Expr{
-					&ast.ArrayType{Elt: newID("any")},
-					uintLit(tab.Limits.Min),
-				},
-			}},
-		})
-	}
+	body.List = append(body.List, t.makeTables()...)
 
 	// Initialize defined globals from their constant init expressions.
 	// Integer and float globals decode through distinct const-expr
@@ -2951,6 +2932,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 			}
 		}
 	}
+	body.List = append(body.List, t.leaveElements()...)
 
 	// Data segments: copy bytes into m.memory at each const-expr offset.
 	// When DataSidecar is on, all segments are concatenated into a single
@@ -4147,8 +4129,8 @@ func (t *translator) emitExportWrappers() ([]exportFunc, []ast.Decl, error) {
 		}
 	}
 	for _, exp := range t.mod.Exports {
-		if exp.Kind == wasm.ExportGlobal && entryExports[exp.Name] {
-			decl, err := t.emitGlobalExportAccessor(exp)
+		if (exp.Kind == wasm.ExportGlobal || exp.Kind == wasm.ExportTable) && entryExports[exp.Name] {
+			decl, err := t.emitExportAccessor(exp)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -4339,17 +4321,23 @@ func (t *translator) emitExportWrappers() ([]exportFunc, []ast.Decl, error) {
 	return exports, out, nil
 }
 
-// emitGlobalExportAccessor builds the accessor of an exported global that
+// emitExportAccessor builds the accessor of an exported global or table that
 // the entry-export list names: a function that nameExports names like an
-// export wrapper and that returns the global's current value. A linker
-// exports a data symbol as a global holding its address, which is how an
-// embedder finds the words it shares with the module. Without an
-// entry-export list no global gets an accessor.
-func (t *translator) emitGlobalExportAccessor(exp wasm.Export) (*ast.FuncDecl, error) {
-	if exp.Index < t.mod.NumImportedGlobals {
+// export wrapper and that returns the global's current value, or the table
+// itself (see tableType). A linker exports a data symbol as a global holding
+// its address, which is how an embedder finds the words it shares with the
+// module. Without an entry-export list there are no accessors.
+func (t *translator) emitExportAccessor(exp wasm.Export) (*ast.FuncDecl, error) {
+	var typ, val ast.Expr
+	switch {
+	case exp.Kind == wasm.ExportTable:
+		typ, val = tableType(t.mod.TableSpace()[exp.Index]), t.fieldRef(tableField(exp.Index))
+	case exp.Index < t.mod.NumImportedGlobals:
 		return nil, fmt.Errorf("wasm2go: entry export %q is an imported global, which is not supported", exp.Name)
+	default:
+		global := t.mod.Globals[exp.Index-t.mod.NumImportedGlobals].Type.Type
+		typ, val = goTypeOf(global), t.leave(t.fieldRef(fmt.Sprintf("g%d", exp.Index)), global)
 	}
-	global := t.mod.Globals[exp.Index-t.mod.NumImportedGlobals]
 	params := &ast.FieldList{}
 	var recv *ast.FieldList
 	receiver := &ast.Field{Names: []*ast.Ident{newID("m")}, Type: t.moduleType()}
@@ -4363,11 +4351,9 @@ func (t *translator) emitGlobalExportAccessor(exp wasm.Export) (*ast.FuncDecl, e
 		Name: newID("_"),
 		Type: &ast.FuncType{
 			Params:  params,
-			Results: &ast.FieldList{List: []*ast.Field{{Type: goTypeOf(global.Type.Type)}}},
+			Results: &ast.FieldList{List: []*ast.Field{{Type: typ}}},
 		},
-		Body: &ast.BlockStmt{List: []ast.Stmt{&ast.ReturnStmt{Results: []ast.Expr{
-			t.leave(t.fieldRef(fmt.Sprintf("g%d", exp.Index)), global.Type.Type),
-		}}}},
+		Body: &ast.BlockStmt{List: []ast.Stmt{&ast.ReturnStmt{Results: []ast.Expr{val}}}},
 	}, nil
 }
 

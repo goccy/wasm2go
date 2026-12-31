@@ -40,8 +40,9 @@ type importNames struct {
 	methods map[importKey]string
 }
 
-// importKey is what makes two imports the same: a module can import a function
-// or a global more than once, and may give it another type then.
+// importKey is what makes two imports the same: a module can import a function,
+// a global or a table more than once, and may give one of the first two another
+// type then.
 type importKey struct {
 	module, name    string
 	kind            wasm.ImportKind
@@ -80,7 +81,7 @@ func (t *translator) nameImports() {
 
 // hostImports returns the imports that are methods of the host's
 // implementations: the functions other than those handled internally, and the
-// globals that the module uses.
+// globals and tables that the module uses.
 func (t *translator) hostImports() []wasm.Import {
 	var out []wasm.Import
 	globals := uint32(0)
@@ -95,6 +96,10 @@ func (t *translator) hostImports() []wasm.Import {
 				out = append(out, imp)
 			}
 			globals++
+		case wasm.ImportTable:
+			if imp.Table.Shared {
+				out = append(out, imp)
+			}
 		}
 	}
 	return out

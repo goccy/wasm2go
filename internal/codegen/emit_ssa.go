@@ -1334,8 +1334,9 @@ func (em *ssaEmitter) emitSideEffectStmt(v *ssa.Value, emit func(*ssa.Value) (as
 		if err != nil {
 			return nil, err
 		}
-		elem := em.tableElem(uint32(v.AuxInt), v.Args[0], idx)
-		return &ast.AssignStmt{Tok: token.ASSIGN, Lhs: []ast.Expr{elem}, Rhs: []ast.Expr{ref}}, nil
+		table := uint32(v.AuxInt)
+		elem := em.tableElem(table, v.Args[0], idx)
+		return &ast.AssignStmt{Tok: token.ASSIGN, Lhs: []ast.Expr{elem}, Rhs: []ast.Expr{em.t.toTable(table, ref)}}, nil
 	case ssa.OpElemDrop:
 		return &ast.AssignStmt{
 			Tok: token.ASSIGN,
@@ -1654,7 +1655,7 @@ func (em *ssaEmitter) emitCallIndirect(v *ssa.Value, emit func(*ssa.Value) (ast.
 		return nil, err
 	}
 	table, typeIdx := v.Indexes()
-	callee := em.t.callee(em.tableElem(table, v.Args[0], tableIdx), typeIdx)
+	callee := em.t.callee(table, em.tableElem(table, v.Args[0], tableIdx), typeIdx)
 	args := []ast.Expr{newID("m")}
 	for _, a := range v.Args[1:] {
 		ae, err := emit(a)

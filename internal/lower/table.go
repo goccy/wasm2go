@@ -20,14 +20,14 @@ func (ls *lowerState) tableOp(op ssa.Op, r *wasm.InstrReader, n int, result ssa.
 			return err
 		}
 	}
-	table, err := ls.readTable(r)
+	table, err := r.ReadU32()
 	if err != nil {
 		return err
 	}
 	aux := int64(table)
 	switch op {
 	case ssa.OpTableCopy:
-		if src, err = ls.readTable(r); err != nil {
+		if src, err = r.ReadU32(); err != nil {
 			return err
 		}
 		fallthrough
@@ -49,15 +49,6 @@ func (ls *lowerState) tableOp(op ssa.Op, r *wasm.InstrReader, n int, result ssa.
 	return nil
 }
 
-// readTable reads the index of a table that code uses.
-func (ls *lowerState) readTable(r *wasm.InstrReader) (uint32, error) {
-	table, err := r.ReadU32()
-	if err != nil {
-		return 0, err
-	}
-	return table, ls.mod.UsableTable(table)
-}
-
 // readSegment reads the index of an element segment.
 func (ls *lowerState) readSegment(r *wasm.InstrReader) (uint32, error) {
 	seg, err := r.ReadU32()
@@ -67,5 +58,6 @@ func (ls *lowerState) readSegment(r *wasm.InstrReader) (uint32, error) {
 	return seg, err
 }
 
-// ChangesTables reports whether mod has an instruction that changes a table.
+// ChangesTables reports whether mod has an instruction that changes a table, or
+// a table that others can change.
 func ChangesTables(mod *wasm.Module) bool { return analyzeModuleForInline(mod).changesTables }

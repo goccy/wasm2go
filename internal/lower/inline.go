@@ -2,6 +2,7 @@ package lower
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/goccy/wasm2go/internal/ssa"
@@ -87,7 +88,8 @@ type inlineAnalysis struct {
 	fns   map[uint32]*fnInlineInfo
 	tails TailCalls
 	// refs has the functions that code and globals refer to. A table may
-	// hold them if changesTables, that is if code changes tables.
+	// hold them if changesTables, that is if code changes tables, or others
+	// than the instance have one.
 	refs          []uint32
 	changesTables bool
 }
@@ -120,7 +122,10 @@ func analyzeModuleForInline(mod *wasm.Module) *inlineAnalysis {
 	if a, ok := inlineAnalysisCache.Load(mod); ok {
 		return a.(*inlineAnalysis)
 	}
-	a := &inlineAnalysis{fns: make(map[uint32]*fnInlineInfo, len(mod.Functions))}
+	a := &inlineAnalysis{
+		fns:           make(map[uint32]*fnInlineInfo, len(mod.Functions)),
+		changesTables: slices.ContainsFunc(mod.TableSpace(), func(tab wasm.TableType) bool { return tab.Shared }),
+	}
 	for i := range mod.Functions {
 		idx := mod.NumImportedFuncs + uint32(i)
 		a.fns[idx] = &fnInlineInfo{bodyBytes: len(mod.Functions[i].Body), leaf: true}

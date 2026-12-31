@@ -12,10 +12,6 @@ import (
 	"github.com/goccy/wasm2go/internal/wasm"
 )
 
-// maxTableLen is how many elements a table may grow to, whatever limits it
-// declares: the limit that the JavaScript API states for every engine.
-const maxTableLen = 10_000_000
-
 // emitTableOp returns the expression of an instruction on tables other than
 // table.set.
 func (em *ssaEmitter) emitTableOp(v *ssa.Value, emit func(*ssa.Value) (ast.Expr, error)) (ast.Expr, error) {
@@ -37,32 +33,27 @@ func (em *ssaEmitter) emitTableOp(v *ssa.Value, emit func(*ssa.Value) (ast.Expr,
 		}
 		return em.unsignedInt(v.Args[i], args[i])
 	}
+	switch dst, src := v.Indexes(); v.Op {
+	case ssa.OpTableCopy:
+		return em.t.copyElems(dst, u32(0), em.t.tableRef(src), em.t.holdsLeft(src), u32(1), u32(2)), nil
+	case ssa.OpTableInit:
+		return em.t.copyElems(dst, u32(0), em.t.passiveElementsRef(src), false, u32(1), u32(2)), nil
+	}
 	idx := uint32(v.AuxInt)
 	table := em.t.tableRef(idx)
 	switch v.Op {
 	case ssa.OpTableGet:
-		return em.tableElem(idx, v.Args[0], args[0]), nil
+		return em.t.fromTable(idx, em.tableElem(idx, v.Args[0], args[0])), nil
 	case ssa.OpTableSize:
 		return &ast.CallExpr{Fun: goTypeForSSAType(v.Type), Args: []ast.Expr{&ast.CallExpr{Fun: newID("len"), Args: []ast.Expr{table}}}}, nil
 	case ssa.OpTableGrow:
-		limit := uint64(maxTableLen)
-		if l := em.t.mod.TableSpace()[idx].Limits; l.HasMax {
-			limit = min(limit, l.Max)
-		}
-		old := call("tableGrow", &ast.UnaryExpr{Op: token.AND, X: table}, uintLit(limit), args[0], u32(1))
+		old := call("tableGrow", &ast.UnaryExpr{Op: token.AND, X: table}, em.t.tableMax(idx), em.t.toTable(idx, args[0]), u32(1))
 		if v.Type == ssa.TypeI64 {
 			old = &ast.CallExpr{Fun: newID("int64"), Args: []ast.Expr{old}}
 		}
 		return old, nil
 	case ssa.OpTableFill:
-		return call("tableFill", table, u32(0), args[1], u32(2)), nil
-	case ssa.OpTableCopy, ssa.OpTableInit:
-		dst, src := v.Indexes()
-		from := em.t.tableRef(src)
-		if v.Op == ssa.OpTableInit {
-			from = em.t.passiveElementsRef(src)
-		}
-		return call("tableCopy", em.t.tableRef(dst), u32(0), from, u32(1), u32(2)), nil
+		return call("tableFill", table, u32(0), em.t.toTable(idx, args[1]), u32(2)), nil
 	}
 	return nil, fmt.Errorf("ssa emit: %v is no instruction on tables", v.Op)
 }
@@ -139,17 +130,22 @@ func (t *translator) copyTables(dst, src string) []ast.Stmt {
 	}
 	t.use("slices")
 	var out []ast.Stmt
-	for i := range t.mod.Tables {
-		field := newID(t.fieldName(fmt.Sprintf("t%d", i)))
-		out = append(out, &ast.AssignStmt{
-			Tok: token.ASSIGN,
-			Lhs: []ast.Expr{&ast.SelectorExpr{X: newID(dst), Sel: field}},
-			Rhs: []ast.Expr{&ast.CallExpr{
-				Fun:  &ast.SelectorExpr{X: newID("slices"), Sel: newID("Clone")},
-				Args: []ast.Expr{&ast.SelectorExpr{X: newID(src), Sel: field}},
-			}},
-		})
-	}
+	t.eachTable(func(idx uint32, name string, tab wasm.TableType) {
+		field := newID(t.fieldName(name))
+		to, from := &ast.SelectorExpr{X: newID(dst), Sel: field}, ast.Expr(&ast.SelectorExpr{X: newID(src), Sel: field})
+		limit := &ast.SelectorExpr{X: from, Sel: newID("Max")}
+		if tab.Shared {
+			from = &ast.SelectorExpr{X: from, Sel: newID("Elems")}
+		}
+		out = append(out, &ast.AssignStmt{Tok: token.ASSIGN, Lhs: []ast.Expr{to}, Rhs: []ast.Expr{newTable(tab, &ast.CallExpr{
+			Fun:  &ast.SelectorExpr{X: newID("slices"), Sel: newID("Clone")},
+			Args: []ast.Expr{from},
+		}, limit)}})
+		if t.holdsLeft(idx) { // a function of src is one of dst in the copy
+			elems := &ast.SelectorExpr{X: to, Sel: newID("Elems")}
+			out = append(out, t.convertElems(src, "enterRef", elems), t.convertElems(dst, "leaveRef", elems))
+		}
+	})
 	for i := range t.passiveElements() {
 		field := newID(t.fieldName(fmt.Sprintf("e%d", i)))
 		out = append(out, &ast.AssignStmt{

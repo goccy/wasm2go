@@ -25,7 +25,7 @@ func TestInstructionsOn64BitTable(t *testing.T) {
 	// (module
 	//   (type $number (func (result i32)))
 	//   (import "env" "unused" (table 1 funcref)) ;; counts in the indexes of the others
-	//   (table $t i64 3 8 funcref)
+	//   (table $t (export "table") i64 3 8 funcref)
 	//   (table $u 2 funcref)
 	//   (elem (table $t) (i64.const 0) func $one)
 	//   (elem $both func $one $two)
@@ -45,14 +45,15 @@ func TestInstructionsOn64BitTable(t *testing.T) {
 	const module = "0061736d01000000012e096000017f60017e017f60017e006000017e6001" +
 		"7e017e60027e7e0060037e7f7f0060037e7e7e0060037f7e7f0002100103" +
 		"656e7606756e7573656401700001030e0d00000101010203040506070806" +
-		"0408027005030870000207500b0463616c6c0002047461696c0003046e75" +
-		"6c6c00040373657400050473697a6500060467726f7700070466696c6c00" +
-		"0804696e69740009046d6f7665000a066e6172726f77000b05776964656e" +
-		"000c090e02020142000b00010001000200010a7c0d040041010b04004102" +
-		"0b070020001100010b070020001300010b070020002501d10b08002000d2" +
-		"0126010b0500fc10010b0900d2012000fc0f010b0b002000d2002001fc11" +
-		"010b0c00200020012002fc0c01010b0c00200020012002fc0e01010b0c00" +
-		"200020012002fc0e02010b0c00200020012002fc0e01020b"
+		"0408027005030870000207580c057461626c6501010463616c6c00020474" +
+		"61696c0003046e756c6c00040373657400050473697a6500060467726f77" +
+		"00070466696c6c000804696e69740009046d6f7665000a066e6172726f77" +
+		"000b05776964656e000c090e02020142000b00010001000200010a7c0d04" +
+		"0041010b040041020b070020001100010b070020001300010b0700200025" +
+		"01d10b08002000d20126010b0500fc10010b0900d2012000fc0f010b0b00" +
+		"2000d2002001fc11010b0c00200020012002fc0c01010b0c002000200120" +
+		"02fc0e01010b0c00200020012002fc0e02010b0c00200020012002fc0e01" +
+		"020b"
 	const src = `package main
 
 import (
@@ -161,30 +162,38 @@ func main() {
 	end()
 }
 `
-	requireOfEachLayout(t, fromHex(t, module), src, `1 1 trap trap trap trap 1 trap trap
+	const want = `1 1 trap trap trap trap 1 trap trap
 ok 2 trap trap 3
 3 5 2 -1 -1 -1 5 8 8
 ok 1 ok trap trap trap trap
 ok 1 2 trap trap trap
 ok 1 2 trap trap trap
-ok ok 2 trap trap trap trap`)
+ok ok 2 trap trap trap trap`
+	requireOfEachLayout(t, fromHex(t, module), src, want)
+	t.Run("shared", func(t *testing.T) {
+		requireOfEachLayout(t, fromHex(t, module), src, want,
+			"table", "call", "tail", "null", "set", "size", "grow", "fill", "init", "move", "narrow", "widen")
+	})
 }
 
-// The elements of a 64-bit table can be where an imported global says, and
-// after such ones.
+// The elements of a 64-bit table can be in an imported one, where an imported
+// global says, and after such ones.
 func TestElementsOf64BitTableAtImportedGlobal(t *testing.T) {
 	// (module
 	//   (import "env" "at" (global $at i64))
-	//   (import "env" "unused" (table 1 funcref))
+	//   (import "env" "given" (table $given i64 2 funcref))
 	//   (table $t i64 4 funcref)
+	//   (elem (table $given) (i64.const 1) func $one)
 	//   (elem (table $t) (global.get $at) func $one)
 	//   (elem (table $t) (i64.const 1) func $one $one)
 	//   (func $one (result i32) (i32.const 1))
-	//   (func (export "call") (param i64) (result i32) (call_indirect $t (result i32) (local.get 0))))
-	const module = "0061736d01000000010a026000017f60017e017f021a0203656e76026174" +
-		"037e0003656e7606756e7573656401700001030302000104040170040407" +
-		"08010463616c6c0001091202020123000b000100020142010b000200000a" +
-		"0e02040041010b070020001100010b"
+	//   (func (export "call") (param i64) (result i32) (call_indirect $t (result i32) (local.get 0)))
+	//   (func (export "callGiven") (param i64) (result i32) (call_indirect $given (result i32) (local.get 0))))
+	const module = "0061736d01000000010a026000017f60017e017f02190203656e76026174" +
+		"037e0003656e7605676976656e0170040203040300010104040170040407" +
+		"14020463616c6c00010963616c6c476976656e00020918030042010b0100" +
+		"020123000b000100020142010b000200000a1603040041010b0700200011" +
+		"00010b070020001100000b"
 	const src = `package main
 
 import (
@@ -194,27 +203,38 @@ import (
 	"m64test/pkg/base"
 )
 
-type env int64
+type table = struct {
+	Elems []any
+	Max   uint32
+}
 
-func (e env) At(m *base.Module) int64 { return int64(e) }
+type env struct {
+	at    int64
+	given *table
+}
 
-func call(m *base.Module, i int64) (result any) {
+func (e env) At(m *base.Module) int64     { return e.at }
+func (e env) Given(m *base.Module) *table { return e.given }
+
+func call(f func(*base.Module, int64) int32, m *base.Module, i int64) (result any) {
 	defer func() {
 		if recover() != nil {
 			result = "trap"
 		}
 	}()
-	return pkg.Call(m, i)
+	return f(m, i)
 }
 
-func run(at env) {
+func run(at int64) {
+	e := env{at, &table{Elems: make([]any, 2), Max: 2}}
 	defer func() {
 		if r := recover(); r != nil {
-			fmt.Println(r)
+			fmt.Println(r, e.given.Elems[1] != nil)
 		}
 	}()
-	m := pkg.New(at)
-	fmt.Println(call(m, 0), call(m, 1), call(m, 2), call(m, 3))
+	m := pkg.New(e)
+	fmt.Println(call(pkg.Call, m, 0), call(pkg.Call, m, 1), call(pkg.Call, m, 2), call(pkg.Call, m, 3),
+		call(pkg.CallGiven, m, 0), call(pkg.CallGiven, m, 1), call(pkg.CallGiven, m, 1<<32))
 }
 
 func main() {
@@ -225,11 +245,11 @@ func main() {
 	run(-1)
 }
 `
-	requireOfEachLayout(t, fromHex(t, module), src, `1 1 1 trap
-trap 1 1 1
-wasm: table access out of bounds
-wasm: table access out of bounds
-wasm: table access out of bounds`)
+	requireOfEachLayout(t, fromHex(t, module), src, `1 1 1 trap trap 1 trap
+trap 1 1 1 trap 1 trap
+wasm: table access out of bounds true
+wasm: table access out of bounds true
+wasm: table access out of bounds true`)
 }
 
 // A 64-bit table is an error if no index of 32 bits is past its end.

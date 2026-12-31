@@ -38,9 +38,6 @@ func (t *translator) memoryInit() string {
 // its memory.
 func (t *translator) placeLateSegments(mode newMode) ([]ast.Stmt, error) {
 	var out []ast.Stmt
-	place := func(helper string, args ...ast.Expr) {
-		out = append(out, &ast.ExprStmt{X: &ast.CallExpr{Fun: t.helperRef(helper), Args: args}})
-	}
 	drop := func(seg ast.Expr) {
 		out = append(out, &ast.AssignStmt{Tok: token.ASSIGN, Lhs: []ast.Expr{seg}, Rhs: []ast.Expr{newID("nil")}})
 	}
@@ -60,7 +57,7 @@ func (t *translator) placeLateSegments(mode newMode) ([]ast.Stmt, error) {
 			off = &ast.CallExpr{Fun: t.helperRef("tableIndex"), Args: []ast.Expr{off}}
 		}
 		elems := t.passiveElementsRef(uint32(i))
-		place("tableCopy", t.tableRef(seg.TableIdx), off, elems, intLit(0), intLit(int64(len(seg.FuncIdxs))))
+		out = append(out, &ast.ExprStmt{X: t.copyElems(seg.TableIdx, off, elems, false, intLit(0), intLit(int64(len(seg.FuncIdxs))))})
 		if len(seg.FuncIdxs) > 0 {
 			drop(elems)
 		}
@@ -78,7 +75,10 @@ func (t *translator) placeLateSegments(mode newMode) ([]ast.Stmt, error) {
 			return nil, fmt.Errorf("wasm2go: data segment %d: %w", i, err)
 		}
 		if mode != newFromSnapshot {
-			place(t.memoryInit(), newID("m"), intLit(int64(i)), off, intLit(0), intLit(int64(len(seg.Bytes))))
+			out = append(out, &ast.ExprStmt{X: &ast.CallExpr{
+				Fun:  t.helperRef(t.memoryInit()),
+				Args: []ast.Expr{newID("m"), intLit(int64(i)), off, intLit(0), intLit(int64(len(seg.Bytes)))},
+			}})
 		}
 		drop(&ast.IndexExpr{X: t.fieldRef("dataSegs"), Index: intLit(int64(i))})
 	}
