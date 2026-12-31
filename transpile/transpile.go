@@ -38,8 +38,8 @@ import (
 // Parse and consumed by Translate.
 type Module = wasm.Module
 
-// Options configures Translate. Package and OutputImportPath are
-// required; the remaining fields are described in the field
+// Options configures Translate. Package is required, and for some modules
+// OutputImportPath; the fields are described in the field
 // documentation on the type. See the package doc above for the list
 // of behaviors wasm2go auto-derives — none of them are configurable.
 type Options = codegen.Options

@@ -78,6 +78,8 @@ func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importP
 	all := map[string][]byte{}
 	if len(mainSrc) > 0 {
 		all["gen.go"] = mainSrc
+		// The only package: nothing in the output has its import path.
+		importPath = "wasm2go.invalid/output"
 	}
 	for name, data := range resFiles {
 		all[name] = data
@@ -1191,8 +1193,9 @@ func buildPkg(
 	// path (a hyphenated host repo) keeps the gcasmFwd linkname
 	// wrappers for every cross-chunk call, so no direct reference to a
 	// fallback fn is ever made and the anchor would be pure dead
-	// weight — skip it there.
-	if len(fallbackNames) > 0 && asmhost.Plan9AsmPathSafe(importPath) {
+	// weight — skip it there, and in the root package, which has
+	// functions only if it is the only package.
+	if len(fallbackNames) > 0 && rel != "" && asmhost.Plan9AsmPathSafe(importPath) {
 		var names []string
 		for n := range fallbackNames {
 			names = append(names, n)

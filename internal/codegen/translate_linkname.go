@@ -59,9 +59,6 @@ import (
 //  6. Serialize base file (using snapshot)
 //  7. Serialize main file (using full t.imports for stdlib)
 func (t *translator) translateLinknameMulti() (Result, error) {
-	if t.opts.OutputImportPath == "" {
-		return Result{}, fmt.Errorf("linkname-split mode requires Options.OutputImportPath")
-	}
 	plan, err := planLinknamePackagesWith(t.mod, packageBytes(), t.reachable, t.callees)
 	if err != nil {
 		return Result{}, fmt.Errorf("linkname-split plan: %w", err)

@@ -1,8 +1,8 @@
 # Command-line reference
 
 ```sh
-wasm2go -i module.wasm -o module.go -pkg mymodule -import example.com/proj/mymodule
-wasm2go -i large.wasm -out-dir ./mymodule -pkg mymodule -import example.com/proj/mymodule
+wasm2go -i module.wasm -o module.go -pkg mymodule
+wasm2go -i large.wasm -out-dir ./mymodule -pkg mymodule
 wasm2go -dump -i module.wasm
 ```
 
@@ -17,7 +17,7 @@ runtime) is derived from the input.
 | `-o` | Output Go file (default: `module.go` in `-out-dir`, or stdout without `-out-dir`). Single-file output only. |
 | `-out-dir` | Output directory. Required when the function bodies exceed 1 MiB. Existing files are overwritten but never removed: generate into an empty directory with a new version of wasm2go, and when the module has grown past that size, since a file it no longer writes would still be built. |
 | `-pkg` | Go package name (default: `wasm2go`). |
-| `-import` | Go import path of the generated package (required). |
+| `-import` | Go import path of the generated package (default: that of the output directory in its module). Used only for the output of several packages, which import each other, and with `-dwarf-lines`. |
 | `-dump` | Print a summary of the module instead of generating code. |
 
 ## Exports and dead code
