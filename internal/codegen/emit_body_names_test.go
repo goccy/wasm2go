@@ -1,7 +1,12 @@
 package codegen
 
 import (
+	"bytes"
 	"go/ast"
+	"go/format"
+	"go/parser"
+	"go/token"
+	"strings"
 	"testing"
 )
 
@@ -50,5 +55,56 @@ func TestNameLocalsOfBodyPackage(t *testing.T) {
 				t.Errorf("got:\n%s\nwant:\n%s", got, want)
 			}
 		})
+	}
+}
+
+// TestNameInBodies pins the names in the bodies of a single-package output:
+// those that save more than their declaration takes, so that the output never
+// grows, and nothing outside of the bodies.
+func TestNameInBodies(t *testing.T) {
+	const body = "\t*(*int32)(unsafe.Add(a, uint32(l0))) = int32(*(*uint8)(unsafe.Add(a, 1)))\n"
+	for _, tc := range []struct {
+		accesses int
+		line     string
+		declared []string
+	}{
+		{3, body, nil},
+		{4, "\t*_I(unsafe.Add(a, uint32(l0))) = int32(*_B(unsafe.Add(a, 1)))\n", []string{"_I = *int32", "_B = *uint8"}},
+		{8, "\t*_I(_p.Add(a, _u(l0))) = _i(*_B(_p.Add(a, 1)))\n", []string{"_I = *int32", "_i = int32", "_u = uint32", "_B = *uint8"}},
+	} {
+		source := func(line string) string {
+			return "package p\n\nfunc fn0(m *Module, l0 int32) {\n\ta := m.M\n" + strings.Repeat(line, tc.accesses) + "}\n"
+		}
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, "x.go", source(body), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		declared := nameInBodies(f.Decls)
+		var got bytes.Buffer
+		if err := format.Node(&got, fset, f); err != nil {
+			t.Fatal(err)
+		}
+		if want := source(tc.line); got.String() != want {
+			t.Errorf("%d accesses: got:\n%s\nwant:\n%s", tc.accesses, got.String(), want)
+		}
+		var types bytes.Buffer
+		for _, d := range declared {
+			types.WriteString("\n")
+			if err := format.Node(&types, fset, d); err != nil {
+				t.Fatal(err)
+			}
+			types.WriteString("\n")
+		}
+		var want string
+		for _, d := range tc.declared {
+			want += "\ntype " + d + "\n"
+		}
+		if types.String() != want {
+			t.Errorf("%d accesses: declared:\n%s\nwant:\n%s", tc.accesses, types.String(), want)
+		}
+		if n := got.Len() + types.Len(); n > len(source(body)) {
+			t.Errorf("%d accesses: the output grows from %d to %d bytes", tc.accesses, len(source(body)), n)
+		}
 	}
 }

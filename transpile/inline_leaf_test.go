@@ -139,7 +139,7 @@ func TestInlineConstBaseLargeOffsetViaConstsTable(t *testing.T) {
 	}
 	// The raw multi-MB literal must not appear inside an unsafe.Add
 	// operand (bare or in a fold-visible `vN + off` shape).
-	if regexp.MustCompile(`unsafe\.Add\(\w+, (uint32\()?27000000`).MatchString(src) {
+	if regexp.MustCompile(`(unsafe|_p)\.Add\(\w+, ((uint32|_u)\()?27000000`).MatchString(src) {
 		t.Errorf("multi-MB literal reached unsafe.Add directly:\n%s", src)
 	}
 }
