@@ -738,11 +738,11 @@ func (sc *simdScalarizer) rewriteStmts(list []ast.Stmt) []ast.Stmt {
 			i += consumed - 1
 			continue
 		}
-		st := sc.rewriteStmt(list[i], &prelude)
-		out = append(out, prelude...)
-		if st != nil {
-			out = append(out, st)
+		if st := sc.rewriteStmt(list[i], &prelude); st != nil {
+			prelude = append(prelude, st)
 		}
+		sc.em.markLike(list[i], prelude...)
+		out = append(out, prelude...)
 	}
 	return out
 }

@@ -368,7 +368,7 @@ func emitValueARM64(b *strings.Builder, v *ssa.Value, plan *funcPlan, frame argF
 	case ssa.OpCopy:
 		return emitCopyARM64(b, v, plan, frame)
 
-	case ssa.OpConst32:
+	case ssa.OpConst32, ssa.OpHiddenConst32:
 		fmt.Fprintf(b, "\tMOVD $%d, R0\n", int32(v.AuxInt))
 		fmt.Fprintf(b, "\tMOVW R0, %d(RSP)\n", plan.offsets[v.ID])
 		return nil

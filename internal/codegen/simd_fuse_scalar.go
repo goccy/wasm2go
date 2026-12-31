@@ -6,7 +6,7 @@ package codegen
 // variables: quantized kernels compute them per block as
 //
 //	v119 = int32(*(*uint16)(unsafe.Add(mBase, uint32(v102))))
-//	v122 = *(*float32)(unsafe.Add(mBase, uint32(v119<<2)+uint32(_consts[k])))
+//	v122 = *(*float32)(unsafe.Add(unsafe.Add(mBase, uint32(v119<<2)), _consts[k]))
 //	...   F32_mul(v122, v126)  ->  f32x4_splat
 //
 // Left as interveners, these chains dominate the loop: the splice
@@ -740,8 +740,9 @@ func helperName(fun ast.Expr) string {
 }
 
 // matchMemDeref matches the emitter's unchecked scalar memory access
-// `*(*T)(unsafe.Add(mBase, ADDR))` and returns ADDR. mBase is the
-// emitter's function-local cache of m.M; no call can intervene inside
+// `*(*T)(unsafe.Add(mBase, ADDR))` and returns ADDR, or the sum of ADDR
+// and OFF for `*(*T)(unsafe.Add(unsafe.Add(mBase, ADDR), OFF))`. mBase is
+// the emitter's function-local cache of m.M; no call can intervene inside
 // a window, so the cached pointer cannot go stale relative to the
 // fused call's own memory base.
 func matchMemDeref(star *ast.StarExpr, typ string) (addr ast.Expr, is64 bool, ok bool) {
@@ -760,31 +761,42 @@ func matchMemDeref(star *ast.StarExpr, typ string) (addr ast.Expr, is64 bool, ok
 	if id, ok := ptr.X.(*ast.Ident); !ok || id.Name != typ {
 		return nil, false, false
 	}
-	add, ok := conv.Args[0].(*ast.CallExpr)
-	if !ok || len(add.Args) != 2 {
+	base, addr, ok := matchUnsafeAdd(conv.Args[0])
+	if !ok {
 		return nil, false, false
 	}
-	sel, ok := add.Fun.(*ast.SelectorExpr)
-	if !ok || sel.Sel.Name != "Add" {
-		return nil, false, false
+	if inner, a, ok := matchUnsafeAdd(base); ok {
+		base, addr = inner, &ast.BinaryExpr{X: a, Op: token.ADD, Y: addr}
 	}
-	if pkg, ok := sel.X.(*ast.Ident); !ok || pkg.Name != "unsafe" {
-		return nil, false, false
-	}
-	if base, ok := add.Args[0].(*ast.Ident); !ok || base.Name != "mBase" {
+	if id, ok := base.(*ast.Ident); !ok || id.Name != "mBase" {
 		return nil, false, false
 	}
 	// memory64 wraps the address in uint64(...) before unsafe.Add;
 	// unwrap it so the address chase sees the raw arithmetic (wasm32
 	// keeps whatever the emitter produced — usually a bare sum). The
 	// returned is64 marks the whole tree Addr64 at the call site.
-	addr = add.Args[1]
 	if conv, ok := addr.(*ast.CallExpr); ok && len(conv.Args) == 1 {
 		if id, ok := conv.Fun.(*ast.Ident); ok && id.Name == "uint64" {
 			addr, is64 = conv.Args[0], true
 		}
 	}
 	return addr, is64, true
+}
+
+// matchUnsafeAdd matches unsafe.Add(ptr, n).
+func matchUnsafeAdd(e ast.Expr) (ptr, n ast.Expr, ok bool) {
+	add, ok := e.(*ast.CallExpr)
+	if !ok || len(add.Args) != 2 {
+		return nil, nil, false
+	}
+	sel, ok := add.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "Add" {
+		return nil, nil, false
+	}
+	if pkg, ok := sel.X.(*ast.Ident); !ok || pkg.Name != "unsafe" {
+		return nil, nil, false
+	}
+	return add.Args[0], add.Args[1], true
 }
 
 // matchShiftConst matches the emitter's masked shift count

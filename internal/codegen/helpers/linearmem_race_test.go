@@ -1,4 +1,4 @@
-//go:build (linux || darwin) && race
+//go:build (linux || darwin || windows) && race
 
 package helpers
 
@@ -18,7 +18,7 @@ func TestReservationsAvoidTheRaceHeap(t *testing.T) {
 		}
 	}()
 	for range 64 {
-		_, reserve, err := newLinearMemory(page, page, linearMemoryLimit)
+		_, reserve, err := newLinearMemory(page, linearMemoryLimit)
 		if err != nil {
 			t.Fatal(err)
 		}

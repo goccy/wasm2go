@@ -52,7 +52,13 @@ func LowerFunction(mod *wasm.Module, funcIdx uint32, name string, throwSet *Thro
 		Params:  toSSATypes(ft.Params),
 		Results: toSSATypes(ft.Results),
 	}
+	r := wasm.NewInstrReader(fn.Body)
+	if err := skipLocalDecls(r); err != nil {
+		return nil, err
+	}
+
 	b := ssa.NewFuncBuilder(name, sig)
+	b.SetOffset(fn.Offset + uint32(r.Pos()))
 
 	entry := b.NewBlock(ssa.BlockPlain)
 	b.SetEntry(entry)
@@ -87,11 +93,6 @@ func LowerFunction(mod *wasm.Module, funcIdx uint32, name string, throwSet *Thro
 		excSlots:      maxTagArity(mod),
 	}
 
-	r := wasm.NewInstrReader(fn.Body)
-	if err := skipLocalDecls(r); err != nil {
-		return nil, err
-	}
-
 	// In mutable-locals mode, seed each parameter's mutable variable from
 	// its OpParam at entry (non-param locals zero-init via the emitted Go
 	// `var`, matching wasm's zeroed locals).
@@ -104,7 +105,7 @@ func LowerFunction(mod *wasm.Module, funcIdx uint32, name string, throwSet *Thro
 	if slices.Contains(ls.inlineInfo.fns[funcIdx].tailCalls, funcIdx) {
 		ls.openSelfLoop()
 	}
-	if err := ls.lowerBody(r); err != nil {
+	if err := ls.lowerBody(r, fn.Offset); err != nil {
 		return nil, err
 	}
 	if mutableLocals {
@@ -297,9 +298,10 @@ type incomingEdge struct {
 	stack  []*ssa.Value // size = target block's expected param/result arity
 }
 
-// lowerBody walks the wasm bytecode r and emits SSA into ls.b.
-func (ls *lowerState) lowerBody(r *wasm.InstrReader) error {
-	return ls.lowerBodyUntil(r, -1)
+// lowerBody walks the wasm bytecode r, which begins at that offset in the code
+// section, and emits SSA into ls.b.
+func (ls *lowerState) lowerBody(r *wasm.InstrReader, offset uint32) error {
+	return ls.lowerBodyUntil(r, offset, -1)
 }
 
 // lowerBodyUntil is lowerBody parametrised for inline expansion:
@@ -308,11 +310,12 @@ func (ls *lowerState) lowerBody(r *wasm.InstrReader) error {
 // body, terminating as soon as an `end` pops the control stack back
 // down to baseCtrl (the callee's implicit function-level end popping
 // the inline frame pushed by lowerInlineCall).
-func (ls *lowerState) lowerBodyUntil(r *wasm.InstrReader, baseCtrl int) error {
+func (ls *lowerState) lowerBodyUntil(r *wasm.InstrReader, offset uint32, baseCtrl int) error {
 	// depth tracks the open structured-control nesting. The function
 	// body itself is depth 0; the implicit function-level End terminates
 	// at depth 0.
 	for !r.EOF() {
+		ls.b.SetOffset(offset + uint32(r.Pos()))
 		op, err := r.ReadByte()
 		if err != nil {
 			return err
@@ -584,9 +587,28 @@ func (ls *lowerState) handleOp(op byte, r *wasm.InstrReader) error {
 		// `unreachable` is a hard trap. Seal the current block as
 		// Unreachable; subsequent ops are dead until the next
 		// structured boundary.
-		cur := ls.b.Current()
-		cur.Kind = ssa.BlockUnreachable
+		ls.b.Trap()
 		ls.unreachable = true
+		return nil
+	case op == wasm.OpRefNull:
+		if _, err := r.ReadByte(); err != nil { // the type
+			return err
+		}
+		ls.push(ls.b.NewValue(ssa.OpRefNull, ssa.TypeRef))
+		return nil
+	case op == wasm.OpRefFunc:
+		idx, err := r.ReadU32()
+		if err != nil {
+			return err
+		}
+		ls.push(ls.b.NewValueAuxInt(ssa.OpRefFunc, ssa.TypeRef, int64(idx)))
+		return nil
+	case op == wasm.OpRefIsNull:
+		ref, err := ls.pop()
+		if err != nil {
+			return err
+		}
+		ls.push(ls.b.NewValue(ssa.OpRefIsNull, ssa.TypeBool, ref))
 		return nil
 	case op == wasm.OpNop:
 		return nil
@@ -1076,6 +1098,10 @@ func (ls *lowerState) blockType(r *wasm.InstrReader) (bt wasm.FuncType, params [
 		bt.Results = []wasm.ValType{wasm.ValF64}
 	case -0x05: // v128 (encoded as 0x7b → s33 -5)
 		bt.Results = []wasm.ValType{wasm.ValV128}
+	case -0x10: // funcref (0x70)
+		bt.Results = []wasm.ValType{wasm.ValFuncref}
+	case -0x11: // externref (0x6f)
+		bt.Results = []wasm.ValType{wasm.ValExternref}
 	default: // the index of a function type
 		if t < 0 || t >= int64(len(ls.mod.Types)) {
 			return bt, nil, fmt.Errorf("%w: block type %d", ErrSSAUnsupported, t)
@@ -1270,7 +1296,7 @@ func (ls *lowerState) tagOperandTypes(tagIdx uint32) ([]ssa.Type, error) {
 	out := make([]ssa.Type, len(params))
 	for i, p := range params {
 		t := toSSAType(p)
-		if t == ssa.TypeInvalid {
+		if t == ssa.TypeInvalid || t == ssa.TypeRef { // a reference does not fit in a slot
 			return nil, fmt.Errorf("tag %d operand %d has unsupported type %v", tagIdx, i, p)
 		}
 		out[i] = t
@@ -1514,10 +1540,11 @@ func (ls *lowerState) handleThrow(r *wasm.InstrReader) error {
 	if err != nil {
 		return err
 	}
-	n, err := ls.tagOperandCount(tagIdx)
+	types, err := ls.tagOperandTypes(tagIdx)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrSSAUnsupported, err)
 	}
+	n := len(types)
 	if len(ls.stack) < n {
 		return fmt.Errorf("%w: throw tag %d needs %d operands, stack has %d", ErrSSAUnsupported, tagIdx, n, len(ls.stack))
 	}
@@ -1526,15 +1553,6 @@ func (ls *lowerState) handleThrow(r *wasm.InstrReader) error {
 	ls.stack = ls.stack[:len(ls.stack)-n]
 	ls.raiseAndGo(ls.b.Const32(int32(tagIdx)), operands...)
 	return nil
-}
-
-// tagOperandCount returns how many operands the exception tag tagIdx carries.
-func (ls *lowerState) tagOperandCount(tagIdx uint32) (int, error) {
-	params, err := ls.tagOperandParams(tagIdx)
-	if err != nil {
-		return 0, err
-	}
-	return len(params), nil
 }
 
 // tagOperandParams returns the operand value types of exception tag tagIdx (the
@@ -1754,24 +1772,24 @@ func (ls *lowerState) call(funcIdx uint32) error {
 	if funcIdx < ls.mod.NumImportedFuncs {
 		op = ssa.OpCallImport
 	}
-	return ls.pushCall(op, funcIdx, args, ft.Results)
+	return ls.pushCall(op, int64(funcIdx), args, ft.Results)
 }
 
-// pushCall adds the call op of the function or type idx, and pushes its
-// results. The type of the call is that of its result, a tuple for several,
-// and TypeMem, the type of a value that is only a statement, for none.
-func (ls *lowerState) pushCall(op ssa.Op, idx uint32, args []*ssa.Value, results []wasm.ValType) error {
+// pushCall adds the call op with the AuxInt callee, and pushes its results. The
+// type of the call is that of its result, a tuple for several, and TypeMem,
+// the type of a value that is only a statement, for none.
+func (ls *lowerState) pushCall(op ssa.Op, callee int64, args []*ssa.Value, results []wasm.ValType) error {
 	types := toSSATypes(results)
 	if i := slices.Index(types, ssa.TypeInvalid); i >= 0 {
 		return fmt.Errorf("%w: call result type %v unsupported", ErrSSAUnsupported, results[i])
 	}
 	switch len(types) {
 	case 0:
-		ls.b.NewValueAuxInt(op, ssa.TypeMem, int64(idx), args...)
+		ls.b.NewValueAuxInt(op, ssa.TypeMem, callee, args...)
 	case 1:
-		ls.push(ls.b.NewValueAuxInt(op, types[0], int64(idx), args...))
+		ls.push(ls.b.NewValueAuxInt(op, types[0], callee, args...))
 	default:
-		tuple := ls.b.NewValueAuxInt(op, ssa.TypeTuple, int64(idx), args...)
+		tuple := ls.b.NewValueAuxInt(op, ssa.TypeTuple, callee, args...)
 		for i, t := range types {
 			ls.push(ls.b.NewValueAuxInt(ssa.OpSelect, t, int64(i), tuple))
 		}
@@ -1809,34 +1827,40 @@ func maxTagArity(m *wasm.Module) int {
 // last stack value is the table index; the values below it are the
 // call's parameters.
 func (ls *lowerState) handleCallIndirect(r *wasm.InstrReader) error {
-	typeIdx, err := readCallIndirect(r)
+	call, err := readCallIndirect(r)
 	if err != nil {
 		return err
 	}
-	if err := ls.callIndirect(typeIdx); err != nil {
+	if err := ls.callIndirect(call); err != nil {
 		return err
 	}
-	if ls.mayThrowIndirect(typeIdx) {
+	if ls.mayThrowIndirect(call.Type) {
 		ls.emitExcCheck()
 	}
 	return nil
 }
 
-// readCallIndirect reads the immediates of a call through a table, and
-// returns the type of the callee.
-func readCallIndirect(r *wasm.InstrReader) (uint32, error) {
-	typeIdx, err := r.ReadU32()
-	if err != nil {
-		return 0, err
-	}
-	_, err = r.ReadU32() // the table
-	return typeIdx, err
+// IndirectCall is a call through a table, by the indexes of the instruction.
+type IndirectCall struct {
+	Type, Table uint32
 }
 
-// callIndirect lowers a call through a table of a function of type typeIdx,
-// which may leave an exception pending.
-func (ls *lowerState) callIndirect(typeIdx uint32) error {
-	ft := ls.mod.Types[typeIdx]
+// readCallIndirect reads the immediates of a call through a table.
+func readCallIndirect(r *wasm.InstrReader) (call IndirectCall, err error) {
+	if call.Type, err = r.ReadU32(); err != nil {
+		return call, err
+	}
+	call.Table, err = r.ReadU32()
+	return call, err
+}
+
+// callIndirect lowers a call through a table, which may leave an exception
+// pending.
+func (ls *lowerState) callIndirect(call IndirectCall) error {
+	if err := ls.mod.UsableTable(call.Table); err != nil {
+		return fmt.Errorf("call_indirect: %w", err)
+	}
+	ft := ls.mod.Types[call.Type]
 	if len(ls.stack) < 1+len(ft.Params) {
 		return fmt.Errorf("call_indirect: stack underflow")
 	}
@@ -1848,7 +1872,7 @@ func (ls *lowerState) callIndirect(typeIdx uint32) error {
 	args := []*ssa.Value{tableArg}
 	args = append(args, ls.stack[argStart:]...)
 	ls.stack = ls.stack[:argStart]
-	return ls.pushCall(ssa.OpCallIndirect, typeIdx, args, ft.Results)
+	return ls.pushCall(ssa.OpCallIndirect, ssa.PackIndexes(call.Table, call.Type), args, ft.Results)
 }
 
 // globalType returns the SSA type of global index idx, or TypeInvalid
@@ -2293,6 +2317,8 @@ func zeroValueOf(b *ssa.FuncBuilder, t ssa.Type) *ssa.Value {
 		return b.NewValueAuxInt(ssa.OpConstF64, ssa.TypeF64, 0)
 	case ssa.TypeV128:
 		return b.NewValueAux(ssa.OpSimdConst, ssa.TypeV128, [2]uint64{0, 0})
+	case ssa.TypeRef:
+		return b.NewValue(ssa.OpRefNull, ssa.TypeRef)
 	}
 	return b.Const32(0)
 }
@@ -2318,6 +2344,8 @@ func toSSAType(t wasm.ValType) ssa.Type {
 		return ssa.TypeF64
 	case wasm.ValV128:
 		return ssa.TypeV128
+	case wasm.ValFuncref, wasm.ValExternref:
+		return ssa.TypeRef
 	}
 	return ssa.TypeInvalid
 }
@@ -2355,22 +2383,7 @@ func setupLocals(b *ssa.FuncBuilder, fn wasm.Function, ft wasm.FuncType) ([]*ssa
 			return nil, nil, fmt.Errorf("%w: local block %d has unsupported type 0x%02x", ErrSSAUnsupported, i, t)
 		}
 		for j := uint32(0); j < count; j++ {
-			var zero *ssa.Value
-			switch st {
-			case ssa.TypeI32:
-				zero = b.Const32(0)
-			case ssa.TypeI64:
-				zero = b.Const64(0)
-			case ssa.TypeF32:
-				zero = b.NewValueAuxInt(ssa.OpConstF32, ssa.TypeF32, 0)
-			case ssa.TypeF64:
-				zero = b.NewValueAuxInt(ssa.OpConstF64, ssa.TypeF64, 0)
-			case ssa.TypeV128:
-				zero = b.NewValueAux(ssa.OpSimdConst, ssa.TypeV128, [2]uint64{0, 0})
-			default:
-				return nil, nil, fmt.Errorf("%w: zero-init local of type %v", ErrSSAUnsupported, st)
-			}
-			locals = append(locals, zero)
+			locals = append(locals, zeroValueOf(b, st))
 			types = append(types, st)
 		}
 	}

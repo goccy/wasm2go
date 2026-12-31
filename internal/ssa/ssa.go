@@ -141,7 +141,7 @@ func (f *Func) newValue(op Op, typ Type, args []*Value, block *Block, auxInt int
 // immediately before the value at index idx (append when idx is past
 // the end). Optimization passes use it to materialise new work — e.g.
 // a coalesced bounds check — at a precise point in the block's
-// execution order.
+// execution order. It gets the Offset of the value it stands before.
 func (b *Block) NewValueBefore(f *Func, idx int, op Op, typ Type, auxInt int64, aux interface{}, args ...*Value) *Value {
 	v := f.newValue(op, typ, args, b, auxInt, aux)
 	if idx < 0 {
@@ -151,6 +151,7 @@ func (b *Block) NewValueBefore(f *Func, idx int, op Op, typ Type, auxInt int64, 
 		b.Values = append(b.Values, v)
 		return v
 	}
+	v.Offset = b.Values[idx].Offset
 	b.Values = append(b.Values, nil)
 	copy(b.Values[idx+1:], b.Values[idx:])
 	b.Values[idx] = v
@@ -197,6 +198,10 @@ type Block struct {
 	// the OUTER try's exception. Nil means the innermost enclosing handler
 	// (the pre-resolution behaviour, kept for builder-level callers).
 	RethrowRegion *TryRegion
+
+	// Offset is that of the instruction the block was made for, as in Value,
+	// or that of the one whose trap it ends in, a BlockUnreachable.
+	Offset uint32
 
 	f *Func
 }
@@ -249,13 +254,24 @@ func AddEdge(src, dst *Block) {
 
 // Value is one SSA node.
 type Value struct {
-	ID     ValueID
+	ID ValueID
+	// Offset is where in the code section the instruction is that the value
+	// was made for, 0 for one that is made after the lowering.
+	Offset uint32
 	Op     Op
 	Type   Type
 	Args   []*Value
 	AuxInt int64       // small immediate (constant value, offset, ...)
 	Aux    interface{} // larger immediate (call target, string, ...)
 	Block  *Block
+}
+
+// PackIndexes packs two indexes into an AuxInt.
+func PackIndexes(hi, lo uint32) int64 { return int64(uint64(hi)<<32 | uint64(lo)) }
+
+// Indexes returns the two indexes that PackIndexes put into v's AuxInt.
+func (v *Value) Indexes() (hi, lo uint32) {
+	return uint32(uint64(v.AuxInt) >> 32), uint32(v.AuxInt)
 }
 
 // String produces a short "v3 = OpAdd32 v1 v2" rendering.

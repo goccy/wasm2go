@@ -33,6 +33,10 @@ const (
 	OpConstF32 // Aux holds float32 (boxed). AuxInt = math.Float32bits.
 	OpConstF64 // Aux holds float64 (boxed). AuxInt = math.Float64bits.
 
+	// OpHiddenConst32 is an OpConst32 that the emitted code reads from a table,
+	// so that gc does not know it. pass.HideMemAddends, the last pass, makes it.
+	OpHiddenConst32
+
 	// --- Integer arithmetic ---
 	OpAdd32
 	OpAdd64
@@ -124,8 +128,8 @@ const (
 	// OpCallDirect: Aux = callee name (string). args = [m, params..., mem].
 	// Result type is the callee's result (TypeTuple if >1 result).
 	OpCallDirect
-	// OpCallIndirect: args = [m, table-index, params..., mem]. Aux = the
-	// expected wasm type index for runtime check.
+	// OpCallIndirect: args = [index of the element, params...]. AuxInt = the
+	// indexes of the table and of the type of the callee (see PackIndexes).
 	OpCallIndirect
 	// OpCallImport: AuxInt = the callee's function index, which counts the
 	// function imports only. args = [m, params..., mem].
@@ -139,6 +143,11 @@ const (
 	// --- Multi-result demultiplex ---
 	// OpSelect projects element i of a tuple. AuxInt = i.
 	OpSelect
+
+	// --- References ---
+	OpRefNull   // the null reference
+	OpRefFunc   // AuxInt = function index: a reference to the function
+	OpRefIsNull // args = [ref]
 
 	// --- Control auxiliary (rare) ---
 	OpUnreachable
@@ -256,6 +265,8 @@ var opNames = [...]string{
 	OpConstF32: "OpConstF32",
 	OpConstF64: "OpConstF64",
 
+	OpHiddenConst32: "OpHiddenConst32",
+
 	OpAdd32:  "OpAdd32",
 	OpAdd64:  "OpAdd64",
 	OpSub32:  "OpSub32",
@@ -338,6 +349,9 @@ var opNames = [...]string{
 	OpTailCall:     "OpTailCall",
 
 	OpSelect:      "OpSelect",
+	OpRefNull:     "OpRefNull",
+	OpRefFunc:     "OpRefFunc",
+	OpRefIsNull:   "OpRefIsNull",
 	OpUnreachable: "OpUnreachable",
 
 	OpHelperCall: "OpHelperCall",
@@ -392,13 +406,13 @@ func (op Op) IsCommutative() bool {
 // and the [0] must be visible).
 func (op Op) UsesAuxInt() bool {
 	switch op {
-	case OpConst32, OpConst64, OpConstF32, OpConstF64,
+	case OpConst32, OpConst64, OpConstF32, OpConstF64, OpHiddenConst32,
 		OpParam,
 		OpLoad8U, OpLoad8S, OpLoad16U, OpLoad16S, OpLoad32, OpLoad32U, OpLoad32S, OpLoad64, OpLoadF32, OpLoadF64,
 		OpStore8, OpStore16, OpStore32, OpStore64, OpStoreF32, OpStoreF64,
 		OpGlobalGet, OpGlobalSet,
 		OpLocalGet, OpLocalSet,
-		OpSelect,
+		OpSelect, OpRefFunc,
 		OpMemoryInit, OpDataDrop,
 		OpCatchArg, OpExcVal:
 		return true

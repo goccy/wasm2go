@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"fmt"
 	"go/ast"
-	"go/format"
 	"go/parser"
 	"go/token"
 	"io"
@@ -189,6 +188,15 @@ type Options struct {
 	// gcasm ABI0 marshalling.
 	PureOnly bool
 
+	// DWARFLines gives the statements of the translated functions the line
+	// numbers of the source the wasm was compiled from, which its DWARF has:
+	// in the traces of a panic, in a profile and in a debugger. The module
+	// must have been read with ParseDWARF. It costs speed: it implies
+	// PureOnly, and no memory accesses and no SIMD instructions of several
+	// statements are merged, so SIMDUnroll, FuseLoops and F16Table have no
+	// effect.
+	DWARFLines bool
+
 	// OutlineMinValues enables outlining of large loops into their own
 	// functions and sets the minimum loop body size (in SSA values)
 	// worth extracting. 0 disables outlining. Modules whose hot
@@ -284,6 +292,12 @@ type Result struct {
 	// (unlike Sidecars). The WASI runtime uses this for the per-platform
 	// wasip1_native_*.go companions whose //go:build tags are load-bearing.
 	AuxFiles map[string][]byte
+	// Lines has, with Options.DWARFLines, the source line of each statement
+	// of the translated functions, in the order of PositionedStmts, by the
+	// function's name after the directory of its package (fn1, p0/Fn1). The
+	// files do not have them yet: the caller adds them once nothing changes
+	// the files any more.
+	Lines map[string][]SourceLine
 	// FusedLoops maps synthetic fused-LOOP helper names to their loop
 	// descriptors.
 	FusedLoops map[string]*simdfuse.Loop
@@ -300,8 +314,8 @@ type Result struct {
 	// function.
 	OutlinedSigs map[string]OutlinedSig
 	// GoBodies has the indexes of the functions that call one with several
-	// results, and of those in a cycle of tail calls: the asm bundle keeps
-	// their Go bodies on every GOARCH.
+	// results, of those that use references, and of those in a cycle of tail
+	// calls: the asm bundle keeps their Go bodies on every GOARCH.
 	GoBodies map[uint32]bool
 	// DirectAsmSSA maps function names listed in Options.DirectAsmFuncs
 	// to their retained finalized SSA, for the asm bundle to emit via
@@ -386,6 +400,11 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	if err := validateMemory64Limit(m, opts); err != nil {
 		return Result{}, err
 	}
+	for i, elem := range m.Elements {
+		if err := m.UsableTable(elem.TableIdx); err != nil && len(elem.FuncIdxs) > 0 {
+			return Result{}, fmt.Errorf("wasm2go: element[%d]: %w", i, err)
+		}
+	}
 	t.collectImportModules()
 	if t.wasmImportsWasi() && len(m.MemorySpace()) == 0 {
 		// The WASI implementation works on the memory of the guest. One
@@ -394,6 +413,9 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	}
 	if opts.StepBudget && (len(opts.DirectAsmFuncs) > 0 || opts.FuseLoops) {
 		return Result{}, fmt.Errorf("wasm2go: StepBudget cannot be combined with DirectAsmFuncs or FuseLoops: their loops are emitted without the code that takes the steps")
+	}
+	if err := t.setUpLines(); err != nil {
+		return Result{}, err
 	}
 	if len(opts.DirectAsmFuncs) > 0 {
 		t.directAsmSet = make(map[string]bool, len(opts.DirectAsmFuncs))
@@ -685,7 +707,7 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	// and a fallback `<pkg>_pure.go` file (in Result.Files, under
 	// pureFallbackTag).
 	var goBuf bytes.Buffer
-	if err := format.Node(&goBuf, t.fset, out); err != nil {
+	if err := writeOutputFile(&goBuf, t.fset, out); err != nil {
 		return Result{}, err
 	}
 	t.reportMemMetrics()
@@ -713,14 +735,19 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	if err != nil {
 		return res, err
 	}
-	t.appendSimdHelperFiles(res.Files)
-	t.appendLinearMemoryFiles(res.Files)
+	if err := t.appendSimdHelperFiles(res.Files); err != nil {
+		return Result{}, err
+	}
+	if err := t.appendLinearMemoryFiles(res.Files); err != nil {
+		return Result{}, err
+	}
 	t.appendDirectAsmLayoutFile(res.Files)
 	res.FusedSimd = t.FusedTrees()
 	res.FusedLoops = t.FusedLoops()
 	res.Outlined = t.outlinedByChunk
 	res.OutlinedSigs = t.outlinedSigs
 	res.GoBodies = t.goBodies
+	res.Lines = t.lines
 	res.DirectAsmSSA = t.directAsmSSA
 	if len(t.directAsmSSA) > 0 {
 		res.DirectAsmGlobals = t.moduleGlobalOffsets()
@@ -793,7 +820,10 @@ func (t *translator) emitGlobalsSnapshot() ([]ast.Decl, error) {
 	save := &strings.Builder{}
 	restore := &strings.Builder{}
 	needMath := false
-	for i, g := range gs {
+	words := 0
+	for _, g := range gs {
+		i := words
+		words++
 		switch g.typ {
 		case wasm.ValI32:
 			fmt.Fprintf(save, "\tg[%d] = uint64(uint32(m.%s))\n", i, g.field)
@@ -809,6 +839,10 @@ func (t *translator) emitGlobalsSnapshot() ([]ast.Decl, error) {
 			needMath = true
 			fmt.Fprintf(save, "\tg[%d] = math.Float64bits(m.%s)\n", i, g.field)
 			fmt.Fprintf(restore, "\tm.%s = math.Float64frombits(g[%d])\n", g.field, i)
+		case wasm.ValV128:
+			words++
+			fmt.Fprintf(save, "\tg[%d], g[%d] = m.%s[0], m.%s[1]\n", i, i+1, g.field, g.field)
+			fmt.Fprintf(restore, "\tm.%s = [2]uint64{g[%d], g[%d]}\n", g.field, i, i+1)
 		default:
 			// A reference-typed global cannot be snapshotted as a scalar; it
 			// also cannot survive a process boundary. Leave it to the fresh
@@ -847,8 +881,8 @@ func %s(m *Module, g []uint64) {
 %s}
 `,
 		mathImport(needMath),
-		saveName, restoreName, saveName, len(gs), save.String(),
-		restoreName, restoreName, len(gs), restore.String())
+		saveName, restoreName, saveName, words, save.String(),
+		restoreName, restoreName, words, restore.String())
 
 	f, err := parser.ParseFile(t.fset, "globals_snapshot.go", src, parser.ParseComments)
 	if err != nil {
@@ -890,7 +924,7 @@ func (t *translator) emitSharedImage(pkg string) (map[string][]byte, error) {
 	if t.wasmImportsWasi() {
 		runtimeFile = "runtimeFile"
 	}
-	return sharedimage.Files(sharedimage.Names{
+	files, err := sharedimage.Files(sharedimage.Names{
 		Pkg:         pkg,
 		RuntimeFile: runtimeFile,
 		Module:      "Module",
@@ -901,6 +935,15 @@ func (t *translator) emitSharedImage(pkg string) (map[string][]byte, error) {
 		DataEnd:     t.fieldName("dataEnd"),
 		SaveGlobals: saveGlobals,
 	})
+	if err != nil {
+		return nil, err
+	}
+	for name, src := range files {
+		if files[name], err = runtimeSource(src); err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+	}
+	return files, nil
 }
 
 // finalizeSinglePkgWithAsm is the asm-always-on tail of single-package
@@ -1001,6 +1044,14 @@ type translator struct {
 	mod  *wasm.Module
 	opts Options
 	fset *token.FileSet
+
+	// With Options.DWARFLines (see stmtlines.go), and nil without: the
+	// module's line numbers, those of the statements of each function
+	// (Result.Lines), and where in the code section the instruction is that
+	// a statement of the current function is for.
+	lineTable   lineTable
+	lines       map[string][]SourceLine
+	stmtOffsets map[ast.Stmt]uint32
 
 	// f16TablesOK caches per-base verification of module-resident
 	// f16->f32 tables (see hasIEEEF16TableAt / the gather rewrite).
@@ -1198,6 +1249,11 @@ func (t *translator) fieldRef(field string) ast.Expr {
 	return &ast.SelectorExpr{X: newID("m"), Sel: newID(t.fieldName(field))}
 }
 
+// tableRef returns the field of the table at the given table index.
+func (t *translator) tableRef(idx uint32) ast.Expr {
+	return t.fieldRef(fmt.Sprintf("t%d", idx-t.mod.NumImportedTables))
+}
+
 // importFieldRef returns `m.<field>` of the field that holds the host's
 // implementation of the import module mod.
 func (t *translator) importFieldRef(mod string) ast.Expr {
@@ -1386,7 +1442,8 @@ func (t *translator) callFunc(funcIdx uint32, args []ast.Expr) ast.Expr {
 // cross-chunk calls are emitted as bare names — the chunk-file assembler
 // later adds //go:linkname forward declarations registered by this call.
 // For an imported function it is a function literal of the import's type
-// that calls the import.
+// that calls the import. One that hasFuncref may be in a table, and only a
+// call of it panics.
 func (t *translator) funcRef(funcIdx uint32) ast.Expr {
 	if imp, ok := t.mod.FuncImport(funcIdx); ok {
 		ft := t.mod.Types[imp.TypeIdx]
@@ -1398,6 +1455,11 @@ func (t *translator) funcRef(funcIdx uint32) ast.Expr {
 		var stmt ast.Stmt = &ast.ExprStmt{X: call}
 		if len(ft.Results) > 0 {
 			stmt = &ast.ReturnStmt{Results: []ast.Expr{call}}
+		}
+		if hasFuncref(ft) {
+			stmt = &ast.ExprStmt{X: &ast.CallExpr{
+				Fun: newID("panic"), Args: []ast.Expr{stringLit("wasm2go: " + funcrefImportError(imp).Error())},
+			}}
 		}
 		body := []ast.Stmt{stmt}
 		if t.tailNodes() != nil {
@@ -1517,10 +1579,14 @@ func (t *translator) emitLargeConstsDecl(file int) ast.Decl {
 		Len: &ast.BasicLit{Kind: token.INT, Value: strconv.Itoa(len(sorted))},
 		Elt: newID(elt),
 	}
+	name := "_consts"
+	if t.inBodyPackage() {
+		name = bodyConsts
+	}
 	return &ast.GenDecl{
 		Tok: token.VAR,
 		Specs: []ast.Spec{&ast.ValueSpec{
-			Names:  []*ast.Ident{newID("_consts")},
+			Names:  []*ast.Ident{newID(name)},
 			Values: []ast.Expr{&ast.CompositeLit{Type: arrType, Elts: values}},
 		}},
 	}
@@ -2261,7 +2327,7 @@ func (t *translator) emitForkModule() ast.Decl {
 	// The mutable globals saveGlobals leaves out (see emitGlobalsSnapshot).
 	for i, g := range t.mod.Globals {
 		switch g.Type.Type {
-		case wasm.ValI32, wasm.ValI64, wasm.ValF32, wasm.ValF64:
+		case wasm.ValI32, wasm.ValI64, wasm.ValF32, wasm.ValF64, wasm.ValV128:
 			continue
 		}
 		if g.Type.Mutable {
@@ -2831,7 +2897,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 	for i, tab := range t.mod.Tables {
 		body.List = append(body.List, &ast.AssignStmt{
 			Tok: token.ASSIGN,
-			Lhs: []ast.Expr{t.fieldRef(fmt.Sprintf("t%d", i))},
+			Lhs: []ast.Expr{t.tableRef(t.mod.NumImportedTables + uint32(i))},
 			Rhs: []ast.Expr{&ast.CallExpr{
 				Fun: newID("make"),
 				Args: []ast.Expr{
@@ -2887,8 +2953,23 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 			} else {
 				rhs = floatInitExpr(fv, false)
 			}
-		default:
-			// v128/funcref — skip for now; zero is fine for most uses.
+		case wasm.ValFuncref:
+			fn, ok := g.InitFunc()
+			if !ok {
+				continue // null
+			}
+			rhs = t.funcRef(fn)
+		case wasm.ValV128:
+			v, err := evalConstExprV128(g.Init)
+			if err != nil {
+				body.List = append(body.List, &ast.ExprStmt{X: &ast.CallExpr{
+					Fun:  newID("panic"),
+					Args: []ast.Expr{stringLit(fmt.Sprintf("global[%d] init: %v", i, err))},
+				}})
+				continue
+			}
+			rhs = &ast.CompositeLit{Type: goTypeOf(g.Type.Type), Elts: []ast.Expr{uintLit(v[0]), uintLit(v[1])}}
+		default: // an externref begins as null
 			continue
 		}
 		body.List = append(body.List, &ast.AssignStmt{
@@ -2956,7 +3037,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 					chunkBody.List = append(chunkBody.List, &ast.AssignStmt{
 						Tok: token.ASSIGN,
 						Lhs: []ast.Expr{&ast.IndexExpr{
-							X:     &ast.SelectorExpr{X: newID("m"), Sel: newID(t.fieldName(fmt.Sprintf("t%d", elem.TableIdx)))},
+							X:     t.tableRef(elem.TableIdx),
 							Index: uintLit(uint64(off + int64(j))),
 						}},
 						Rhs: []ast.Expr{rhs},
@@ -3448,13 +3529,14 @@ func (t *translator) emitOneDefinedFunction(funcIdx uint32) ([]ast.Decl, error) 
 		// that the asm bundle transforms.
 		fd.Doc = &ast.CommentGroup{List: []*ast.Comment{{Text: "//go:noinline"}}}
 	}
-	shortenNames(fd)
+	t.nameLocals(fd)
 	out := []ast.Decl{fd}
 	outlined, err := t.emitOutlinedDecls()
 	if err != nil {
 		return nil, fmt.Errorf("ssa: function %d (%s): %w", funcIdx, fnName, err)
 	}
 	out = append(out, outlined...)
+	t.recordLines(out)
 	return out, nil
 }
 
@@ -3516,7 +3598,7 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32, fn wasm.Function) (*ast.B
 	// structured emitter to the goto form, whose flattened statements
 	// defeat tree fusion — a net loss until the structurer accepts the
 	// shape.
-	if k := t.opts.SIMDUnroll; k >= 2 {
+	if k := t.opts.SIMDUnroll; k >= 2 && !t.accessesHaveLines() {
 		if k > 8 {
 			k = 8
 		}
@@ -3562,25 +3644,15 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32, fn wasm.Function) (*ast.B
 		// emits correctly either way.
 		fmt.Fprintf(os.Stderr, "wasm2go: SSA fixpoint cap reached at function %s\n", t.funcName(funcIdx))
 	}
-	// FoldMemAddend runs ONCE after the fixpoint, never inside it: it
-	// requires that no later ConstProp can constify the base it leaves
-	// behind (see the pass doc for the wraparound hazard). It moves
-	// large constant addends of access bases into the AuxInt offset so
-	// the emitter's _consts-table guard sees them — a constant that
-	// stays in the base sum bypasses the guard and can fail to
-	// assemble on arm64 ("constant is not in pool").
-	if pass.FoldMemAddend(ssaFn, largeConstThreshold) {
-		pass.DCE(ssaFn)
-	}
 	// Bounds-check coalescing for v128 load groups. After the fixpoint
-	// and FoldMemAddend so the address expressions it groups on are in
-	// their final constant-folded shape. The coalesced check is exact
+	// so the address expressions it groups on are in their final
+	// constant-folded shape. The coalesced check is exact
 	// only while memSize stays below the wasmMemHardCap margin under
 	// 2^32 (see the helper's doc); growth is capped there by
 	// memoryGrow, but a module whose declared MINIMUM already exceeds
 	// the cap would start out past it, so such modules keep per-load
 	// checks.
-	if t.simdBoundsMemOK() && pass.CoalesceSimdBounds(ssaFn) {
+	if t.simdBoundsMemOK() && !t.accessesHaveLines() && pass.CoalesceSimdBounds(ssaFn) {
 		if t.mod.Memory64() {
 			t.useHelper("simd_m64_v128_load_rng")
 			t.useHelper("simd_m64_v128_load_nc")
@@ -3591,7 +3663,7 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32, fn wasm.Function) (*ast.B
 	}
 	// f16 table-gather idiom -> pure lane conversion (bit-exact only
 	// against a verified IEEE table; see pass.RecognizeF16Gather).
-	if pass.RecognizeF16Gather(ssaFn, t.f16TableOK) {
+	if !t.accessesHaveLines() && pass.RecognizeF16Gather(ssaFn, t.f16TableOK) {
 		pass.DCE(ssaFn)
 	}
 	// f16 store-side idiom -> one packed conversion per four lanes
@@ -3605,7 +3677,7 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32, fn wasm.Function) (*ast.B
 	// value-side recognition and diamond folding are width-neutral,
 	// the store-merge walks Add64 chains, and the fused cvt+store op
 	// takes the module's own address width (simd_m64_* on memory64).
-	if pass.RecognizeF16Store(ssaFn) {
+	if !t.accessesHaveLines() && pass.RecognizeF16Store(ssaFn) {
 		pass.DCE(ssaFn)
 	}
 	// Idiom rewrites above delete the phis that justified their branch
@@ -3622,9 +3694,9 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32, fn wasm.Function) (*ast.B
 	if pass.MergeF16Stores(ssaFn) {
 		pass.DCE(ssaFn)
 	}
-	if pass.FuseF16CvtStores(ssaFn, t.mod.Memory64()) {
-		pass.DCE(ssaFn)
-	}
+	pass.FuseF16CvtStores(ssaFn, t.mod.Memory64())
+	pass.HideMemAddends(ssaFn, int64(largeConstThreshold))
+	pass.DCE(ssaFn)
 	ssa.Compact(ssaFn)
 	t.curOutlineFunc = funcIdx
 	if err := t.maybeOutline(ssaFn); err != nil {
@@ -3636,10 +3708,14 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32, fn wasm.Function) (*ast.B
 	if err := ssa.Verify(ssaFn); err != nil {
 		return nil, fmt.Errorf("%w: post-opt verify: %w", lower.ErrSSAUnsupported, err)
 	}
+	// Assembly has neither a call with several results nor references.
 	for _, b := range ssaFn.Blocks {
-		if slices.ContainsFunc(b.Values, func(v *ssa.Value) bool { return v.Type == ssa.TypeTuple }) {
+		if slices.ContainsFunc(b.Values, func(v *ssa.Value) bool { return v.Type == ssa.TypeTuple || v.Type == ssa.TypeRef }) {
 			t.goBodies[funcIdx] = true
 		}
+	}
+	if slices.ContainsFunc(slices.Concat(ssaFn.Sig.Params, ssaFn.Sig.Results), func(typ ssa.Type) bool { return typ == ssa.TypeRef }) {
+		t.goBodies[funcIdx] = true
 	}
 	if lower.TailCallsOf(t.mod).Cycle[funcIdx-t.mod.NumImportedFuncs] != 0 {
 		t.goBodies[funcIdx] = true // it calls the loop of the recorded calls
@@ -3828,7 +3904,7 @@ func (t *translator) emitShardedElementInit(initBody *ast.BlockStmt, defsEmitted
 				helperBody.List = append(helperBody.List, &ast.AssignStmt{
 					Tok: token.ASSIGN,
 					Lhs: []ast.Expr{&ast.IndexExpr{
-						X:     &ast.SelectorExpr{X: newID("m"), Sel: newID(t.fieldName(fmt.Sprintf("t%d", sw.table)))},
+						X:     t.tableRef(sw.table),
 						Index: uintLit(uint64(sw.slot)),
 					}},
 					Rhs: []ast.Expr{t.funcRef(sw.funcIdx)},
@@ -4196,6 +4272,9 @@ func (t *translator) emitExportWrappers() ([]exportFunc, []ast.Decl, error) {
 			continue
 		}
 		ft := t.mod.FuncTypeOf(exp.Index)
+		if exp.Index >= t.mod.NumImportedFuncs && hasFuncref(ft) {
+			return nil, nil, fmt.Errorf("wasm2go: export %q: a funcref as parameter or result is not supported", exp.Name)
+		}
 		callArgs := []ast.Expr{newID("m")}
 		for i := range ft.Params {
 			callArgs = append(callArgs, newID(fmt.Sprintf("l%d", i)))
@@ -4275,7 +4354,7 @@ func (t *translator) emitExportWrappers() ([]exportFunc, []ast.Decl, error) {
 		out = append(out, &ast.FuncDecl{
 			Doc: &ast.CommentGroup{List: []*ast.Comment{{
 				Text: "// Memory returns the linear memory. A memory in a guarded reservation\n" +
-					"// (on 64-bit linux and darwin) lives outside the Go heap, so\n" +
+					"// (on 64-bit linux, darwin and windows) lives outside the Go heap, so\n" +
 					"// the slice is valid only while m is reachable and its memory has\n" +
 					"// not been released.",
 			}}},
@@ -4325,12 +4404,13 @@ func (t *translator) emitExportWrappers() ([]exportFunc, []ast.Decl, error) {
 		out = append(out, &ast.FuncDecl{
 			Doc: &ast.CommentGroup{List: []*ast.Comment{
 				{Text: "// ReleaseMemory gives back now the address space the runtime reserved for"},
-				{Text: "// the module's linear memory (on 64-bit linux and darwin), instead of when"},
+				{Text: "// the module's linear memory (on 64-bit linux, darwin and windows), not when"},
 				{Text: "// the garbage collector finds the module unreachable: a process that makes"},
-				{Text: "// modules faster than it collects them runs out of address space. Nothing"},
-				{Text: "// may run the module's code or touch its memory any more; the module is left"},
-				{Text: "// without a memory. A memory the constructor was handed stays its caller's"},
-				{Text: "// to release (UnmapMemory), and a heap memory the collector's."},
+				{Text: "// modules faster than it collects them runs out of address space (windows:"},
+				{Text: "// of memory). Nothing may run the module's code or touch its memory any more;"},
+				{Text: "// the module is left without a memory. A memory the constructor was handed"},
+				{Text: "// stays its caller's to release (UnmapMemory), and a heap memory the"},
+				{Text: "// collector's."},
 			}},
 			Recv: recv,
 			Name: newID("ReleaseMemory"),
@@ -4355,6 +4435,9 @@ func (t *translator) emitGlobalExportAccessor(exp wasm.Export) (*ast.FuncDecl, e
 		return nil, fmt.Errorf("wasm2go: entry export %q is an imported global, which is not supported", exp.Name)
 	}
 	global := t.mod.Globals[exp.Index-t.mod.NumImportedGlobals]
+	if global.Type.Type == wasm.ValFuncref { // see hasFuncref
+		return nil, fmt.Errorf("wasm2go: entry export %q is a global with a funcref, which is not supported", exp.Name)
+	}
 	params := &ast.FieldList{}
 	var recv *ast.FieldList
 	receiver := &ast.Field{Names: []*ast.Ident{newID("m")}, Type: t.moduleType()}

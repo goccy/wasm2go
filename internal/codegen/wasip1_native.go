@@ -2472,7 +2472,8 @@ type hostWaitFD struct {
 	// source, in place of a stream, is what the wait is for that poll(2)
 	// is not asked about: the reader of a stream poll(2) does not wait for
 	// (streamReader), the turn at a Writer of the embedder's (streamTurn).
-	// One with a stream as well is ready when either is.
+	// One with a stream as well is ready when either is, the stream only
+	// while the reader has no Read in progress (waitHostReady).
 	source waitSource
 }
 
@@ -2646,10 +2647,11 @@ func streamPolled(stream any) bool {
 // ready: at once when until has passed, otherwise waiting until one is,
 // until passes (the zero time is no limit) or wake (nil for none) is woken.
 // What poll(2) is not asked about (source) is ready as it says, and poll(2)
-// is asked about the stream of one that is not and has one. poll(2) is
-// asked about the descriptor numbers, which nothing holds open meanwhile:
-// the guest's close of an entry's last slot wakes the wait (closeWasiOpen).
-// A stream of the
+// is asked about the stream of one that is not and has one, except while a
+// reader has a Read of it in progress, which takes the input poll(2) would
+// report. poll(2) is asked about the descriptor numbers, which nothing holds
+// open meanwhile: the guest's close of an entry's last slot wakes the wait
+// (closeWasiOpen). A stream of the
 // embedder's (an instance's standard stream), which it can close as the
 // guest waits for it, is waited for on a duplicate of its descriptor held
 // for the wait, so that the wait never asks about another file that gets
@@ -2699,14 +2701,16 @@ func waitHostReady(set []hostWaitFD, until time.Time, wake *wasiWake) error {
 			set[i].ready, found = true, true
 			continue
 		}
-		fds, wants, at = append(fds, fd), append(wants, e.want), append(at, i)
+		if reader, isReader := e.source.(*streamReader); !isReader || !reader.busy() {
+			fds, wants, at = append(fds, fd), append(wants, e.want), append(at, i)
+		}
 	}
 	if found {
 		until = time.Now() // a closed one is ready: no wait
 	}
 	if len(fds) == 0 {
 		waitWake(until, wake)
-		return nil
+		return closeDups()
 	}
 	wakeFD := -1
 	if wake != nil {
@@ -2722,7 +2726,7 @@ func waitHostReady(set []hostWaitFD, until time.Time, wake *wasiWake) error {
 }
 
 // waitWake waits until wake (nil for none) is woken or until passes (the
-// zero time is no limit): a wait for no descriptor of the host's.
+// zero time is no limit): a wait that has nothing to ask poll(2) about.
 func waitWake(until time.Time, wake *wasiWake) {
 	var woken <-chan struct{}
 	if wake != nil {
@@ -12154,8 +12158,8 @@ func (w *WasiStubs) pollOneoff(m *Module, abi wasiABI, inPtr, outPtr, nsubs, nev
 		}
 		reader := w.inputReader(op, src)
 		// Ready when the reader keeps something or, for a descriptor of the
-		// host's, poll(2) finds input: in non-blocking mode it is read
-		// without the reader once a Read it has in progress ends
+		// host's of which it has no Read in progress, poll(2) finds input: in
+		// non-blocking mode it is read without the reader once such a Read ends
 		// (readThroughReader), and the mode can change while a Read waits,
 		// which then ends with nothing.
 		e := hostWaitFD{source: reader}
@@ -21932,7 +21936,9 @@ func (t *translator) emitWasip1Platform(pkg string) (map[string][]byte, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", name, err)
 		}
-		out[name] = src
+		if out[name], err = runtimeSource(src); err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
 	}
 	return out, nil
 }

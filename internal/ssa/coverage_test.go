@@ -1057,6 +1057,16 @@ func TestIsFrameOffsetSub32NonConst(t *testing.T) {
 	}
 }
 
+func TestIsFrameOffsetHiddenConst(t *testing.T) {
+	// pass.HideMemAddends gives an access of the frame such a sum.
+	fp := &Value{ID: 1, Op: OpSub32}
+	c := &Value{ID: 2, Op: OpHiddenConst32, AuxInt: 5000}
+	add := &Value{Op: OpAdd32, Args: []*Value{fp, c}}
+	if !isFrameOffset(add, map[ValueID]bool{fp.ID: true}) {
+		t.Error("the frame pointer plus a hidden constant should be a frame offset")
+	}
+}
+
 func TestIsFrameOffsetAdd32BothConst(t *testing.T) {
 	// Two non-frame-derived constants: Add32 of them is not a frame offset.
 	c1 := &Value{ID: 10, Op: OpConst32, AuxInt: 4}

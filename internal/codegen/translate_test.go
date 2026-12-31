@@ -125,7 +125,7 @@ func runGoSnippet(t *testing.T, generated string, mainSrc string, sidecars ...ma
 }
 
 // pureGuardRe matches codegen's pure-Go fallback build constraint.
-var pureGuardRe = regexp.MustCompile(`(?m)^//go:build (!amd64 && !arm64|(!\(linux \|\| darwin\) \|\| )?!arm64 && !amd64)\n`)
+var pureGuardRe = regexp.MustCompile(`(?m)^//go:build (!amd64 && !arm64|(!\([a-z| ]+\) \|\| )?!arm64 && !amd64)\n`)
 
 // stripPureGuard removes the pure fallback constraint (`//go:build !arm64 &&
 // !amd64`, or the older `//go:build !amd64 && !arm64`) from the generated

@@ -206,12 +206,9 @@ const (
 	OpI64Extend16S byte = 0xc3
 	OpI64Extend32S byte = 0xc4
 
-	// OpRefNull / OpRefFunc model reference-typed operands. wasm2go does not
-	// implement reference types, but the multi-package call-graph scanner
-	// recognises OpRefFunc as a function reference so it can record those
-	// edges alongside direct OpCall edges.
-	OpRefNull byte = 0xd0
-	OpRefFunc byte = 0xd2
+	OpRefNull   byte = 0xd0
+	OpRefIsNull byte = 0xd1
+	OpRefFunc   byte = 0xd2
 
 	OpPrefixFC byte = 0xfc // saturating-trunc, bulk-memory, wide arithmetic
 	OpPrefixFD byte = 0xfd // SIMD proposal: v128 ops

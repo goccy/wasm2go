@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 )
 
 // maxSectionPayload caps the total bytes any single wasm section can
@@ -37,12 +38,17 @@ var sectionOrder = []byte{1, 2, 3, 4, 5, 13, 6, 7, 8, 9, 12, 10, 11}
 
 // Parse reads a WebAssembly binary from r and returns the parsed Module.
 // Function bodies are kept as raw byte slices.
-func Parse(r io.Reader) (*Module, error) {
+func Parse(r io.Reader) (*Module, error) { return parse(r, &Module{}) }
+
+// ParseDWARF is Parse that keeps the DWARF sections of the module, which can
+// be many times larger than its code, in Module.DWARF.
+func ParseDWARF(r io.Reader) (*Module, error) { return parse(r, &Module{DWARF: map[string][]byte{}}) }
+
+func parse(r io.Reader, m *Module) (*Module, error) {
 	br := &readerAt{r: bufio.NewReader(r)}
 	if err := readHeader(br); err != nil {
 		return nil, err
 	}
-	m := &Module{}
 	order := sectionOrder
 	for {
 		id, err := br.ReadByte()
@@ -93,7 +99,15 @@ func readHeader(r byteReader) error {
 func parseSection(m *Module, id byte, r byteReader, raw []byte) error {
 	switch id {
 	case 0:
-		// Custom section: name + bytes. Ignored for now.
+		// Custom sections other than those of DWARF are ignored, and so are
+		// malformed ones.
+		if m.DWARF == nil {
+			return nil
+		}
+		body := bytes.NewReader(raw)
+		if name, err := readName(body); err == nil && strings.HasPrefix(name, ".debug_") && m.DWARF[name] == nil {
+			m.DWARF[name] = raw[len(raw)-body.Len():]
+		}
 		return nil
 	case 1:
 		return parseTypeSection(m, r)
@@ -119,7 +133,7 @@ func parseSection(m *Module, id byte, r byteReader, raw []byte) error {
 	case 9:
 		return parseElementSection(m, r)
 	case 10:
-		return parseCodeSection(m, r)
+		return parseCodeSection(m, raw)
 	case 11:
 		return parseDataSection(m, r)
 	case 12:
@@ -422,6 +436,9 @@ func parseGlobalSection(m *Module, r byteReader) error {
 		if err != nil {
 			return fmt.Errorf("global[%d] init: %w", i, err)
 		}
+		if ValType(vt).IsRef() && expr[0] == OpGlobalGet {
+			return fmt.Errorf("global[%d] init: a reference of an imported global is not supported", i)
+		}
 		m.Globals = append(m.Globals, Global{
 			Type: GlobalType{Type: ValType(vt), Mutable: mut == 1},
 			Init: expr,
@@ -466,6 +483,29 @@ func parseElementSection(m *Module, r byteReader) error {
 		return fmt.Errorf("element section: count %d exceeds %d-element cap", n, maxVectorLen)
 	}
 	m.Elements = make([]ElementSegment, 0, n)
+	readFuncs := func(withKind bool) ([]uint32, error) {
+		if withKind {
+			if kind, err := r.ReadByte(); err != nil {
+				return nil, err
+			} else if kind != 0x00 {
+				return nil, fmt.Errorf("unsupported elemkind 0x%02x", kind)
+			}
+		}
+		cnt, err := readU32(r)
+		if err != nil {
+			return nil, err
+		}
+		if cnt > maxVectorLen {
+			return nil, fmt.Errorf("count %d exceeds %d-byte cap", cnt, maxVectorLen)
+		}
+		idxs := make([]uint32, cnt)
+		for j := range idxs {
+			if idxs[j], err = readU32(r); err != nil {
+				return nil, err
+			}
+		}
+		return idxs, nil
+	}
 	for i := uint32(0); i < n; i++ {
 		flag, err := readU32(r)
 		if err != nil {
@@ -478,20 +518,9 @@ func parseElementSection(m *Module, r byteReader) error {
 			if err != nil {
 				return fmt.Errorf("element[%d] offset: %w", i, err)
 			}
-			cnt, err := readU32(r)
+			idxs, err := readFuncs(false)
 			if err != nil {
-				return err
-			}
-			if cnt > maxVectorLen {
-				return fmt.Errorf("element[%d]: count %d exceeds %d-byte cap", i, cnt, maxVectorLen)
-			}
-			idxs := make([]uint32, cnt)
-			for j := range idxs {
-				v, err := readU32(r)
-				if err != nil {
-					return err
-				}
-				idxs[j] = v
+				return fmt.Errorf("element[%d]: %w", i, err)
 			}
 			m.Elements = append(m.Elements, ElementSegment{
 				TableIdx: 0,
@@ -508,33 +537,20 @@ func parseElementSection(m *Module, r byteReader) error {
 			if err != nil {
 				return err
 			}
-			elemKind, err := r.ReadByte()
+			idxs, err := readFuncs(true)
 			if err != nil {
-				return err
-			}
-			if elemKind != 0x00 {
-				return fmt.Errorf("element[%d]: unsupported elemkind 0x%02x", i, elemKind)
-			}
-			cnt, err := readU32(r)
-			if err != nil {
-				return err
-			}
-			if cnt > maxVectorLen {
-				return fmt.Errorf("element[%d]: count %d exceeds %d-byte cap", i, cnt, maxVectorLen)
-			}
-			idxs := make([]uint32, cnt)
-			for j := range idxs {
-				v, err := readU32(r)
-				if err != nil {
-					return err
-				}
-				idxs[j] = v
+				return fmt.Errorf("element[%d]: %w", i, err)
 			}
 			m.Elements = append(m.Elements, ElementSegment{
 				TableIdx: tIdx,
 				Offset:   off,
 				FuncIdxs: idxs,
 			})
+		case 0x03:
+			// declarative: it names functions for ref.func, and fills no table
+			if _, err := readFuncs(true); err != nil {
+				return fmt.Errorf("element[%d]: %w", i, err)
+			}
 		default:
 			return fmt.Errorf("element[%d]: unsupported flag 0x%02x", i, flag)
 		}
@@ -542,7 +558,8 @@ func parseElementSection(m *Module, r byteReader) error {
 	return nil
 }
 
-func parseCodeSection(m *Module, r byteReader) error {
+func parseCodeSection(m *Module, raw []byte) error {
+	r := bytes.NewReader(raw)
 	n, err := readU32(r)
 	if err != nil {
 		return err
@@ -558,6 +575,7 @@ func parseCodeSection(m *Module, r byteReader) error {
 		if size > maxFunctionBody {
 			return fmt.Errorf("code[%d]: body size %d exceeds %d-byte cap", i, size, maxFunctionBody)
 		}
+		m.Functions[i].Offset = uint32(len(raw) - r.Len())
 		body := make([]byte, size)
 		if _, err := io.ReadFull(r, body); err != nil {
 			return fmt.Errorf("code[%d]: %w", i, err)
@@ -674,6 +692,20 @@ func readConstExpr(m *Module, r byteReader) ([]byte, error) {
 			if _, err := io.ReadFull(r, b[:]); err != nil {
 				return nil, err
 			}
+			buf.Write(b[:])
+		case OpPrefixFD:
+			sub, err := readU32(r)
+			if err != nil {
+				return nil, err
+			}
+			if sub != 12 { // v128.const
+				return nil, fmt.Errorf("const expr: unsupported vector opcode %d", sub)
+			}
+			var b [16]byte
+			if _, err := io.ReadFull(r, b[:]); err != nil {
+				return nil, err
+			}
+			writeULEB(&buf, uint64(sub))
 			buf.Write(b[:])
 		case 0x23: // global.get
 			v, err := readU32(r)

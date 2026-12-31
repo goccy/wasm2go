@@ -31,7 +31,7 @@ import (
 // The loop, tailCalls<n>, ends when a function returns with no call recorded;
 // n is the first type with its results. It leaves tailCall set as it calls,
 // which is how f knows that it has to run its body. A function that is in no
-// cycle but in the table, where the loop may find it, only resets tailCall.
+// cycle but in a table, where the loop may find it, only resets tailCall.
 
 // tailNodes returns the nodes that recorded calls lead to, as lower.TailCalls
 // numbers them. In tailCall they count from 1.
@@ -52,23 +52,28 @@ func (t *translator) tailReached(funcIdx uint32) bool {
 }
 
 // tailOperands returns the results of the calls that lead to node, and the
-// types of their operands: the parameters and, for a call through the table,
-// the index.
+// types of their operands: the parameters and, for a call through a table, the
+// index.
 func (t *translator) tailOperands(node uint32) (operands, results []wasm.ValType) {
 	nFuncs := uint32(len(t.mod.Functions))
 	if node < nFuncs {
 		ft := t.mod.FuncTypeOf(t.mod.NumImportedFuncs + node)
 		return ft.Params, ft.Results
 	}
-	ft := t.mod.Types[node-nFuncs]
+	ft := t.mod.Types[lower.TailCallsOf(t.mod).Indirect[node-nFuncs].Type]
 	return append(slices.Clone(ft.Params), wasm.ValI32), ft.Results
 }
 
-// tailSlots returns the places of operands in tailArgs, and how many elements
-// they take: one each, and a vector two.
-func (t *translator) tailSlots(operands []wasm.ValType) (slots []ast.Expr, n int64) {
+// tailSlots returns the places of operands, and how many elements they take of
+// tailArgs, where a number has one and a vector two, and of tailRefs.
+func (t *translator) tailSlots(operands []wasm.ValType) (slots []ast.Expr, n, refs int64) {
 	args := t.fieldRef("tailArgs")
 	for _, typ := range operands {
+		if typ.IsRef() {
+			slots = append(slots, &ast.IndexExpr{X: t.fieldRef("tailRefs"), Index: intLit(refs)})
+			refs++
+			continue
+		}
 		if typ == wasm.ValV128 {
 			slots = append(slots, &ast.StarExpr{X: &ast.CallExpr{
 				Fun:  &ast.ParenExpr{X: &ast.StarExpr{X: goTypeOf(typ)}},
@@ -80,7 +85,7 @@ func (t *translator) tailSlots(operands []wasm.ValType) (slots []ast.Expr, n int
 		slots = append(slots, &ast.IndexExpr{X: args, Index: intLit(n)})
 		n++
 	}
-	return slots, n
+	return slots, n, refs
 }
 
 // tailFields returns the fields of the Module that hold a recorded call.
@@ -89,16 +94,23 @@ func (t *translator) tailFields() []*ast.Field {
 	if nodes == nil {
 		return nil
 	}
-	size := int64(0)
+	size, refSize := int64(0), int64(0)
 	for _, node := range nodes {
 		operands, _ := t.tailOperands(node)
-		_, n := t.tailSlots(operands)
-		size = max(size, n)
+		_, n, refs := t.tailSlots(operands)
+		size, refSize = max(size, n), max(refSize, refs)
 	}
-	return []*ast.Field{
+	fields := []*ast.Field{
 		{Names: []*ast.Ident{newID(t.fieldName("tailCall"))}, Type: newID("uint32")},
 		{Names: []*ast.Ident{newID(t.fieldName("tailArgs"))}, Type: &ast.ArrayType{Len: intLit(size), Elt: newID("uint64")}},
 	}
+	if refSize > 0 {
+		fields = append(fields, &ast.Field{
+			Names: []*ast.Ident{newID(t.fieldName("tailRefs"))},
+			Type:  &ast.ArrayType{Len: intLit(refSize), Elt: newID("any")},
+		})
+	}
+	return fields
 }
 
 // setTailCall returns the assignment of n to tailCall.
@@ -116,10 +128,10 @@ func (t *translator) tailCallUnset() ast.Expr {
 func (em *ssaEmitter) recordTailCall(node uint32, vals []*ssa.Value, args []ast.Expr) []ast.Stmt {
 	var out []ast.Stmt
 	operands, _ := em.t.tailOperands(node)
-	slots, _ := em.t.tailSlots(operands)
+	slots, _, _ := em.t.tailSlots(operands)
 	for i, slot := range slots {
 		arg := args[i]
-		if vals[i].Type != ssa.TypeV128 {
+		if vals[i].Type != ssa.TypeV128 && vals[i].Type != ssa.TypeRef {
 			arg = em.widenToExcSlot(vals[i], arg)
 		}
 		out = append(out, &ast.AssignStmt{Tok: token.ASSIGN, Lhs: []ast.Expr{slot}, Rhs: []ast.Expr{arg}})
@@ -177,6 +189,7 @@ func (t *translator) emitTailLoops() []ast.Decl {
 	var loops []wasm.FuncType
 	em := newSSAEmitter(t)
 	nFuncs := uint32(len(t.mod.Functions))
+	var done []ast.Stmt // what a loop does before it returns
 	for _, node := range t.tailNodes() {
 		if node < nFuncs && !t.funcReachable(t.mod.NumImportedFuncs+node) {
 			continue
@@ -186,9 +199,17 @@ func (t *translator) emitTailLoops() []ast.Decl {
 		if cases[name] == nil {
 			loops = append(loops, wasm.FuncType{Results: results})
 		}
-		slots, _ := t.tailSlots(operands)
+		slots, _, refs := t.tailSlots(operands)
+		if refs > 0 {
+			// The references that the calls passed on are kept until a loop
+			// ends, though later calls may pass on fewer. (After a trap that
+			// is the next loop.)
+			done = []ast.Stmt{&ast.ExprStmt{X: &ast.CallExpr{
+				Fun: newID("clear"), Args: []ast.Expr{&ast.SliceExpr{X: t.fieldRef("tailRefs")}},
+			}}}
+		}
 		for i, typ := range operands {
-			if typ != wasm.ValV128 {
+			if typ != wasm.ValV128 && !typ.IsRef() {
 				slots[i] = em.narrowExcSlot(slots[i], ssaTypeOf(typ))
 			}
 		}
@@ -198,6 +219,7 @@ func (t *translator) emitTailLoops() []ast.Decl {
 			callee = t.funcRef(t.mod.NumImportedFuncs + node)
 		} else {
 			// The lookup may trap, which must not leave the call recorded.
+			indirect := lower.TailCallsOf(t.mod).Indirect[node-nFuncs]
 			callee = newID("f")
 			index := slots[len(slots)-1]
 			slots = slots[:len(slots)-1]
@@ -205,8 +227,8 @@ func (t *translator) emitTailLoops() []ast.Decl {
 				Tok: token.DEFINE,
 				Lhs: []ast.Expr{callee},
 				Rhs: []ast.Expr{&ast.TypeAssertExpr{
-					X:    &ast.IndexExpr{X: t.fieldRef("t0"), Index: index},
-					Type: t.funcSignatureUnnamed(t.mod.Types[node-nFuncs], true),
+					X:    &ast.IndexExpr{X: t.tableRef(indirect.Table), Index: index},
+					Type: t.funcSignatureUnnamed(t.mod.Types[indirect.Type], true),
 				}},
 			}, t.setTailCall(node+1))
 		}
@@ -229,7 +251,9 @@ func (t *translator) emitTailLoops() []ast.Decl {
 		}
 		body = append(body,
 			&ast.SwitchStmt{Tag: t.fieldRef("tailCall"), Body: &ast.BlockStmt{List: cases[name]}},
-			&ast.IfStmt{Cond: t.tailCallUnset(), Body: &ast.BlockStmt{List: []ast.Stmt{&ast.ReturnStmt{Results: resultVars(ft.Results)}}}},
+			&ast.IfStmt{Cond: t.tailCallUnset(), Body: &ast.BlockStmt{
+				List: append(slices.Clone(done), &ast.ReturnStmt{Results: resultVars(ft.Results)}),
+			}},
 		)
 		decls = append(decls, &ast.FuncDecl{
 			Name: newID(name),
@@ -258,6 +282,8 @@ func ssaTypeOf(typ wasm.ValType) ssa.Type {
 		return ssa.TypeF64
 	case wasm.ValV128:
 		return ssa.TypeV128
+	case wasm.ValFuncref, wasm.ValExternref:
+		return ssa.TypeRef
 	default:
 		return ssa.TypeI32
 	}

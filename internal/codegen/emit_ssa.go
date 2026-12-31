@@ -343,13 +343,10 @@ func funcTouchesMemory(f *ssa.Func) bool {
 // OpMemGrow is the grow itself. Everything else — loads, stores,
 // arithmetic, pure helpers (div/rot/float), memory.size, and the
 // memory.copy/fill builtins (which move bytes but never resize) —
-// cannot.
+// cannot. An atomic op lets this thread see that another one grew the
+// memory, which is a shared one then and does not move.
 func opCanGrowMemory(op ssa.Op) bool {
-	switch op {
-	case ssa.OpCallDirect, ssa.OpCallImport, ssa.OpCallIndirect, ssa.OpMemGrow:
-		return true
-	}
-	return false
+	return op.MayGrowMemory() && op != ssa.OpAtomicCall
 }
 
 // maybeMemBaseRefresh appends `mBase = m.M` to stmts when the just-
@@ -660,46 +657,14 @@ func (em *ssaEmitter) emitBlockInto(blk *ssa.Block, out *[]ast.Stmt, ec *emitCtx
 	if mask, ok := em.spinHeaders[blk.ID]; ok {
 		*out = append(*out, em.spinGuardStmts(mask)...)
 	}
-	*out = append(*out, em.stepsAtBlock(blk.ID)...)
-
-	valuesEnd := len(blk.Values)
-	if blk.Kind == ssa.BlockRet {
-		valuesEnd -= len(ec.f.Sig.Results)
-		if valuesEnd < 0 {
-			valuesEnd = 0
-		}
+	*out = append(*out, em.stepsAtBlock(blk)...)
+	vals, err := em.blockValueStmts(ec.f, blk, ec.hoist, ec.emitExpr)
+	if err != nil {
+		return err
 	}
-	for i := 0; i < valuesEnd; i++ {
-		v := blk.Values[i]
-		if v.Op == ssa.OpPhi || v.Op == ssa.OpSelect { // assigned on the edges, and with its tuple
-			continue
-		}
-		if pre, err := em.valuePrelude(v, ec.emitExpr); err != nil {
-			return err
-		} else if len(pre) > 0 {
-			*out = append(*out, pre...)
-		}
-		*out = append(*out, em.stepsBeforeCall(v)...)
-		if ec.hoist[v.ID] {
-			rhs, err := em.emitOp(v, ec.emitExpr)
-			if err != nil {
-				return err
-			}
-			*out = append(*out, &ast.AssignStmt{
-				Tok: token.ASSIGN,
-				Lhs: []ast.Expr{newID(varNameForValue(v))},
-				Rhs: []ast.Expr{em.untypedInt(v, rhs)},
-			})
-		} else if v.HasSideEffect() {
-			stmt, err := em.emitSideEffectStmt(v, ec.emitExpr)
-			if err != nil {
-				return err
-			}
-			*out = append(*out, stmt)
-		}
-		*out = em.maybeMemBaseRefresh(*out, v)
-		*out = em.stepsAfterCall(*out, v)
-	}
+	*out = append(*out, vals...)
+	begin := len(*out)
+	defer func() { em.markStmts(endValue(ec.f, blk), (*out)[begin:]...) }()
 
 	switch blk.Kind {
 	case ssa.BlockPlain:
@@ -764,10 +729,7 @@ func (em *ssaEmitter) emitBlockInto(blk *ssa.Block, out *[]ast.Stmt, ec *emitCtx
 		*out = append(*out, em.stepsStore()...)
 		*out = append(*out, s...)
 	case ssa.BlockUnreachable:
-		*out = append(*out, &ast.ExprStmt{X: &ast.CallExpr{
-			Fun: em.helperRef("wasm_trap_unreachable"),
-		}})
-		*out = append(*out, &ast.ForStmt{Body: &ast.BlockStmt{}})
+		*out = append(*out, em.trapStmts(blk)...)
 	case ssa.BlockThrow:
 		ts, err := em.throwStmt(blk, ec.emitExpr)
 		if err != nil {
@@ -779,6 +741,51 @@ func (em *ssaEmitter) emitBlockInto(blk *ssa.Block, out *[]ast.Stmt, ec *emitCtx
 		return fmt.Errorf("ssa emit: unknown block kind %v on b%d", blk.Kind, blk.ID)
 	}
 	return nil
+}
+
+// blockValueStmts returns the statements that compute the values of blk, a
+// block of f: an assignment to each hoisted value and a statement for each
+// other value with a side effect. Phis are assigned on the edges, projections
+// with their tuple, and the results of a return are part of its statement.
+func (em *ssaEmitter) blockValueStmts(f *ssa.Func, blk *ssa.Block, hoist map[ssa.ValueID]bool, emit func(*ssa.Value) (ast.Expr, error)) ([]ast.Stmt, error) {
+	end := len(blk.Values)
+	if blk.Kind == ssa.BlockRet {
+		end = max(end-len(f.Sig.Results), 0)
+	}
+	var out []ast.Stmt
+	for _, v := range blk.Values[:end] {
+		if v.Op == ssa.OpPhi || v.Op == ssa.OpSelect {
+			continue
+		}
+		begin := len(out)
+		pre, err := em.valuePrelude(v, emit)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, pre...)
+		out = append(out, em.stepsBeforeCall(v)...)
+		if hoist[v.ID] {
+			rhs, err := em.emitOp(v, emit)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, &ast.AssignStmt{
+				Tok: token.ASSIGN,
+				Lhs: []ast.Expr{newID(varNameForValue(v))},
+				Rhs: []ast.Expr{em.untypedInt(v, rhs)},
+			})
+		} else if v.HasSideEffect() {
+			stmt, err := em.emitSideEffectStmt(v, emit)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, stmt)
+		}
+		out = em.maybeMemBaseRefresh(out, v)
+		out = em.stepsAfterCall(out, v)
+		em.markStmts(v, out[begin:]...)
+	}
+	return out, nil
 }
 
 // emitPhiAssignsFor appends, at the end of predecessor block `pred`,
@@ -801,6 +808,7 @@ func (em *ssaEmitter) emitBlockInto(blk *ssa.Block, out *[]ast.Stmt, ec *emitCtx
 func (em *ssaEmitter) emitPhiAssignsFor(dst *ast.BlockStmt, pred, succ *ssa.Block, predIdx int, emitExpr func(*ssa.Value) (ast.Expr, error), stagedPhi map[ssa.ValueID]bool) error {
 	type copyPair struct {
 		phi    *ssa.Value
+		src    *ssa.Value
 		rhs    ast.Expr
 		staged bool
 	}
@@ -824,7 +832,7 @@ func (em *ssaEmitter) emitPhiAssignsFor(dst *ast.BlockStmt, pred, succ *ssa.Bloc
 		}
 		// The phi variable and its staging temp are declared with the
 		// phi's type, which is src's.
-		copies = append(copies, copyPair{phi: v, rhs: em.untypedInt(src, rhs), staged: stagedPhi[v.ID]})
+		copies = append(copies, copyPair{phi: v, src: src, rhs: em.untypedInt(src, rhs), staged: stagedPhi[v.ID]})
 	}
 	if len(copies) == 0 {
 		return nil
@@ -839,6 +847,7 @@ func (em *ssaEmitter) emitPhiAssignsFor(dst *ast.BlockStmt, pred, succ *ssa.Bloc
 			Lhs: []ast.Expr{newID(phiTempName(c.phi))},
 			Rhs: []ast.Expr{c.rhs},
 		})
+		em.markStmts(c.src, dst.List[len(dst.List)-1])
 	}
 	// Assign each phi var: from its temp (staged) or directly (not).
 	for _, c := range copies {
@@ -851,6 +860,7 @@ func (em *ssaEmitter) emitPhiAssignsFor(dst *ast.BlockStmt, pred, succ *ssa.Bloc
 			Lhs: []ast.Expr{newID(varNameForValue(c.phi))},
 			Rhs: []ast.Expr{rhs},
 		})
+		em.markStmts(c.src, dst.List[len(dst.List)-1])
 	}
 	return nil
 }
@@ -862,10 +872,7 @@ func phiTempName(phi *ssa.Value) string { return fmt.Sprintf("__phi%d", phi.ID) 
 // Bool values are produced only by comparison ops; if v is a comparison
 // we inline its operator on the operands.
 func (em *ssaEmitter) emitBoolCond(v *ssa.Value, emitExpr func(*ssa.Value) (ast.Expr, error)) (ast.Expr, error) {
-	switch v.Op {
-	case ssa.OpEq32, ssa.OpEq64, ssa.OpNe32, ssa.OpNe64,
-		ssa.OpLtS32, ssa.OpLtS64, ssa.OpLeS32, ssa.OpLeS64,
-		ssa.OpLtU32, ssa.OpLtU64, ssa.OpLeU32, ssa.OpLeU64:
+	if emit.ComparesInts(v.Op) {
 		lhs, err := emitExpr(v.Args[0])
 		if err != nil {
 			return nil, err
@@ -884,6 +891,13 @@ func (em *ssaEmitter) emitBoolCond(v *ssa.Value, emitExpr func(*ssa.Value) (ast.
 		}
 		lhs, rhs = em.untypedOperands(v.Args[0], v.Args[1], lhs, rhs)
 		return &ast.BinaryExpr{X: lhs, Op: tok, Y: rhs}, nil
+	}
+	if v.Op == ssa.OpRefIsNull {
+		ref, err := emitExpr(v.Args[0])
+		if err != nil {
+			return nil, err
+		}
+		return &ast.BinaryExpr{X: ref, Op: token.EQL, Y: newID("nil")}, nil
 	}
 	// Fallback: compare value's i32 form to 0.
 	expr, err := emitExpr(v)
@@ -1042,6 +1056,8 @@ func goTypeForSSAType(t ssa.Type) ast.Expr {
 	case ssa.TypeV128:
 		// v128 lanes, little-endian: [0] = lanes 0-7, [1] = lanes 8-15.
 		return &ast.ArrayType{Len: intLit(2), Elt: newID("uint64")}
+	case ssa.TypeRef:
+		return newID("any")
 	}
 	return newID("int32")
 }
@@ -1057,6 +1073,8 @@ func (em *ssaEmitter) emitOp(v *ssa.Value, emit func(*ssa.Value) (ast.Expr, erro
 		return newID(fmt.Sprintf("l%d", v.AuxInt)), nil
 	case ssa.OpConst32:
 		return goConstI32(int32(v.AuxInt)), nil
+	case ssa.OpHiddenConst32:
+		return &ast.CallExpr{Fun: newID("int32"), Args: []ast.Expr{em.constsIndexExpr(uint64(uint32(v.AuxInt)))}}, nil
 	case ssa.OpConst64:
 		return goConstI64(v.AuxInt), nil
 	case ssa.OpTrunc64To32:
@@ -1108,6 +1126,16 @@ func (em *ssaEmitter) emitOp(v *ssa.Value, emit func(*ssa.Value) (ast.Expr, erro
 		return em.narrowExcSlot(slot, v.Type), nil
 	}
 	switch v.Op {
+	case ssa.OpRefNull:
+		return &ast.CallExpr{Fun: newID("any"), Args: []ast.Expr{newID("nil")}}, nil
+	case ssa.OpRefFunc:
+		return &ast.CallExpr{Fun: newID("any"), Args: []ast.Expr{em.t.funcRef(uint32(v.AuxInt))}}, nil
+	case ssa.OpRefIsNull:
+		cond, err := em.emitBoolCond(v, emit)
+		if err != nil {
+			return nil, err
+		}
+		return em.boolToI32(cond), nil
 	case ssa.OpGlobalGet:
 		return em.fieldRef(fmt.Sprintf("g%d", v.AuxInt)), nil
 	case ssa.OpCallDirect:
@@ -1252,7 +1280,8 @@ func (em *ssaEmitter) emitOp(v *ssa.Value, emit func(*ssa.Value) (ast.Expr, erro
 func (em *ssaEmitter) tupleVars(call *ssa.Value) []ast.Expr {
 	var ft wasm.FuncType
 	if call.Op == ssa.OpCallIndirect {
-		ft = em.t.mod.Types[call.AuxInt]
+		_, typeIdx := call.Indexes()
+		ft = em.t.mod.Types[typeIdx]
 	} else {
 		ft = em.t.mod.FuncTypeOf(uint32(call.AuxInt))
 	}
@@ -1560,6 +1589,9 @@ func (em *ssaEmitter) emitCallImport(v *ssa.Value, emit func(*ssa.Value) (ast.Ex
 	if !ok {
 		return nil, fmt.Errorf("ssa emit: CallImport v%d: function %d is not an imported function", v.ID, v.AuxInt)
 	}
+	if hasFuncref(em.t.mod.Types[imp.TypeIdx]) {
+		return nil, funcrefImportError(imp)
+	}
 	args := []ast.Expr{newID("m")}
 	for _, a := range v.Args {
 		ae, err := emit(a)
@@ -1583,13 +1615,11 @@ func (em *ssaEmitter) emitCallIndirect(v *ssa.Value, emit func(*ssa.Value) (ast.
 	if err != nil {
 		return nil, err
 	}
-	ft := em.t.Module().Types[v.AuxInt]
+	table, typeIdx := v.Indexes()
+	ft := em.t.Module().Types[typeIdx]
 	// Construct typed function type for the assertion.
 	fnType := em.t.funcSignatureUnnamed(ft, true)
-	// Default to table 0 — multi-table modules will need a future
-	// AuxInt extension carrying the table index.
-	tableField := em.t.fieldRef("t0")
-	indexed := &ast.IndexExpr{X: tableField, Index: tableIdx}
+	indexed := &ast.IndexExpr{X: em.t.tableRef(table), Index: tableIdx}
 	asserted := &ast.TypeAssertExpr{X: indexed, Type: fnType}
 	args := []ast.Expr{newID("m")}
 	for _, a := range v.Args[1:] {
@@ -1750,11 +1780,17 @@ func (em *ssaEmitter) untypedOperands(x, y *ssa.Value, ex, ey ast.Expr) (ast.Exp
 // shiftCount renders the count of a shift by e, the expression emitted
 // for v, in a width-bit operation: `uint(e) % width`, as wasm takes the
 // count modulo the width, or that count as a literal when e is a
-// constant written in line.
+// constant written in line. Beside SIMD values the fusion passes read
+// the width from the `% width`, so there only a negative constant is
+// replaced, as `uint(int32(-1))` does not compile: `uint(31) % 32`.
 func (em *ssaEmitter) shiftCount(v *ssa.Value, e ast.Expr, width int64) ast.Expr {
-	if em.untypedInts {
-		if c, _, ok := inlineIntConst(v, e); ok {
-			return uintLit(uint64(c) & uint64(width-1))
+	if c, _, ok := inlineIntConst(v, e); ok {
+		count := uintLit(uint64(c) & uint64(width-1))
+		if em.untypedInts {
+			return count
+		}
+		if c < 0 {
+			e = count
 		}
 	}
 	return &ast.BinaryExpr{

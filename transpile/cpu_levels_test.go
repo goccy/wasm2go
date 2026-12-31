@@ -61,7 +61,8 @@ func goRunAtCPULevels(t *testing.T, dir string, args ...string) map[string]strin
 			levels = append(levels, level.name)
 		}
 	}
-	build := exec.Command("go", "build", "-o", "program", ".")
+	const program = "program.exe" // Windows runs a file by its extension
+	build := exec.Command("go", "build", "-o", program, ".")
 	build.Dir = dir
 	build.Env = append(os.Environ(), "GOARCH="+runtime.GOARCH)
 	if out, err := build.CombinedOutput(); err != nil {
@@ -69,7 +70,7 @@ func goRunAtCPULevels(t *testing.T, dir string, args ...string) map[string]strin
 	}
 	outs := map[string]string{}
 	for _, level := range levels {
-		cmd := exec.Command(filepath.Join(dir, "program"), args...)
+		cmd := exec.Command(filepath.Join(dir, program), args...)
 		cmd.Dir = dir
 		cmd.Env = append(os.Environ(), "CPU_LEVEL="+level)
 		out, err := cmd.CombinedOutput()

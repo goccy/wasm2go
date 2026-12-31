@@ -35,6 +35,70 @@ snap-wrapped trap
 done`)
 }
 
+// TestAddressPlusOffsetPast4GiBTraps: the sum of an address and the static
+// offset of an access does not wrap at 2^32, while the address itself does.
+func TestAddressPlusOffsetPast4GiBTraps(t *testing.T) {
+	runOOBPrograms(t, "cg_oob_sum.wasm", oobSumMain, []int{0, 1, 2, 3, 4, 5, 6, 7, 8}, false, `load 1 false
+load past 0 true
+large offset 0 false
+large offset past 0 true
+store 7 false
+store past 0 true
+atomic 1 false
+atomic past 0 true
+atomic add 0 false
+atomic add past 0 true
+wrapped address 2 false
+wrapped address past 0 true
+vector load 7 false
+vector load past 0 true
+vector store 3 false
+vector store past 0 true
+lane 1 false
+lane past 0 true`)
+}
+
+const oobSumMain = `package main
+
+import (
+	"errors"
+	"fmt"
+
+	$IMPORTS
+)
+` + oobTrapFunc + `
+func main() {
+	m := pkg.New()
+	for _, c := range []struct {
+		name string
+		f    func(*$MOD, int32, int32) (int64, error)
+		addr int32
+	}{
+		{"load", pkg.Inv_1_0, 0},
+		{"load past", pkg.Inv_1_0, -8},
+		{"large offset", pkg.Inv_1_1, 0},
+		{"large offset past", pkg.Inv_1_1, -65536},
+		{"store", pkg.Inv_1_2, 0},
+		{"store past", pkg.Inv_1_2, -8},
+		{"atomic", pkg.Inv_1_3, 0},
+		{"atomic past", pkg.Inv_1_3, -8},
+		{"atomic add", pkg.Inv_1_4, 0},
+		{"atomic add past", pkg.Inv_1_4, -8},
+		{"wrapped address", pkg.Inv_1_5, 8 - 70000},
+		{"wrapped address past", pkg.Inv_1_5, -4 - 70000},
+		{"vector load", pkg.Inv_1_6, 0},
+		{"vector load past", pkg.Inv_1_6, -16},
+		{"vector store", pkg.Inv_1_7, 0},
+		{"vector store past", pkg.Inv_1_7, -16},
+		{"lane", pkg.Inv_1_8, 0},
+		{"lane past", pkg.Inv_1_8, -8},
+	} {
+		v, err := c.f(m, c.addr, 0)
+		fmt.Println(c.name, v, isOOBTrap(err))
+	}
+}
+`
+
 // TestOutOfBoundsStartSectionTraps requires a start section's out-of-bounds
 // access to reach the constructor's caller as the wasm trap.
 func TestOutOfBoundsStartSectionTraps(t *testing.T) {
@@ -47,8 +111,12 @@ func TestOutOfBoundsStartSectionTraps(t *testing.T) {
 // direct, one the direct-asm path emitted (and no pure build runs);
 // otherwise one the listing transform made.
 func runOOBPrograms(t *testing.T, fixture, mainSrc string, fns []int, direct bool, want string) {
-	if runtime.GOOS == "windows" || runtime.GOOS == "js" || runtime.GOOS == "wasip1" {
-		t.Skip("linear memories are confined only on unix hosts")
+	if runtime.GOOS == "js" || runtime.GOOS == "wasip1" {
+		t.Skip("linear memories are not confined in WebAssembly")
+	}
+	if runtime.GOOS == "windows" {
+		// It has no snapshots, with which the programs end.
+		want, _, _ = strings.Cut(want, "\nsnap-")
 	}
 	bin := testfixture.Wasm(t, fixture)
 	for _, multi := range []bool{false, true} {
@@ -249,7 +317,9 @@ func main() {
 	direct(m)
 
 	img := $RT.NewSharedSnapshot(func() (*$MOD, error) { return pkg.New(), nil })
-	if err := img.Err(); err != nil {
+	if err := img.Err(); errors.Is(err, errors.ErrUnsupported) {
+		return
+	} else if err != nil {
 		panic(err)
 	}
 	mem, err := img.Memory(2 * 65536)
@@ -382,7 +452,9 @@ func main() {
 	direct(m)
 
 	img := $RT.NewSharedSnapshot(func() (*$MOD, error) { return pkg.New(), nil })
-	if err := img.Err(); err != nil {
+	if err := img.Err(); errors.Is(err, errors.ErrUnsupported) {
+		return
+	} else if err != nil {
 		panic(err)
 	}
 	// The smallest ceiling longer than a wasm32 reservation.

@@ -291,8 +291,8 @@ func checkOutlineCand(f *Func, h *Block, body map[BlockID]bool, minValues int, d
 			case OpLocalGet, OpLocalSet:
 				return reject("mutable-local op %s inside body (block L%d)", v.Op, id)
 			}
-			if v.Type == TypeTuple { // needs a Go body, which an extracted function has not
-				return reject("call with several results inside body (block L%d)", id)
+			if v.Type == TypeTuple || v.Type == TypeRef { // needs a Go body, which an extracted function has not
+				return reject("%s value inside body (block L%d)", v.Type, id)
 			}
 		}
 		switch blockOf[id].Kind {
@@ -311,7 +311,7 @@ func checkOutlineCand(f *Func, h *Block, body map[BlockID]bool, minValues int, d
 			return r
 		}
 		rematMemo[v.ID] = false // cycle guard (phis are excluded anyway)
-		ok := outlineRemat(v)
+		ok := outlineRemat(v) && (v.Op != OpMemSize || !MayGrowBefore(v, h.Preds[c.prei].Block, nil))
 		for _, a := range v.Args {
 			if !ok {
 				break
@@ -504,7 +504,7 @@ func outlineScalarType(t Type) bool {
 // extracted body instead of passing as parameters.
 func isOutlineConst(v *Value) bool {
 	switch v.Op {
-	case OpConst32, OpConst64, OpConstF32, OpConstF64:
+	case OpConst32, OpConst64, OpConstF32, OpConstF64, OpHiddenConst32:
 		return true
 	}
 	return false
@@ -519,7 +519,8 @@ func isOutlineConst(v *Value) bool {
 // which keeps loops with outside-defined bool feeders ineligible:
 // admitting them was measured as a ~1% decode regression on the largest
 // module — the bigger loops it unlocks absorb inner loops that are
-// worth more as separate extractions.
+// worth more as separate extractions. The caller excludes a read of the
+// memory's size that a growth may come after.
 func outlineRemat(v *Value) bool {
 	if v.HasSideEffect() {
 		return false
@@ -579,6 +580,7 @@ func extractLoop(f *Func, c *outlineCand, gname string) (*Func, error) {
 	// Entry block with the parameter values, then a clone site for
 	// outside constants.
 	entry := g.NewBlock(BlockPlain)
+	entry.Offset = h.Offset
 	g.SetEntry(entry)
 	paramOf := map[ValueID]*Value{}
 	for i, v := range c.liveIns {
@@ -719,6 +721,7 @@ func extractLoop(f *Func, c *outlineCand, gname string) (*Func, error) {
 	callArgs := append([]*Value(nil), c.liveIns...)
 	call := f.newValue(OpCallDirect, resType, callArgs, callBlk, -1, gname)
 	callBlk.Values = append(callBlk.Values, call)
+	call.Offset = h.Offset
 	var outVal *Value // decoded live-out replacing outside uses
 	if twoExit {
 		c32 := f.newValue(OpConst64, TypeI64, nil, callBlk, 32, nil)

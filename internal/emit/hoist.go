@@ -9,6 +9,7 @@
 package emit
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/goccy/wasm2go/internal/ssa"
@@ -45,6 +46,8 @@ func ComputeValueUsage(f *ssa.Func) map[ssa.ValueID]int {
 //   - it is a memory load — the IR has no Mem token, so a load relies
 //     on statement order; inlining a single-use load could float it
 //     past an intervening store;
+//   - it is the size of the memory, and the memory may grow before a place
+//     where the size would be written inline;
 //   - it is referenced two or more times.
 //
 // Params are never hoisted (they are bound to the parameter names /
@@ -97,7 +100,81 @@ func ComputeHoist(f *ssa.Func, usage map[ssa.ValueID]int) map[ssa.ValueID]bool {
 			}
 		}
 	}
+	hoistMemSizes(f, hoist)
 	return hoist
+}
+
+// hoistMemSizes adds to hoist, which has all other values to hoist, each read
+// of the memory's size that would come after a growth if it were written
+// inline.
+func hoistMemSizes(f *ssa.Func, hoist map[ssa.ValueID]bool) {
+	var sizes []*ssa.Value
+	mayGrow := false
+	for _, blk := range f.Blocks {
+		for _, v := range blk.Values {
+			mayGrow = mayGrow || v.Op.MayGrowMemory()
+			if v.Op == ssa.OpMemSize && !hoist[v.ID] {
+				sizes = append(sizes, v)
+			}
+		}
+	}
+	if !mayGrow || len(sizes) == 0 {
+		return
+	}
+	// The uses of each value: in blk by v, or at the end of blk if v is nil.
+	type use struct {
+		blk *ssa.Block
+		v   *ssa.Value
+	}
+	uses := map[*ssa.Value][]use{}
+	for _, blk := range f.Blocks {
+		for _, v := range blk.Values {
+			for i, a := range v.Args {
+				if v.Op == ssa.OpPhi {
+					uses[a] = append(uses[a], use{blk: blk.Preds[i].Block})
+				} else {
+					uses[a] = append(uses[a], use{blk, v})
+				}
+			}
+		}
+		if blk.Control != nil {
+			uses[blk.Control] = append(uses[blk.Control], use{blk: blk})
+		}
+	}
+	// late reports whether the memory may grow between size and a place where
+	// the expression of v, which has size in it, is written.
+	var late func(size, v *ssa.Value) bool
+	late = func(size, v *ssa.Value) bool {
+		inline := !hoist[v.ID] && !v.HasSideEffect() && len(uses[v]) > 0
+		if !inline && ssa.MayGrowBefore(size, v.Block, v) {
+			return true
+		}
+		return slices.ContainsFunc(uses[v], func(u use) bool {
+			if u.v != nil {
+				return inline && late(size, u.v)
+			}
+			again := ComparesInts(v.Op) && u.blk.Control == v
+			return (inline || again) && ssa.MayGrowBefore(size, u.blk, nil)
+		})
+	}
+	for _, size := range sizes {
+		if late(size, size) {
+			hoist[size.ID] = true
+		}
+	}
+}
+
+// ComparesInts reports whether op compares two integers. Such a comparison is
+// written again, with its operands, as the condition of each branch it
+// decides, even if it is hoisted.
+func ComparesInts(op ssa.Op) bool {
+	switch op {
+	case ssa.OpEq32, ssa.OpEq64, ssa.OpNe32, ssa.OpNe64,
+		ssa.OpLtS32, ssa.OpLtS64, ssa.OpLeS32, ssa.OpLeS64,
+		ssa.OpLtU32, ssa.OpLtU64, ssa.OpLeU32, ssa.OpLeU64:
+		return true
+	}
+	return false
 }
 
 // ComputeStagedPhis returns the phis whose edge-copies must go through
@@ -185,9 +262,9 @@ func CollectHoistedRefs(v *ssa.Value, hoist map[ssa.ValueID]bool, out map[ssa.Va
 // (a real Go value, not the Mem state token, Tuple, or Invalid).
 func IsScalarType(t ssa.Type) bool {
 	switch t {
-	case ssa.TypeI32, ssa.TypeI64, ssa.TypeF32, ssa.TypeF64, ssa.TypeBool, ssa.TypeV128:
-		// v128 counts: a [2]uint64 works as a hoisted local exactly like a
-		// scalar does.
+	case ssa.TypeI32, ssa.TypeI64, ssa.TypeF32, ssa.TypeF64, ssa.TypeBool, ssa.TypeV128, ssa.TypeRef:
+		// v128 and references count: a [2]uint64 or an any works as a
+		// hoisted local exactly like a scalar does.
 		return true
 	}
 	return false

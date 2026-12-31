@@ -2,14 +2,17 @@ package gcasm
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -429,8 +432,20 @@ func pkgOrRoot(rel string) string {
 	return rel
 }
 
+// goTypeOf returns the Go type that values of type v have in the output.
+func goTypeOf(v wasm.ValType) string {
+	if v.IsRef() {
+		return "any"
+	}
+	return goTypeName(wasmKind(v))
+}
+
+// wasmKind returns the kind of an argument of type v in the assembly. No
+// assembly has a reference: a function with one keeps its Go body.
 func wasmKind(v wasm.ValType) ArgKind {
 	switch v {
+	case wasm.ValI32:
+		return ArgI32
 	case wasm.ValI64:
 		return ArgI64
 	case wasm.ValF32:
@@ -439,17 +454,16 @@ func wasmKind(v wasm.ValType) ArgKind {
 		return ArgF64
 	case wasm.ValV128:
 		return ArgV128
-	default:
-		return ArgI32
 	}
+	panic(fmt.Sprintf("gcasm: an argument of the type %v", v))
 }
 
 // abi0ArgBytes is the ABI0 stack-argument byte count of a wasm
 // signature carried behind the module pointer: m at +0, then each
 // parameter at its natural size and alignment (4 for i32/f32, 8 for
-// i64/f64 and each half of a v128), then — when there is a result — the
-// result section at the next pointer-aligned offset. This is the "-N"
-// the TEXT directive of the fn's own asm body carries, which the gc
+// i64/f64 and each half of a v128 or of a reference), then — when there is
+// a result — the result section at the next pointer-aligned offset. This is
+// the "-N" the TEXT directive of the fn's own asm body carries, which the gc
 // toolchain checks against the Go declaration.
 func abi0ArgBytes(ft wasm.FuncType) int {
 	off := 8
@@ -460,7 +474,7 @@ func abi0ArgBytes(ft wasm.FuncType) int {
 		}
 		off = (off + sz - 1) &^ (sz - 1)
 		off += sz
-		if v == wasm.ValV128 {
+		if v == wasm.ValV128 || v.IsRef() {
 			off += sz
 		}
 	}
@@ -1260,11 +1274,11 @@ func buildPkg(
 			return nil, nil, fmt.Errorf("pure source with fallback fn %s not found", names[0])
 		}
 		for _, n := range names {
-			var m []byte
+			var m, file []byte
 			decl := []byte("func " + n + "(")
 			for _, src := range pureSrcs {
 				if bytes.Contains(src, decl) {
-					m = fnBodyRe(n).Find(src)
+					m, file = fnBodyRe(n).Find(src), src
 					break
 				}
 			}
@@ -1272,17 +1286,11 @@ func buildPkg(
 				return nil, nil, fmt.Errorf("fallback body %s not extractable", n)
 			}
 			body := string(m)
-			// Extracted fallback bodies may reference math and math/bits
-			// directly (float NaN/Inf constants, rotate helpers inlined by
-			// gofmt) and sync/atomic (the inline full-width atomic
-			// loads/stores, see codegen/emit_memops.go).
-			var std []string
-			for _, imp := range []struct{ pkg, ref string }{{"math", "math."}, {"math/bits", "bits."}, {"sync/atomic", "atomic."}} {
-				if strings.Contains(body, imp.ref) {
-					std = append(std, imp.pkg)
-				}
+			imports, err := importsUsedBy(body, file)
+			if err != nil {
+				return nil, nil, fmt.Errorf("fallback body %s: %w", n, err)
 			}
-			fallbackBodies = append(fallbackBodies, declPart{key: n, text: body + "\n\n", std: std})
+			fallbackBodies = append(fallbackBodies, declPart{key: n, text: body + "\n\n", imports: imports})
 			// Cross-chunk references from Go code. On a plan-9-spellable
 			// owner path the reference goes through a LOCAL bodyless
 			// decl implemented by a NOSPLIT tail-JMP trampoline to the
@@ -1351,7 +1359,7 @@ func buildPkg(
 				std = "math/bits"
 			}
 			w := stdlibWrapperTable[k]
-			decls = append(decls, declPart{key: w.wrap, text: w.body + "\n", std: []string{std}})
+			decls = append(decls, declPart{key: w.wrap, text: w.body + "\n", imports: []goImport{{path: std}}})
 		}
 	}
 	// Multi-package output keeps the Module and the helpers in base.
@@ -1453,12 +1461,12 @@ func buildPkg(
 		var sb strings.Builder
 		fmt.Fprintf(&sb, "func %s(m %s", k, moduleTypeName(rel))
 		for i, pk := range ft.Params {
-			fmt.Fprintf(&sb, ", l%d %s", i, goTypeName(wasmKind(pk)))
+			fmt.Fprintf(&sb, ", l%d %s", i, goTypeOf(pk))
 		}
 		sb.WriteString(")")
 		var results []string
 		for i, r := range ft.Results {
-			results = append(results, fmt.Sprintf("r%d %s", i, goTypeName(wasmKind(r))))
+			results = append(results, fmt.Sprintf("r%d %s", i, goTypeOf(r)))
 		}
 		if len(results) > 0 {
 			fmt.Fprintf(&sb, " (%s)", strings.Join(results, ", "))
@@ -1546,10 +1554,52 @@ func buildPkg(
 
 // declPart is one declaration of a package's decls file. key names what it
 // declares, unique in the package: the identifier, or a name for a block of
-// them. std lists the standard packages besides unsafe that text uses.
+// them. imports lists what text uses besides unsafe and base.
 type declPart struct {
 	key, text string
-	std       []string
+	imports   []goImport
+}
+
+// goImport is one import of a Go file: the package's path, and the name the
+// file gives it, if any.
+type goImport struct{ path, name string }
+
+// importsUsedBy returns those imports of file, a Go file, that body, a
+// function of it, uses.
+func importsUsedBy(body string, file []byte) ([]goImport, error) {
+	const mode = parser.SkipObjectResolution
+	f, err := parser.ParseFile(token.NewFileSet(), "", file, parser.ImportsOnly|mode)
+	if err != nil {
+		return nil, err
+	}
+	fn, err := parser.ParseFile(token.NewFileSet(), "", "package p\n\n"+body, mode)
+	if err != nil {
+		return nil, err
+	}
+	used := map[string]bool{}
+	ast.Inspect(fn, func(n ast.Node) bool {
+		if sel, ok := n.(*ast.SelectorExpr); ok {
+			if id, ok := sel.X.(*ast.Ident); ok {
+				used[id.Name] = true
+			}
+		}
+		return true
+	})
+	var imports []goImport
+	for _, s := range f.Imports {
+		p, err := strconv.Unquote(s.Path.Value)
+		if err != nil {
+			return nil, err
+		}
+		imp, name := goImport{path: p}, path.Base(p)
+		if s.Name != nil {
+			imp.name, name = s.Name.Name, s.Name.Name
+		}
+		if used[name] {
+			imports = append(imports, imp)
+		}
+	}
+	return imports, nil
 }
 
 // pkgDecls is what one package's decls files declare for one architecture.
@@ -1634,22 +1684,28 @@ func renderDecls(buildTag string, pd *pkgDecls, parts []declPart) []byte {
 	b.WriteString("//go:build " + buildTag + "\n\n")
 	b.WriteString("// Code generated by wasm2go (gcasm backend). DO NOT EDIT.\n\n")
 	b.WriteString("package " + pd.pkgName + "\n\n")
-	std := map[string]bool{}
-	for _, p := range parts {
-		for _, s := range p.std {
-			std[s] = true
-		}
-	}
 	// unsafe is always imported: gcasmTypePtr needs it, and the
 	// //go:linkname forwards require it in scope. Chunk packages
 	// reference the shared Module type as base.Module.
-	b.WriteString("import (\n")
-	for _, s := range []string{"math", "math/bits", "sync/atomic"} {
-		if std[s] {
-			fmt.Fprintf(&b, "\t%q\n", s)
+	imports := []goImport{{path: "unsafe"}}
+	for _, p := range parts {
+		for _, imp := range p.imports {
+			if imp.path != pd.baseImport && !slices.Contains(imports, imp) {
+				imports = append(imports, imp)
+			}
 		}
 	}
-	b.WriteString("\t\"unsafe\"\n")
+	slices.SortFunc(imports, func(a, b goImport) int {
+		return cmp.Or(cmp.Compare(a.path, b.path), cmp.Compare(a.name, b.name))
+	})
+	b.WriteString("import (\n")
+	for _, imp := range imports {
+		b.WriteString("\t")
+		if imp.name != "" {
+			b.WriteString(imp.name + " ")
+		}
+		fmt.Fprintf(&b, "%q\n", imp.path)
+	}
 	if pd.baseImport != "" {
 		fmt.Fprintf(&b, "\n\tbase %q\n", pd.baseImport)
 	}

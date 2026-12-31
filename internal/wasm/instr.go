@@ -353,7 +353,7 @@ func (r *InstrReader) SkipImmediates(op byte) error {
 			return err
 		}
 		return nil
-	case OpElse, OpEnd, OpReturn, OpUnreachable, OpNop, OpDrop, OpSelect, OpCatchAll:
+	case OpElse, OpEnd, OpReturn, OpUnreachable, OpNop, OpDrop, OpSelect, OpCatchAll, OpRefIsNull:
 		return nil
 	case OpSelectT:
 		// vec(valtype) — n + n bytes

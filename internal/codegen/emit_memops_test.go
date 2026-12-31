@@ -328,22 +328,15 @@ func constArgExpr(v *ssa.Value) ast.Expr {
 // inline. (The constant-base path was already covered; this pins the
 // runtime-base path.)
 func TestMemOffsetExpr_RuntimeBaseLargeOffset(t *testing.T) {
-	em := newSSAEmitter(&translator{})
-
-	large := formatExpr(t, em.memOffsetExpr(newID("v160"), 33571920, nil))
-	if !strings.Contains(large, "_consts[") {
-		t.Errorf("large runtime-base offset must route through _consts, got: %s", large)
-	}
-	if strings.Contains(large, "33571920") {
-		t.Errorf("large offset must not appear as a bare immediate, got: %s", large)
-	}
-
-	small := formatExpr(t, em.memOffsetExpr(newID("v160"), 8, nil))
-	if strings.Contains(small, "_consts") {
-		t.Errorf("small runtime-base offset must stay inline, got: %s", small)
-	}
-	if !strings.Contains(small, "8") {
-		t.Errorf("small offset should be an inline literal, got: %s", small)
+	for offset, want := range map[uint64]string{
+		0:        "unsafe.Add(m.M, uint32(v160))",
+		8:        "unsafe.Add(unsafe.Add(m.M, uint32(v160)), 8)",
+		33571920: "unsafe.Add(unsafe.Add(m.M, uint32(v160)), _consts[0])",
+	} {
+		em := newSSAEmitter(&translator{imports: map[string]string{}})
+		if got := formatExpr(t, em.memPtrExpr(newID("v160"), offset, nil)); got != want {
+			t.Errorf("offset %d: got %s, want %s", offset, got, want)
+		}
 	}
 }
 
@@ -356,16 +349,16 @@ func TestMemOffsetExprConstantAddress(t *testing.T) {
 		offset uint64
 		want   string
 	}{
-		{ssa.OpConst32, 1<<24 - 9, "16777215"},
-		{ssa.OpConst32, 1<<24 - 8, "_consts[0]"},
-		{ssa.OpConst64, 1<<24 - 9, "16777215"},
-		{ssa.OpConst64, 1<<24 - 8, "_consts[0]"},
-		{ssa.OpParam, 4095, "uint32(v1) + 4095"},
-		{ssa.OpParam, 4096, "uint32(v1) + uint32(_consts[0])"},
+		{ssa.OpConst32, 1<<24 - 9, "unsafe.Add(m.M, 16777215)"},
+		{ssa.OpConst32, 1<<24 - 8, "unsafe.Add(m.M, _consts[0])"},
+		{ssa.OpConst64, 1<<24 - 9, "unsafe.Add(m.M, 16777215)"},
+		{ssa.OpConst64, 1<<24 - 8, "unsafe.Add(m.M, _consts[0])"},
+		{ssa.OpParam, 4095, "unsafe.Add(unsafe.Add(m.M, uint32(v1)), 4095)"},
+		{ssa.OpParam, 4096, "unsafe.Add(unsafe.Add(m.M, uint32(v1)), _consts[0])"},
 	} {
-		em := newSSAEmitter(&translator{})
+		em := newSSAEmitter(&translator{imports: map[string]string{}})
 		em.mem64 = tc.op == ssa.OpConst64
-		if got := formatExpr(t, em.memOffsetExpr(newID("v1"), tc.offset, &ssa.Value{Op: tc.op, AuxInt: 8})); got != tc.want {
+		if got := formatExpr(t, em.memPtrExpr(newID("v1"), tc.offset, &ssa.Value{Op: tc.op, AuxInt: 8})); got != tc.want {
 			t.Errorf("%v + %d: got %s, want %s", tc.op, tc.offset, got, tc.want)
 		}
 	}

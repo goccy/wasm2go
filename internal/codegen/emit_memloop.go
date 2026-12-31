@@ -167,7 +167,7 @@ func (li *memLoopInfo) dominates(a, b *ssa.Block) bool {
 // address, is one whose loop's entry edges can check it, and how.
 func (em *ssaEmitter) memStrideOf(li *memLoopInfo, v *ssa.Value) (*memLoop, memStride, bool) {
 	size, off, atomic, ok := em.memAccessShape(v)
-	if !ok || atomic || off+size < off || off+size > linearMemoryGuardBytes {
+	if !ok || atomic || off+size < off || off+size > linearMemoryGuardBytes || em.t.accessesHaveLines() {
 		return nil, memStride{}, false
 	}
 	b := v.Block

@@ -6,202 +6,78 @@ import (
 	"github.com/goccy/wasm2go/internal/ssa"
 )
 
-// foldThreshold mirrors codegen's largeConstThreshold (4096); the pass
-// takes it as a parameter so the tests pin the production value here.
-const foldThreshold = 4096
-
-// TestFoldMemAddendLargePositive folds a multi-MB constant addend of a
-// load base into the AuxInt offset — the arm64 literal-pool regression
-// shape ("LDPSW 27325896(R2): constant is not in pool"): the constant
-// must reach the emitter as AuxInt so the _consts-table guard routes it.
-func TestFoldMemAddendLargePositive(t *testing.T) {
-	sig := ssa.FuncSig{Params: []ssa.Type{ssa.TypeI32}, Results: []ssa.Type{ssa.TypeI32}}
-	b := ssa.NewFuncBuilder("f", sig)
-	entry := b.NewBlock(ssa.BlockRet)
-	b.SetEntry(entry)
-	b.SetCurrent(entry)
-	x := b.Param(0, ssa.TypeI32)
-	base := b.NewValue(ssa.OpAdd32, ssa.TypeI32, x, b.Const32(27325896))
-	l := load(b, ssa.OpLoad32, ssa.TypeI32, base, 8)
-	b.FinishRet(l)
-	f := b.Func()
-
-	if !FoldMemAddend(f, foldThreshold) {
-		t.Fatalf("FoldMemAddend returned false; expected the 27325896 addend to fold")
-	}
-	if l.Args[0] != x {
-		t.Errorf("load base = v%d (%v), want the runtime param v%d", l.Args[0].ID, l.Args[0].Op, x.ID)
-	}
-	if want := int64(27325896 + 8); l.AuxInt != want {
-		t.Errorf("load AuxInt = %d, want %d", l.AuxInt, want)
-	}
-	if FoldMemAddend(f, foldThreshold) {
-		t.Errorf("FoldMemAddend should be idempotent once folded")
-	}
-}
-
-// TestFoldMemAddendStore covers the store path (base is Args[0], the
-// value operand must stay untouched), with the constant as the FIRST
-// add operand to exercise the commuted match.
-func TestFoldMemAddendStore(t *testing.T) {
-	sig := ssa.FuncSig{Params: []ssa.Type{ssa.TypeI32, ssa.TypeI32}}
-	b := ssa.NewFuncBuilder("f", sig)
-	entry := b.NewBlock(ssa.BlockRet)
-	b.SetEntry(entry)
-	b.SetCurrent(entry)
-	x := b.Param(0, ssa.TypeI32)
-	val := b.Param(1, ssa.TypeI32)
-	base := b.NewValue(ssa.OpAdd32, ssa.TypeI32, b.Const32(1<<20), x)
-	st := store(b, ssa.OpStore32, base, 4, val)
-	b.FinishRet()
-	f := b.Func()
-
-	if !FoldMemAddend(f, foldThreshold) {
-		t.Fatalf("FoldMemAddend returned false; expected the 1<<20 addend to fold")
-	}
-	if st.Args[0] != x {
-		t.Errorf("store base = v%d (%v), want the runtime param v%d", st.Args[0].ID, st.Args[0].Op, x.ID)
-	}
-	if st.Args[1] != val {
-		t.Errorf("store value operand changed: v%d, want v%d", st.Args[1].ID, val.ID)
-	}
-	if want := int64(1<<20 + 4); st.AuxInt != want {
-		t.Errorf("store AuxInt = %d, want %d", st.AuxInt, want)
-	}
-}
-
-// TestFoldMemAddendNegative folds a large-magnitude NEGATIVE addend:
-// it sign-extends into the same out-of-range addressing immediate, and
-// the folded AuxInt must hold the uint32 bit pattern of the addend so
-// the emitter's uint32 wrap reproduces wasm's mod-2^32 address.
-func TestFoldMemAddendNegative(t *testing.T) {
-	sig := ssa.FuncSig{Params: []ssa.Type{ssa.TypeI32}, Results: []ssa.Type{ssa.TypeI32}}
-	b := ssa.NewFuncBuilder("f", sig)
-	entry := b.NewBlock(ssa.BlockRet)
-	b.SetEntry(entry)
-	b.SetCurrent(entry)
-	x := b.Param(0, ssa.TypeI32)
-	base := b.NewValue(ssa.OpAdd32, ssa.TypeI32, x, b.Const32(-8192))
-	l := load(b, ssa.OpLoad32, ssa.TypeI32, base, 16)
-	b.FinishRet(l)
-	f := b.Func()
-
-	if !FoldMemAddend(f, foldThreshold) {
-		t.Fatalf("FoldMemAddend returned false; expected the -8192 addend to fold")
-	}
-	if l.Args[0] != x {
-		t.Errorf("load base = v%d (%v), want the runtime param v%d", l.Args[0].ID, l.Args[0].Op, x.ID)
-	}
-	if want := int64(16) + (1<<32 - 8192); l.AuxInt != want {
-		t.Errorf("load AuxInt = %d, want %d (uint32 bit pattern of -8192, plus 16)", l.AuxInt, want)
-	}
-}
-
-// TestFoldMemAddendKeepsSmall leaves sub-threshold addends in the base
-// sum, where they fold into an in-range addressing immediate — a table
-// detour would pessimise the common small-offset access.
-func TestFoldMemAddendKeepsSmall(t *testing.T) {
+// TestHideMemAddends: where the constant in the address of an access, or its
+// sum with a static offset, is large, the accesses get an address with a hidden
+// constant. What else uses the address keeps it.
+func TestHideMemAddends(t *testing.T) {
+	const threshold = 4096
 	for _, tc := range []struct {
-		name string
-		c    int32
-		off  int64
+		name   string
+		addend int32
+		offset int64 // of the load; the store has the offset 0
+		first  bool  // the constant is the first operand
+		copies bool  // it and the sum go through copies
+		hidden bool
 	}{
-		{"small positive", 512, 8},
-		{"small negative", -16, 8},
-		{"just under threshold with offset", 4000, 64}, // 4064 < 4096
+		{name: "at the threshold", addend: 4096, hidden: true},
+		{name: "below it", addend: 4095},
+		{name: "with the offset at the threshold", addend: 100, offset: 3996, hidden: true},
+		{name: "with the offset below it", addend: 100, offset: 3995},
+		{name: "with an offset that is hidden itself", addend: 100, offset: 4096},
+		{name: "negative", addend: -4096, hidden: true},
+		{name: "small negative", addend: -4095},
+		{name: "first operand", addend: 27325896, first: true, hidden: true},
+		{name: "through copies", addend: 1 << 22, copies: true, hidden: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sig := ssa.FuncSig{Params: []ssa.Type{ssa.TypeI32}, Results: []ssa.Type{ssa.TypeI32}}
-			b := ssa.NewFuncBuilder("f", sig)
+			b := ssa.NewFuncBuilder("f", ssa.FuncSig{Params: []ssa.Type{ssa.TypeI32}, Results: []ssa.Type{ssa.TypeI32}})
 			entry := b.NewBlock(ssa.BlockRet)
 			b.SetEntry(entry)
 			b.SetCurrent(entry)
-			x := b.Param(0, ssa.TypeI32)
-			base := b.NewValue(ssa.OpAdd32, ssa.TypeI32, x, b.Const32(tc.c))
-			l := load(b, ssa.OpLoad32, ssa.TypeI32, base, tc.off)
+			x, c := b.Param(0, ssa.TypeI32), b.Const32(tc.addend)
+			if tc.copies {
+				c = b.NewValue(ssa.OpCopy, ssa.TypeI32, c)
+			}
+			args := []*ssa.Value{x, c}
+			if tc.first {
+				args = []*ssa.Value{c, x}
+			}
+			b.SetOffset(7) // where the instruction is, for its line in the source
+			sum := b.NewValue(ssa.OpAdd32, ssa.TypeI32, args...)
+			b.SetOffset(8)
+			addr := sum
+			if tc.copies {
+				addr = b.NewValue(ssa.OpCopy, ssa.TypeI32, sum)
+			}
+			st := store(b, ssa.OpStore32, addr, 0, sum)
+			l := load(b, ssa.OpLoad32, ssa.TypeI32, addr, tc.offset)
 			b.FinishRet(l)
 			f := b.Func()
 
-			if FoldMemAddend(f, foldThreshold) {
-				t.Fatalf("FoldMemAddend folded a sub-threshold addend %d", tc.c)
+			HideMemAddends(f, threshold)
+
+			if err := ssa.Verify(f); err != nil {
+				t.Fatal(err)
 			}
-			if l.Args[0] != base || l.AuxInt != tc.off {
-				t.Errorf("access rewritten: base v%d AuxInt %d, want base v%d AuxInt %d",
-					l.Args[0].ID, l.AuxInt, base.ID, tc.off)
+			got := st.Args[0]
+			if l.Args[0] != got || l.AuxInt != tc.offset || st.AuxInt != 0 {
+				t.Error("the accesses got different addresses, or another offset")
+			}
+			if st.Args[1] != sum || sum.Args[0] != args[0] || sum.Args[1] != args[1] {
+				t.Error("the value of the store changed")
+			}
+			if !tc.hidden {
+				if got != addr {
+					t.Errorf("the address became %v", got.Op)
+				}
+				return
+			}
+			if got.Op != ssa.OpAdd32 || got.Args[0] != x || got.Args[1].Op != ssa.OpHiddenConst32 || got.Args[1].AuxInt != int64(tc.addend) {
+				t.Errorf("the address became %v %v", got.Op, got.Args)
+			}
+			if got.Offset != sum.Offset {
+				t.Errorf("the new sum is at the offset %d, want %d", got.Offset, sum.Offset)
 			}
 		})
-	}
-}
-
-// TestFoldMemAddendPositiveTotalCrossesThreshold: a positive addend
-// below the threshold on its own still folds when addend+AuxInt
-// crosses it — the emitter's immediate is formed from the TOTAL.
-func TestFoldMemAddendPositiveTotalCrossesThreshold(t *testing.T) {
-	sig := ssa.FuncSig{Params: []ssa.Type{ssa.TypeI32}, Results: []ssa.Type{ssa.TypeI32}}
-	b := ssa.NewFuncBuilder("f", sig)
-	entry := b.NewBlock(ssa.BlockRet)
-	b.SetEntry(entry)
-	b.SetCurrent(entry)
-	x := b.Param(0, ssa.TypeI32)
-	base := b.NewValue(ssa.OpAdd32, ssa.TypeI32, x, b.Const32(4000))
-	l := load(b, ssa.OpLoad32, ssa.TypeI32, base, 200) // 4200 >= 4096
-	b.FinishRet(l)
-	f := b.Func()
-
-	if !FoldMemAddend(f, foldThreshold) {
-		t.Fatalf("FoldMemAddend returned false; total 4200 crosses the threshold")
-	}
-	if l.Args[0] != x || l.AuxInt != 4200 {
-		t.Errorf("got base v%d AuxInt %d, want base v%d AuxInt 4200", l.Args[0].ID, l.AuxInt, x.ID)
-	}
-}
-
-// TestFoldMemAddendSkipsConstConst: a two-constant add is ConstProp's
-// job (it folds the add itself, with i32 wraparound); the pass must
-// not touch it.
-func TestFoldMemAddendSkipsConstConst(t *testing.T) {
-	sig := ssa.FuncSig{Results: []ssa.Type{ssa.TypeI32}}
-	b := ssa.NewFuncBuilder("f", sig)
-	entry := b.NewBlock(ssa.BlockRet)
-	b.SetEntry(entry)
-	b.SetCurrent(entry)
-	base := b.NewValue(ssa.OpAdd32, ssa.TypeI32, b.Const32(1<<20), b.Const32(1<<21))
-	l := load(b, ssa.OpLoad32, ssa.TypeI32, base, 0)
-	b.FinishRet(l)
-	f := b.Func()
-
-	if FoldMemAddend(f, foldThreshold) {
-		t.Fatalf("FoldMemAddend must skip a const+const base (ConstProp's job)")
-	}
-	if l.Args[0] != base {
-		t.Errorf("access base rewritten to v%d, want untouched v%d", l.Args[0].ID, base.ID)
-	}
-}
-
-// TestFoldMemAddendPeelsCopies: OpCopy chains around the base, the add
-// operands, or both must not hide the shape (Simplify usually
-// dissolves them first, but the fixpoint order doesn't guarantee it).
-func TestFoldMemAddendPeelsCopies(t *testing.T) {
-	sig := ssa.FuncSig{Params: []ssa.Type{ssa.TypeI32}, Results: []ssa.Type{ssa.TypeI32}}
-	b := ssa.NewFuncBuilder("f", sig)
-	entry := b.NewBlock(ssa.BlockRet)
-	b.SetEntry(entry)
-	b.SetCurrent(entry)
-	x := b.Param(0, ssa.TypeI32)
-	cconst := b.NewValue(ssa.OpCopy, ssa.TypeI32, b.Const32(1<<22))
-	base := b.NewValue(ssa.OpAdd32, ssa.TypeI32, x, cconst)
-	cbase := b.NewValue(ssa.OpCopy, ssa.TypeI32, base)
-	l := load(b, ssa.OpLoad32, ssa.TypeI32, cbase, 0)
-	b.FinishRet(l)
-	f := b.Func()
-
-	if !FoldMemAddend(f, foldThreshold) {
-		t.Fatalf("FoldMemAddend returned false; copies must be peeled")
-	}
-	if l.Args[0] != x {
-		t.Errorf("load base = v%d (%v), want the runtime param v%d", l.Args[0].ID, l.Args[0].Op, x.ID)
-	}
-	if want := int64(1 << 22); l.AuxInt != want {
-		t.Errorf("load AuxInt = %d, want %d", l.AuxInt, want)
 	}
 }

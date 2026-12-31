@@ -2445,9 +2445,12 @@ func planFunc(f *ssa.Func, opts FuncOptions, sig wasm.FuncType, callArgBias int,
 				if opts.Module == nil {
 					return nil, fmt.Errorf("OpCallIndirect v%d: FuncOptions.Module is required", v.ID)
 				}
-				typeIdx := uint32(v.AuxInt)
+				table, typeIdx := v.Indexes()
 				if typeIdx >= uint32(len(opts.Module.Types)) {
 					return nil, fmt.Errorf("OpCallIndirect v%d: type idx %d out of range", v.ID, typeIdx)
+				}
+				if table != opts.Module.NumImportedTables { // the wrapper reads t0
+					return nil, fmt.Errorf("OpCallIndirect v%d: table %d is not supported", v.ID, table)
 				}
 				ft := opts.Module.Types[typeIdx]
 				// Wrapper signature prepends i32 for the table-index

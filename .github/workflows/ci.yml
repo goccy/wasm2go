@@ -86,8 +86,8 @@ jobs:
         run: go test -count=1 ./transpile/... ./internal/gcasm/...
 
   # A 32-bit host has no guarded reservation for linear memory, so its
-  # memory64 accesses take the exact checks against memory.size, which no
-  # 64-bit linux or darwin job executes. linux/amd64 runs 386 binaries.
+  # memory64 accesses take the exact checks against memory.size, which none
+  # of the 64-bit jobs executes. linux/amd64 runs 386 binaries.
   test-386:
     runs-on: ubuntu-latest
     env:
@@ -109,6 +109,35 @@ jobs:
       # a 64-bit int.
       - name: Test the memory64 bounds on a 32-bit host
         run: go test -count=1 -run '^(TestMem64ExactBounds|TestMem64Semantics|TestMem64LoopEntryBounds|TestMem64GrowPastHostInt|TestSharedMem64AboveHostInt)$' ./transpile/
+
+  # Windows reserves linear memory with calls of its own, and its faults reach
+  # the Go runtime in another way than a signal: no other job runs either.
+  test-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install wat2wasm
+        run: |
+          curl -sSfL -o wabt.tgz https://github.com/WebAssembly/wabt/releases/download/1.0.42/wabt-1.0.42-windows-x64.tar.gz
+          echo "62f1eb2b51aa57cf0f0b8ba333bf2c72a049930aa9c5de01dcad271c4fe48c88  wabt.tgz" | sha256sum -c
+          tar xzf wabt.tgz
+          cygpath -w "$PWD/wabt-1.0.42/bin" >> "$GITHUB_PATH"
+
+      - name: Test the guarded reservation
+        run: go test -count=1 -race ./internal/codegen/helpers/
+
+      - name: Test the out-of-bounds traps
+        run: go test -count=1 -run '^(TestOutOfBoundsAccessTraps|TestOutOfBoundsStartSectionTraps|TestAddressPlusOffsetPast4GiBTraps|TestMemory64OutOfBoundsAccessTraps|TestMem64ExactBounds|TestMem64LoopEntryBounds|TestMem64BeyondFourGiB)$' ./transpile/
 
   lint:
     runs-on: ubuntu-latest
