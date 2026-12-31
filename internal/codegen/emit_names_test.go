@@ -13,7 +13,7 @@ import (
 // prints it.
 func renamedFunc(t *testing.T, src string) string {
 	t.Helper()
-	return printedFunc(t, src, shortenNames)
+	return printedFunc(t, src, func(fd *ast.FuncDecl) { shortenNames(fd) })
 }
 
 // printedFunc parses a function declaration, applies edit to it and

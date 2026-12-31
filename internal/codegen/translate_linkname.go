@@ -180,10 +180,12 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 				Path: &ast.BasicLit{Kind: token.STRING, Value: strconv.Quote(fmt.Sprintf("%s/p%d", t.opts.OutputImportPath, chunkIdx-1))},
 			})
 		}
+		// Kept only where it is used (renderFile).
+		imports = append(imports, bodyUnsafeImport())
 		pkgFile.Decls = append(pkgFile.Decls, &ast.GenDecl{
 			Tok:   token.IMPORT,
 			Specs: importsAsSpecs(imports),
-		})
+		}, bodyNameDecls())
 		// Package-level constant table — see translate.go's
 		// useLargeConst comment for why large memory offsets are
 		// routed through a runtime-loaded table instead of inline

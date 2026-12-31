@@ -1554,10 +1554,14 @@ func (t *translator) emitLargeConstsDecl(file int) ast.Decl {
 		Len: &ast.BasicLit{Kind: token.INT, Value: strconv.Itoa(len(sorted))},
 		Elt: newID(elt),
 	}
+	name := "_consts"
+	if t.inBodyPackage() {
+		name = bodyConsts
+	}
 	return &ast.GenDecl{
 		Tok: token.VAR,
 		Specs: []ast.Spec{&ast.ValueSpec{
-			Names:  []*ast.Ident{newID("_consts")},
+			Names:  []*ast.Ident{newID(name)},
 			Values: []ast.Expr{&ast.CompositeLit{Type: arrType, Elts: values}},
 		}},
 	}
@@ -3495,7 +3499,7 @@ func (t *translator) emitOneDefinedFunction(funcIdx uint32) ([]ast.Decl, error) 
 		// that the asm bundle transforms.
 		fd.Doc = &ast.CommentGroup{List: []*ast.Comment{{Text: "//go:noinline"}}}
 	}
-	shortenNames(fd)
+	t.nameLocals(fd)
 	out := []ast.Decl{fd}
 	outlined, err := t.emitOutlinedDecls()
 	if err != nil {
