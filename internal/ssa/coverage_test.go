@@ -800,7 +800,7 @@ func TestPruneDeadBlocksEntryKept(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// domtree.go: Dominators, PostDominators, BackEdges, LoopHeaders, IsReducible
+// domtree.go: Dominators, PostDominators, BackEdges, IsReducible
 // ---------------------------------------------------------------------------
 
 func buildLinearChain() *Func {
@@ -860,23 +860,11 @@ func TestPostDominators(t *testing.T) {
 	}
 }
 
-func TestBackEdgesAndLoopHeaders(t *testing.T) {
+func TestBackEdges(t *testing.T) {
 	f := buildLoopFunc()
 	edges := BackEdges(f)
 	if len(edges) == 0 {
 		t.Error("expected at least one back-edge in loop function")
-	}
-	hdrs := LoopHeaders(f)
-	// The header block should be a loop header.
-	found := false
-	for _, b := range f.Blocks {
-		if hdrs[b.ID] {
-			found = true
-			break
-		}
-	}
-	if !found {
-		t.Error("no loop header found")
 	}
 }
 

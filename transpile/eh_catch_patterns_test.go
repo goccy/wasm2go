@@ -129,6 +129,39 @@ func TestTranspileEHEqualTypes(t *testing.T) {
 	runEHFixture(t, "eh_equal_types", "-42")
 }
 
+// TestTranspileEHOperandTypes: a handler gets the values of every number type
+// that the exception was thrown with, constants and others.
+func TestTranspileEHOperandTypes(t *testing.T) {
+	const wat = `(module
+  (tag $e (param i32 i64 f32 f64))
+  (func $throw (param i32 i64 f32 f64)
+    (if (i32.eqz (local.get 0))
+      (then (throw $e (i32.const 1) (i64.const 0x10000000000) (f32.const 3.5) (f64.const 4.25))))
+    (throw $e (local.get 0) (local.get 1) (local.get 2) (local.get 3)))
+  ;; the first value and 10, 100 and 1000 times the others
+  (func (export "caught") (param i32 i64 f32 f64) (result f64)
+    (try
+      (do (call $throw (local.get 0) (local.get 1) (local.get 2) (local.get 3)))
+      (catch $e (local.set 3) (local.set 2) (local.set 1) (local.set 0)))
+    (f64.add
+      (f64.add (f64.convert_i32_s (local.get 0)) (f64.mul (f64.const 10) (f64.convert_i64_s (local.get 1))))
+      (f64.add (f64.mul (f64.const 100) (f64.promote_f32 (local.get 2))) (f64.mul (f64.const 1000) (local.get 3))))))`
+	const src = `package main
+
+import (
+	"fmt"
+
+	"m64test/pkg"
+)
+
+func main() {
+	m := pkg.New()
+	fmt.Println(int64(pkg.Caught(m, 0, 0, 0, 0)), int64(pkg.Caught(m, -2, -1<<40, 0.5, -0.25)))
+}
+`
+	requireOfEachLayout(t, testfixture.WasmOf(t, wat), src, "10995116282361 -10995116277962")
+}
+
 // TestTranspileEHTryExitFlag: a br out of a protected body must deactivate the
 // try — a later throw outside it propagates to the caller instead of being
 // caught by the exited try's handler.

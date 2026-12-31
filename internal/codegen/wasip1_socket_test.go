@@ -725,18 +725,31 @@ func TestSocket_Mem64Twins(t *testing.T) {
 func TestSocket_ConnectNotMadeAtOnce(t *testing.T) {
 	w, m, _ := newSocketStubs(t)
 	_, port := newIPListener(t, w, m)
-	dead, deadPort := newIPListener(t, w, m)
-	if rc := w.Fd_close(m, dead); rc != _wasiESUCCESS {
-		t.Fatalf("close rc=%d", rc)
+	// The port of a socket that has a peer refuses other connections. The
+	// host gives it to no other socket as it is bound, which it may do with
+	// the port of a closed listener.
+	bound := openSocket(t, w, m, wasiSockFamilyIPv4, wasiSockTypeStream)
+	putIPAddr(m, sockAddrOff, "127.0.0.1", 0)
+	if rc := w.Sock_bind_addr(m, bound, sockAddrOff, 0, 0); rc != _wasiESUCCESS {
+		t.Fatalf("bind rc=%d", rc)
+	}
+	putIPAddr(m, sockAddrOff, "127.0.0.1", port)
+	if rc := w.Sock_connect_addr(m, bound, sockAddrOff, 0, 0); rc != _wasiESUCCESS {
+		t.Fatalf("connect rc=%d", rc)
 	}
 	for _, c := range []struct {
 		port int32
 		want int32
-	}{{port, _wasiESUCCESS}, {deadPort, -_wasiECONNREFUSED}} {
+	}{{port, _wasiESUCCESS}, {int32(nameOf(t, w, m, bound, 0).port), -_wasiECONNREFUSED}} {
 		fd := openSocket(t, w, m, wasiSockFamilyIPv4, wasiSockTypeStream)
 		putIPAddr(m, sockAddrOff, "127.0.0.1", c.port)
 		if rc := w.Sock_connect_addr(m, fd, sockAddrOff, 0, 0); rc != c.want {
 			t.Fatalf("connect to port %d rc=%d, want %d", c.port, rc, c.want)
+		}
+		// Sock_connect takes the address, 127.0.0.1, as a number.
+		fd = openSocket(t, w, m, wasiSockFamilyIPv4, wasiSockTypeStream)
+		if rc := w.Sock_connect(m, fd, 0x0100007f, c.port); rc != c.want {
+			t.Fatalf("Sock_connect to port %d rc=%d, want %d", c.port, rc, c.want)
 		}
 	}
 	// A non-blocking guest's connect that is not made at once is
