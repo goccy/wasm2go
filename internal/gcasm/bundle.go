@@ -41,10 +41,6 @@ type BuildStats struct {
 	Transformed int
 	Fallback    int
 	JumpTables  int
-	// SimdSpliced / SimdKept count Simd_* helper call sites: spliced
-	// inline vs left as marshalled calls (no table entry for the op).
-	SimdSpliced int
-	SimdKept    int
 	// AsmOverrides counts functions whose feature bodies came from
 	// the project's assembly-override manifest (see asmoverride.go).
 	AsmOverrides int
@@ -299,13 +295,6 @@ func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importP
 				declsByPkg[rel] = map[string]*pkgDecls{}
 			}
 			declsByPkg[rel][spec.name] = pd
-		}
-		// The SIMD splice counters are per-arch work (each arch
-		// transforms every body), so they are summed across arches
-		// rather than sampled from amd64 like the fn-set counters.
-		if archStats != stats {
-			stats.SimdSpliced += archStats.SimdSpliced
-			stats.SimdKept += archStats.SimdKept
 		}
 	}
 	for _, rel := range pkgList {
@@ -910,7 +899,6 @@ func buildPkg(
 	}
 
 	sort.Slice(pfns, func(i, j int) bool { return pfns[i].Name < pfns[j].Name })
-	var splices SpliceStats
 	seenSynth := map[string]bool{}
 	for _, f := range pfns {
 		name := f.Name[strings.LastIndex(f.Name, ".")+1:]
@@ -1028,8 +1016,6 @@ func buildPkg(
 		if err != nil {
 			return nil, nil, fmt.Errorf("transform %s: %w", f.Name, err)
 		}
-		splices.Spliced += st.Spliced
-		splices.Kept += st.Kept
 		sig := declSig(rel, name, declParams, hasRes, res, synth)
 		// emitted records that the function has its assembly.
 		emitted := func() {
@@ -1155,8 +1141,6 @@ func buildPkg(
 		}
 		emitted()
 	}
-	stats.SimdSpliced += splices.Spliced
-	stats.SimdKept += splices.Kept
 	// Every outlined function must have surfaced in the capture and
 	// been transformed; a missing one would silently keep a pure-Go
 	// body on an asm GOARCH.

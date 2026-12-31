@@ -374,9 +374,6 @@ func TransformARM64(fn *Fn, opts TransformOptions) (string, error) {
 						}
 						continue
 					}
-					if opts.SpliceStats != nil {
-						opts.SpliceStats.Kept++
-					}
 				}
 				// Software fp32→fp16 conversion: this helper is only
 				// injected where the SSA idiom pass proved the NaN

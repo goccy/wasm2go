@@ -180,7 +180,7 @@ type Options struct {
 	KeepDeadFuncs bool
 	// PromotionReportPath, when non-empty, writes the SSA memory-
 	// promotion report (JSON: per-function frame/rodata/slab
-	// classification) to this path.
+	// classification) to this path, and a summary to stderr.
 	PromotionReportPath string
 	// PureOnly emits the pure-Go backend only: function bodies are
 	// written without a build constraint (so they compile on every
@@ -370,7 +370,9 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	}
 	// SSA pipeline is always on; an unsupported wasm feature is a hard
 	// error from Translate (the legacy direct-opcode compiler is gone).
-	t.memMetrics = ssa.NewMemMetrics()
+	if opts.PromotionReportPath != "" {
+		t.memMetrics = ssa.NewMemMetrics()
+	}
 	// In multi-package mode Go code outside the output that imports `base`
 	// expects the trivial identity helpers (base.I32 / base.I64 /
 	// base.F32 / base.F64) to exist so its `_ = base.I32` keep-alive
@@ -467,11 +469,6 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 			return Result{}, fmt.Errorf("reachability analysis: %w", err)
 		}
 		t.reachable = reachable
-		dropped := len(m.Functions) - len(reachable)
-		if dropped > 0 {
-			fmt.Fprintf(os.Stderr, "wasm2go: dead-function elimination — dropped %d of %d defined functions (%.1f%%)\n",
-				dropped, len(m.Functions), 100*float64(dropped)/float64(len(m.Functions)))
-		}
 	}
 	for _, imp := range m.Imports {
 		if err := importModuleError(imp); err != nil {
@@ -661,7 +658,9 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	if err := writeOutputFile(&goBuf, t.fset, out); err != nil {
 		return Result{}, err
 	}
-	t.reportMemMetrics()
+	if err := t.reportMemMetrics(); err != nil {
+		return Result{}, err
+	}
 	shared, err := t.emitSharedImage(opts.Package)
 	if err != nil {
 		return Result{}, err
@@ -1119,7 +1118,8 @@ type translator struct {
 
 	// memMetrics accumulates the memory-promotion observability
 	// data: every SSA-lowered function's load/store classification is
-	// folded in here, then reported once codegen finishes.
+	// folded in here, then reported once codegen finishes. nil if
+	// Options.PromotionReportPath asks for no report.
 	memMetrics *ssa.MemMetrics
 
 	// reachable is the whole-function dead-code-elimination result:
@@ -3623,12 +3623,12 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32) (body *ast.BlockStmt, err
 	return body, nil
 }
 
-// reportMemMetrics writes the memory-promotion summary to
-// stderr once codegen has finished. No-op when no memory accesses were
-// seen. Called by each translate* path.
-func (t *translator) reportMemMetrics() {
-	if t.memMetrics == nil || t.memMetrics.Total == 0 {
-		return
+// reportMemMetrics writes the memory-promotion report, and its summary to
+// stderr, once codegen has finished, if a report is asked for. Called by each
+// translate* path.
+func (t *translator) reportMemMetrics() error {
+	if t.memMetrics == nil {
+		return nil
 	}
 	fmt.Fprint(os.Stderr, "\n"+t.memMetrics.Summary())
 	// Surface the worst-offender functions so the user knows where the
@@ -3646,17 +3646,14 @@ func (t *translator) reportMemMetrics() {
 	}
 	fmt.Fprintln(os.Stderr)
 
-	// Optional machine-readable sidecar.
-	if t.opts.PromotionReportPath != "" {
-		data, err := t.memMetrics.JSON()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "wasm2go: promotion report marshal: %v\n", err)
-			return
-		}
-		if err := os.WriteFile(t.opts.PromotionReportPath, data, 0644); err != nil {
-			fmt.Fprintf(os.Stderr, "wasm2go: write promotion report: %v\n", err)
-		}
+	data, err := t.memMetrics.JSON()
+	if err != nil {
+		return fmt.Errorf("promotion report: %w", err)
 	}
+	if err := os.WriteFile(t.opts.PromotionReportPath, data, 0644); err != nil {
+		return fmt.Errorf("promotion report: %w", err)
+	}
+	return nil
 }
 
 // parseBulkExportName recognises the bulk-dispatch export naming

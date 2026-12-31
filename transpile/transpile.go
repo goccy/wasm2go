@@ -24,7 +24,6 @@ import (
 	"bytes"
 	"fmt"
 	"io"
-	"os"
 	"sort"
 
 	"github.com/goccy/wasm2go/internal/codegen"
@@ -147,7 +146,7 @@ func translate(mainBuf *bytes.Buffer, m *Module, opts Options) (res Result, err 
 			}
 		}
 	}
-	gcasmFiles, gstats, err := gcasm.Build(m, mainBuf.Bytes(), treeIn, opts.OutputImportPath, res.FusedSimd, res.FusedLoops, res.Outlined, synthSigs, gcasm.Config{
+	gcasmFiles, _, err := gcasm.Build(m, mainBuf.Bytes(), treeIn, opts.OutputImportPath, res.FusedSimd, res.FusedLoops, res.Outlined, synthSigs, gcasm.Config{
 		FastMath:       opts.FastMath,
 		AsmOverrides:   ovr,
 		FuseLoopUnroll: opts.FuseLoopUnroll,
@@ -155,10 +154,6 @@ func translate(mainBuf *bytes.Buffer, m *Module, opts Options) (res Result, err 
 	})
 	if err != nil {
 		return res, fmt.Errorf("gcasm backend: %w", err)
-	}
-	if n := gstats.SimdSpliced + gstats.SimdKept; n > 0 {
-		fmt.Fprintf(os.Stderr, "wasm2go: gcasm SIMD splice: %d call sites inlined, %d kept as calls\n",
-			gstats.SimdSpliced, gstats.SimdKept)
 	}
 	if res.Files == nil {
 		res.Files = map[string][]byte{}
