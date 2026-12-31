@@ -150,6 +150,27 @@ func main() {
 	})
 }
 
+// The place of a segment cannot depend on an imported global, which is an error
+// of the translation, for the output in one package and in several.
+func TestSegmentsAtImportedGlobalsAreRefused(t *testing.T) {
+	for kind, segment := range map[string]string{
+		"element": `(elem (global.get 0) func $f)`,
+		"data":    `(data (global.get 0) "x")`,
+	} {
+		bin := testfixture.WasmOf(t, `(module (import "env" "base" (global i32)) (memory 1) (table 2 funcref)
+			(func $f (export "f")) `+segment+`)`)
+		want := kind + " segment 0: an offset that is the value of an imported global is not supported"
+		for _, packageBytes := range []int{1 << 30, 0} {
+			restore := transpile.SetMultiPackageThreshold(packageBytes)
+			_, err := transpile.Transpile(bytes.NewReader(bin), &bytes.Buffer{}, transpile.Options{Package: "pkg", OutputImportPath: "x/pkg"})
+			restore()
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("above %d bytes in several packages: %v, want %q", packageBytes, err, want)
+			}
+		}
+	}
+}
+
 // An imported global that the translated code cannot have is an error where
 // the module uses it.
 func TestImportedGlobalsThatAreRefused(t *testing.T) {

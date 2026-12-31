@@ -560,7 +560,11 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	for _, p := range wasiImports {
 		t.use(p)
 	}
-	out.Decls = append(out.Decls, t.emitNewFuncs()...)
+	newFuncs, err := t.emitNewFuncs()
+	if err != nil {
+		return Result{}, err
+	}
+	out.Decls = append(out.Decls, newFuncs...)
 	// Element-segment init helpers chunked out of New() to keep its SSA
 	// bitmap below the Go compiler's NewBulk limit.
 	out.Decls = append(out.Decls, t.elemInitChunks...)
@@ -2144,17 +2148,25 @@ const (
 // and its unwritten pages cost nothing per instance) — NewWithMemory for an
 // image of the data segments, NewFromSnapshot for an image of a whole
 // initialized instance.
-func (t *translator) emitNewFuncs() []ast.Decl {
-	decls := t.emitNewFuncsMode(newAlloc)
+func (t *translator) emitNewFuncs() ([]ast.Decl, error) {
+	decls, err := t.emitNewFuncsMode(newAlloc)
+	if err != nil {
+		return nil, err
+	}
 	if len(t.mod.MemorySpace()) > 0 {
 		decls = append(decls, t.initialMemoryBytesConst())
-		decls = append(decls, t.emitNewFuncsMode(newFromMemory)...)
-		decls = append(decls, t.emitNewFuncsMode(newFromSnapshot)...)
+		for _, mode := range []newMode{newFromMemory, newFromSnapshot} {
+			more, err := t.emitNewFuncsMode(mode)
+			if err != nil {
+				return nil, err
+			}
+			decls = append(decls, more...)
+		}
 	}
 	if _, ok := t.forkChildExport(); ok {
 		decls = append(decls, t.emitForkModule())
 	}
-	return decls
+	return decls, nil
 }
 
 // forkChildExportName is the export a fork of an instance enters the child
@@ -2369,7 +2381,7 @@ func memLenExpr() ast.Expr {
 // emitNewFuncsMode builds the constructors. With memFromArg, it emits ONLY
 // NewWithMemory: the same body, except the linear memory (and the size the
 // guest sees) come from parameters.
-func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
+func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 	memFromArg := mode != newAlloc
 	primaryName := "New"
 	emitNativeWASIWrapper := false
@@ -2467,27 +2479,8 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 	// Memory init.
 	if len(t.mod.MemorySpace()) > 0 {
 		mem := t.mod.MemorySpace()[0]
-		// wasm32 caps linear memory at 65536 pages × 64 KiB = 4 GiB;
-		// a memory64's declared minimum is capped by the mem64 hard
-		// cap instead. A malformed module that declares a larger Min
-		// would otherwise have us emit `make([]byte, huge)` and
-		// either panic at init time or quietly succeed and OOM.
-		maxPages := uint64(1) << 16
-		if mem.Is64 {
-			maxPages = 1 << 32 // mem64HardCap >> 16
-		}
-		if mem.Limits.Min > maxPages {
-			return []ast.Decl{&ast.FuncDecl{
-				Name: newID("New"),
-				Type: &ast.FuncType{Params: &ast.FieldList{List: params},
-					Results: &ast.FieldList{List: []*ast.Field{{Type: t.moduleType()}}}},
-				Body: &ast.BlockStmt{List: []ast.Stmt{
-					&ast.ExprStmt{X: &ast.CallExpr{Fun: newID("panic"), Args: []ast.Expr{
-						stringLit(fmt.Sprintf("wasm2go: memory min %d exceeds the %d-page maximum", mem.Limits.Min, maxPages)),
-					}}},
-				}},
-			}}
-		}
+		// The limits are at most 65536 pages of 64 KiB (see wasm.Parse), or
+		// memReserveMax64 for a memory64 (see validateMemory64Limit).
 		minBytesU := mem.Limits.Min * 65536
 		defaultReserveCap = minBytesU + minBytesU/4
 		// Choose the make() capacity arg. NewWithWASIReserve uses the caller's
@@ -2676,22 +2669,6 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 			instanceLimit = newID("__memlimit")
 		}
 		if mem.Limits.HasMax {
-			// Cap Max at the wasm32 maximum too; values > 65536
-			// don't make sense and the uint64 multiplication
-			// (Max*65536) could overflow at uint64 itself for
-			// extreme attacker-supplied values.
-			if mem.Limits.Max > maxPages {
-				return []ast.Decl{&ast.FuncDecl{
-					Name: newID("New"),
-					Type: &ast.FuncType{Params: &ast.FieldList{List: params},
-						Results: &ast.FieldList{List: []*ast.Field{{Type: t.moduleType()}}}},
-					Body: &ast.BlockStmt{List: []ast.Stmt{
-						&ast.ExprStmt{X: &ast.CallExpr{Fun: newID("panic"), Args: []ast.Expr{
-							stringLit(fmt.Sprintf("wasm2go: memory max %d exceeds the %d-page maximum", mem.Limits.Max, maxPages)),
-						}}},
-					}},
-				}}
-			}
 			maxRhs := ast.Expr(uintLit(mem.Limits.Max * 65536))
 			if memFromArg {
 				maxRhs = handedMaxExpr
@@ -2823,9 +2800,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 
 	// Initialize defined globals from their constant init expressions.
 	// Integer and float globals decode through distinct const-expr
-	// evaluators — dispatching on the declared global type first avoids
-	// feeding a float const-expr to the integer evaluator (which would
-	// otherwise emit a panic stub for a perfectly valid module).
+	// evaluators, chosen by the declared type of the global.
 	for i, g := range t.mod.Globals {
 		gIdx := int(t.mod.NumImportedGlobals) + i
 		if idx, ok := g.InitGlobal(); ok {
@@ -2841,11 +2816,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 		case wasm.ValI32, wasm.ValI64:
 			v, err := evalConstExprI64(g.Init, t.mod)
 			if err != nil {
-				body.List = append(body.List, &ast.ExprStmt{X: &ast.CallExpr{
-					Fun:  newID("panic"),
-					Args: []ast.Expr{stringLit(fmt.Sprintf("global[%d] init: %v", i, err))},
-				}})
-				continue
+				return nil, fmt.Errorf("wasm2go: global %d: %w", gIdx, err)
 			}
 			if g.Type.Type == wasm.ValI32 {
 				rhs = &ast.CallExpr{Fun: newID("int32"), Args: []ast.Expr{intLit(v)}}
@@ -2855,11 +2826,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 		case wasm.ValF32, wasm.ValF64:
 			fv, err := evalConstExprFloat(g.Init)
 			if err != nil {
-				body.List = append(body.List, &ast.ExprStmt{X: &ast.CallExpr{
-					Fun:  newID("panic"),
-					Args: []ast.Expr{stringLit(fmt.Sprintf("global[%d] init: %v", i, err))},
-				}})
-				continue
+				return nil, fmt.Errorf("wasm2go: global %d: %w", gIdx, err)
 			}
 			if fv == 0 && !math.Signbit(fv) {
 				continue // zero value already correct (-0 == 0, but is not it)
@@ -2883,11 +2850,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 		case wasm.ValV128:
 			v, err := evalConstExprV128(g.Init)
 			if err != nil {
-				body.List = append(body.List, &ast.ExprStmt{X: &ast.CallExpr{
-					Fun:  newID("panic"),
-					Args: []ast.Expr{stringLit(fmt.Sprintf("global[%d] init: %v", i, err))},
-				}})
-				continue
+				return nil, fmt.Errorf("wasm2go: global %d: %w", gIdx, err)
 			}
 			rhs = &ast.CompositeLit{Type: goTypeOf(g.Type.Type), Elts: []ast.Expr{uintLit(v[0]), uintLit(v[1])}}
 		default: // an externref begins as null
@@ -2909,18 +2872,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 		// forwards from chunk into other chunks). Main calls each helper
 		// via linkname forward — bounded by num_chunks × num_batches.
 		if err := t.emitShardedElementInit(body, memFromArg); err != nil {
-			return []ast.Decl{&ast.FuncDecl{
-				Name: newID("New"),
-				Type: &ast.FuncType{
-					Params:  &ast.FieldList{List: params},
-					Results: &ast.FieldList{List: []*ast.Field{{Type: t.moduleType()}}},
-				},
-				Body: &ast.BlockStmt{List: []ast.Stmt{
-					&ast.ExprStmt{X: &ast.CallExpr{Fun: newID("panic"), Args: []ast.Expr{
-						stringLit(fmt.Sprintf("element init: %v", err)),
-					}}},
-				}},
-			}}
+			return nil, err
 		}
 	} else {
 		for i, elem := range t.mod.Elements {
@@ -2929,18 +2881,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 			}
 			off, err := evalConstExprI64(elem.Offset, t.mod)
 			if err != nil {
-				return []ast.Decl{&ast.FuncDecl{
-					Name: newID("New"),
-					Type: &ast.FuncType{
-						Params:  &ast.FieldList{List: params},
-						Results: &ast.FieldList{List: []*ast.Field{{Type: t.moduleType()}}},
-					},
-					Body: &ast.BlockStmt{List: []ast.Stmt{
-						&ast.ExprStmt{X: &ast.CallExpr{Fun: newID("panic"), Args: []ast.Expr{
-							stringLit(fmt.Sprintf("element[%d] offset: %v", i, err)),
-						}}},
-					}},
-				}}
+				return nil, fmt.Errorf("wasm2go: element segment %d: %w", i, err)
 			}
 			// Element-segment population is HUGE for typical Emscripten output
 			// (~17k entries). Inlining all assignments into New() produces a
@@ -3024,11 +2965,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 			}
 			off, err := evalConstExprI64(ds.Offset, t.mod)
 			if err != nil {
-				body.List = append(body.List, &ast.ExprStmt{X: &ast.CallExpr{
-					Fun:  newID("panic"),
-					Args: []ast.Expr{stringLit(fmt.Sprintf("data[%d] offset: %v", i, err))},
-				}})
-				continue
+				return nil, fmt.Errorf("wasm2go: data segment %d: %w", i, err)
 			}
 			memOff := uint64(off)
 			if !t.mod.Memory64() {
@@ -3327,12 +3264,12 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 					&ast.CallExpr{Fun: newID("newFromSnapshotLimit"), Args: fwd},
 				}}}},
 			}
-			return []ast.Decl{primary, exported}
+			return []ast.Decl{primary, exported}, nil
 		}
-		return []ast.Decl{primary}
+		return []ast.Decl{primary}, nil
 	}
 	if !emitNativeWASIWrapper {
-		return []ast.Decl{primary}
+		return []ast.Decl{primary}, nil
 	}
 
 	// Build the simple-form `New(env, ...)` that omits the wasi
@@ -3373,7 +3310,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 		Body: wrapperBody,
 	}
 	if !emitReserve {
-		return []ast.Decl{primary, wrapper}
+		return []ast.Decl{primary, wrapper}, nil
 	}
 
 	// NewWithWASI: thin delegator to NewWithWASIReserve with the default
@@ -3409,7 +3346,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 			}}},
 		}},
 	}
-	return []ast.Decl{primary, newWithWASI, wrapper}
+	return []ast.Decl{primary, newWithWASI, wrapper}, nil
 }
 
 // emitDefinedFunctions emits one Go function per defined wasm function.
@@ -3805,7 +3742,7 @@ func (t *translator) emitShardedElementInit(initBody *ast.BlockStmt, defsEmitted
 		}
 		off, err := evalConstExprI64(elem.Offset, t.mod)
 		if err != nil {
-			return fmt.Errorf("element[%d] offset: %w", i, err)
+			return fmt.Errorf("wasm2go: element segment %d: %w", i, err)
 		}
 		for j, fnIdx := range elem.FuncIdxs {
 			at := tableSlot{table: elem.TableIdx, slot: off + int64(j)}
