@@ -328,21 +328,14 @@ func constArgExpr(v *ssa.Value) ast.Expr {
 // inline. (The constant-base path was already covered; this pins the
 // runtime-base path.)
 func TestMemOffsetExpr_RuntimeBaseLargeOffset(t *testing.T) {
-	em := newSSAEmitter(&translator{})
-
-	large := formatExpr(t, em.memOffsetExpr(newID("v160"), 33571920, nil))
-	if !strings.Contains(large, "_consts[") {
-		t.Errorf("large runtime-base offset must route through _consts, got: %s", large)
-	}
-	if strings.Contains(large, "33571920") {
-		t.Errorf("large offset must not appear as a bare immediate, got: %s", large)
-	}
-
-	small := formatExpr(t, em.memOffsetExpr(newID("v160"), 8, nil))
-	if strings.Contains(small, "_consts") {
-		t.Errorf("small runtime-base offset must stay inline, got: %s", small)
-	}
-	if !strings.Contains(small, "8") {
-		t.Errorf("small offset should be an inline literal, got: %s", small)
+	for offset, want := range map[uint64]string{
+		0:        "unsafe.Add(m.M, uint32(v160))",
+		8:        "unsafe.Add(unsafe.Add(m.M, uint32(v160)), 8)",
+		33571920: "unsafe.Add(unsafe.Add(m.M, uint32(v160)), _consts[0])",
+	} {
+		em := newSSAEmitter(&translator{imports: map[string]string{}})
+		if got := formatExpr(t, em.memPtrExpr(newID("v160"), offset, nil)); got != want {
+			t.Errorf("offset %d: got %s, want %s", offset, got, want)
+		}
 	}
 }

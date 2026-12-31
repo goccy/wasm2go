@@ -1064,6 +1064,8 @@ func (em *ssaEmitter) emitOp(v *ssa.Value, emit func(*ssa.Value) (ast.Expr, erro
 		return newID(fmt.Sprintf("l%d", v.AuxInt)), nil
 	case ssa.OpConst32:
 		return goConstI32(int32(v.AuxInt)), nil
+	case ssa.OpHiddenConst32:
+		return &ast.CallExpr{Fun: newID("int32"), Args: []ast.Expr{em.constsIndexExpr(uint64(uint32(v.AuxInt)))}}, nil
 	case ssa.OpConst64:
 		return goConstI64(v.AuxInt), nil
 	case ssa.OpTrunc64To32:

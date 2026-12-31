@@ -187,12 +187,13 @@ func isFrameOffset(v *Value, frameDerived map[ValueID]bool) bool {
 		if len(v.Args) != 2 || v.Args[0] == nil || v.Args[1] == nil {
 			return false
 		}
+		isConst := func(v *Value) bool { return v.Op == OpConst32 || v.Op == OpHiddenConst32 }
 		a, b := v.Args[0], v.Args[1]
 		// frameDerived + const  (or const + frameDerived for Add)
-		if frameDerived[a.ID] && b.Op == OpConst32 {
+		if frameDerived[a.ID] && isConst(b) {
 			return true
 		}
-		if v.Op == OpAdd32 && frameDerived[b.ID] && a.Op == OpConst32 {
+		if v.Op == OpAdd32 && frameDerived[b.ID] && isConst(a) {
 			return true
 		}
 	}

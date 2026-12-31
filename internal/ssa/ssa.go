@@ -141,7 +141,7 @@ func (f *Func) newValue(op Op, typ Type, args []*Value, block *Block, auxInt int
 // immediately before the value at index idx (append when idx is past
 // the end). Optimization passes use it to materialise new work — e.g.
 // a coalesced bounds check — at a precise point in the block's
-// execution order.
+// execution order. It gets the Offset of the value it stands before.
 func (b *Block) NewValueBefore(f *Func, idx int, op Op, typ Type, auxInt int64, aux interface{}, args ...*Value) *Value {
 	v := f.newValue(op, typ, args, b, auxInt, aux)
 	if idx < 0 {
@@ -151,6 +151,7 @@ func (b *Block) NewValueBefore(f *Func, idx int, op Op, typ Type, auxInt int64, 
 		b.Values = append(b.Values, v)
 		return v
 	}
+	v.Offset = b.Values[idx].Offset
 	b.Values = append(b.Values, nil)
 	copy(b.Values[idx+1:], b.Values[idx:])
 	b.Values[idx] = v

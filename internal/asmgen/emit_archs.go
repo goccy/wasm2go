@@ -442,7 +442,7 @@ func emitValueAMD64(b *strings.Builder, v *ssa.Value, plan *funcPlan, frame argF
 		return emitCopy(b, v, plan, frame)
 
 	// --- Constants ---
-	case ssa.OpConst32:
+	case ssa.OpConst32, ssa.OpHiddenConst32:
 		fmt.Fprintf(b, "\tMOVL $%d, %d(SP)\n", int32(v.AuxInt), plan.offsets[v.ID])
 		return nil
 	case ssa.OpConst64:
@@ -671,8 +671,7 @@ func inlineableI32(v *ssa.Value) (int32, bool) {
 
 // constAddr32 returns the address of an access to a 32-bit memory that is
 // known at generation time. The sum with the offset does not wrap: one past
-// 2^32 is outside every memory. pass.FoldMemAddend, whose offsets rely on a
-// wrap, leaves the accesses with a constant base alone.
+// 2^32 is outside every memory.
 func constAddr32(access *ssa.Value) (uint64, bool) {
 	base, ok := inlineableI32(access.Args[0])
 	return uint64(uint32(base)) + uint64(access.AuxInt), ok
