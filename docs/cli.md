@@ -51,6 +51,33 @@ runtime) is derived from the input.
 | `-asm-overrides` | Path of an [assembly-override](asm-overrides.md) manifest. |
 | `-direct-asm` | Comma-separated functions to emit through the direct assembly backend. |
 
+## Imports
+
+The constructors take, for each module that the wasm imports from, the host's
+implementation of an interface named after it (`EnvImports` for `env`). It has
+a method for each function, and for each global that the module uses. The
+constructor calls the method of a global once: it returns the value of a
+constant, and the address of a variable, which the host and other instances can
+read and write as well.
+
+```go
+type EnvImports interface {
+	Log(m *Module, l0 int32)   // (import "env" "log" (func (param i32)))
+	Limit(m *Module) int32     // (import "env" "limit" (global i32))
+	Counter(m *Module) *int64  // (import "env" "counter" (global (mut i64)))
+}
+```
+
+`NewFromSnapshot` asks for the globals again: a snapshot does not have the
+values of imported variables. A fork has the constants of its parent and
+copies of the variables, whatever the host returns for it. An `Inv_*` function
+that ends with a trap sets the variables back to what they were, like the
+module's own.
+
+A global that is a function reference, and a variable in a module that starts
+threads, cannot be imported. Data and element segments cannot take their
+offsets from an imported global.
+
 ## Diagnostics
 
 | Flag | Description |

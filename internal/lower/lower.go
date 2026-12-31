@@ -1890,19 +1890,8 @@ func (ls *lowerState) callIndirect(call IndirectCall) error {
 // globalType returns the SSA type of global index idx, or TypeInvalid
 // if the index is out of range or the type isn't lowerable.
 func (ls *lowerState) globalType(idx uint32) ssa.Type {
-	if int(idx) < int(ls.mod.NumImportedGlobals) {
-		// Imported globals — type lookup via mod.Imports.
-		var seen uint32
-		for _, imp := range ls.mod.Imports {
-			if imp.Kind != wasm.ImportGlobal {
-				continue
-			}
-			if seen == idx {
-				return toSSAType(imp.Global.Type)
-			}
-			seen++
-		}
-		return ssa.TypeInvalid
+	if imp, ok := ls.mod.GlobalImport(idx); ok {
+		return toSSAType(imp.Global.Type)
 	}
 	localIdx := idx - ls.mod.NumImportedGlobals
 	if int(localIdx) >= len(ls.mod.Globals) {

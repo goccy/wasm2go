@@ -570,6 +570,9 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 			return Result{}, err
 		}
 	}
+	if err := t.findImportedGlobals(); err != nil {
+		return Result{}, err
+	}
 	t.nameImports()
 	for _, imp := range m.Imports {
 		if imp.Kind == wasm.ImportFunc && !importHandledInternally(imp) && servedByWASI(imp.Module) &&
@@ -797,7 +800,8 @@ func maxTagArity(m *wasm.Module) int {
 // base and stack pointer are globals, and a Module built fresh would have them
 // at their declared init values (typically zero) with the memory saying
 // otherwise. These two carry them across. Immutable globals are skipped — they
-// cannot have moved, and the fresh Module already has them right.
+// cannot have moved, and the fresh Module already has them right — and so are
+// imported ones, for which the fresh Module asks the host.
 func (t *translator) emitGlobalsSnapshot() ([]ast.Decl, error) {
 	if len(t.mod.MemorySpace()) == 0 {
 		return nil, nil // no memory, no image, nobody to snapshot for
@@ -1100,6 +1104,9 @@ type translator struct {
 	// Module struct's import-field layout derive from this.
 	importedModules []string
 	importNames     importNames
+	// importedGlobals has the imported globals that the module uses, by their
+	// indexes: the host gives only those.
+	importedGlobals map[uint32]importedGlobal
 
 	// imports: stdlib import paths used by generated code, mapped to alias
 	// (empty alias = none). Add via use().
@@ -1854,8 +1861,8 @@ func (t *translator) useHelper(name string) {
 // host because the code generator implements it inline (today: wasi-threads'
 // thread-spawn, which becomes a goroutine).
 func importHandledInternally(imp wasm.Import) bool {
-	return (imp.Module == "wasi" && imp.Name == "thread-spawn") ||
-		(imp.Module == "wasi_snapshot_preview1" && imp.Name == "thread_spawn")
+	return imp.Kind == wasm.ImportFunc && (imp.Module == "wasi" && imp.Name == "thread-spawn" ||
+		imp.Module == "wasi_snapshot_preview1" && imp.Name == "thread_spawn")
 }
 
 // knownImportModuleOrder is the fixed order of the host-import modules that
@@ -1903,26 +1910,30 @@ func (t *translator) emitImportInterfaces() []ast.Decl {
 	if len(t.mod.Imports) == 0 {
 		return nil
 	}
-	// Only FUNCTION imports become interface methods — those are the host
-	// callables the Go embedder implements. Non-func imports (tags for EH,
-	// e.g. __c_longjmp, plus table/memory/global) are not callable, and
-	// internal ones (goroutine-backed thread-spawn) never surface. An import
-	// made more than once is one method: wasip1_posix_extension's join
-	// wasi_snapshot_preview1's interface (see servingModule), for one.
+	// Functions and globals become interface methods, which the Go embedder
+	// implements. Imports of other kinds (tags for EH, e.g. __c_longjmp, plus
+	// table/memory) and internal ones (goroutine-backed thread-spawn) never
+	// surface. An import made more than once is one method:
+	// wasip1_posix_extension's join wasi_snapshot_preview1's interface (see
+	// servingModule), for one.
 	methods := map[string][]*ast.Field{}
 	seen := map[importKey]bool{}
-	for _, imp := range t.mod.Imports {
-		if imp.Kind != wasm.ImportFunc || importHandledInternally(imp) {
-			continue
-		}
+	for _, imp := range t.hostImports() {
 		key := t.importKey(imp)
 		if seen[key] {
 			continue
 		}
 		seen[key] = true
+		var sig *ast.FuncType
+		if imp.Kind == wasm.ImportGlobal {
+			sig = t.funcSignature(wasm.FuncType{}, true /*withModuleParam*/)
+			sig.Results = &ast.FieldList{List: []*ast.Field{{Type: importedGlobalType(imp)}}}
+		} else {
+			sig = t.funcSignature(t.mod.Types[imp.TypeIdx], true /*withModuleParam*/)
+		}
 		methods[key.module] = append(methods[key.module], &ast.Field{
 			Names: []*ast.Ident{newID(t.importMethodName(imp))},
-			Type:  t.funcSignature(t.mod.Types[imp.TypeIdx], true /*withModuleParam*/),
+			Type:  sig,
 		})
 	}
 	var decls []ast.Decl
@@ -2058,6 +2069,12 @@ func (t *translator) emitModuleStruct() ast.Decl {
 			Type:  goTypeOf(g.Type.Type),
 		})
 	}
+	t.eachImportedGlobal(func(field string, imp wasm.Import) {
+		fields = append(fields, &ast.Field{
+			Names: []*ast.Ident{newID(t.fieldName(field))},
+			Type:  importedGlobalType(imp),
+		})
+	})
 
 	fields = append(fields, t.tailFields()...)
 
@@ -2325,13 +2342,13 @@ func (t *translator) emitForkModule() ast.Decl {
 			&ast.CallExpr{Fun: &ast.SelectorExpr{X: newID("slices"), Sel: newID("Clone")}, Args: []ast.Expr{field("m", "dataSegs")}},
 		}})
 	}
-	// The mutable globals saveGlobals leaves out (see emitGlobalsSnapshot).
+	// The globals saveGlobals leaves out (see emitGlobalsSnapshot) that may
+	// differ in a new instance: the variables that hold a reference, and
+	// what the host gives, which can be something else each time.
+	body = append(body, t.forkImportedGlobals()...)
 	for i, g := range t.mod.Globals {
-		switch g.Type.Type {
-		case wasm.ValI32, wasm.ValI64, wasm.ValF32, wasm.ValF64, wasm.ValV128:
-			continue
-		}
-		if g.Type.Mutable {
+		_, imported := g.InitGlobal()
+		if g.Type.Mutable && g.Type.Type.IsRef() || !g.Type.Mutable && imported {
 			body = append(body, carry(fmt.Sprintf("g%d", int(t.mod.NumImportedGlobals)+i)))
 		}
 	}
@@ -2551,6 +2568,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 	})
 	// The start section runs guest code here.
 	body.List = append(body.List, t.propagatingEntryStmts()...)
+	body.List = append(body.List, t.initImportedGlobals()...)
 
 	// defaultReserveCap is the initial linear-memory slice capacity that
 	// NewWithWASI (and the non-WASI New) pass when emitReserve: minBytes plus
@@ -2921,6 +2939,14 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 	// otherwise emit a panic stub for a perfectly valid module).
 	for i, g := range t.mod.Globals {
 		gIdx := int(t.mod.NumImportedGlobals) + i
+		if idx, ok := g.InitGlobal(); ok {
+			body.List = append(body.List, &ast.AssignStmt{
+				Tok: token.ASSIGN,
+				Lhs: []ast.Expr{t.fieldRef(fmt.Sprintf("g%d", gIdx))},
+				Rhs: []ast.Expr{t.globalRef(idx)},
+			})
+			continue
+		}
 		var rhs ast.Expr
 		switch g.Type.Type {
 		case wasm.ValI32, wasm.ValI64:
@@ -3966,20 +3992,13 @@ func (t *translator) emitShardedElementInit(initBody *ast.BlockStmt, defsEmitted
 func (t *translator) buildSafeInvokeBody(callExpr ast.Expr, trap []ast.Stmt) []ast.Stmt {
 	t.use("fmt")
 	stmts := t.panicOnFaultStmts()
-	type snap struct{ saved, field string }
-	var snaps []snap
-	for i := range t.mod.Globals {
-		if !t.mod.Globals[i].Type.Mutable {
-			continue
-		}
-		idx := int(t.mod.NumImportedGlobals) + i
-		fld := t.fieldName(fmt.Sprintf("g%d", idx))
-		sav := fmt.Sprintf("savedG%d", idx)
-		snaps = append(snaps, snap{saved: sav, field: fld})
+	saved := func(idx uint32) ast.Expr { return newID(fmt.Sprintf("savedG%d", idx)) }
+	mutable := t.mutableGlobals()
+	for _, idx := range mutable {
 		stmts = append(stmts, &ast.AssignStmt{
 			Tok: token.DEFINE,
-			Lhs: []ast.Expr{newID(sav)},
-			Rhs: []ast.Expr{&ast.SelectorExpr{X: newID("m"), Sel: newID(fld)}},
+			Lhs: []ast.Expr{saved(idx)},
+			Rhs: []ast.Expr{t.globalRef(idx)},
 		})
 	}
 	recoverBody := &ast.BlockStmt{}
@@ -4001,11 +4020,11 @@ func (t *translator) buildSafeInvokeBody(callExpr ast.Expr, trap []ast.Stmt) []a
 			}},
 		})
 	}
-	for _, s := range snaps {
+	for _, idx := range mutable {
 		ifBody.List = append(ifBody.List, &ast.AssignStmt{
 			Tok: token.ASSIGN,
-			Lhs: []ast.Expr{&ast.SelectorExpr{X: newID("m"), Sel: newID(s.field)}},
-			Rhs: []ast.Expr{newID(s.saved)},
+			Lhs: []ast.Expr{t.globalRef(idx)},
+			Rhs: []ast.Expr{saved(idx)},
 		})
 	}
 	// Preserve the recovered value's error chain: a *WasiExitError from
