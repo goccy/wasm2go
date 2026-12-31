@@ -1457,8 +1457,10 @@ const (
 	// largeConstThreshold is that of an offset from a run-time address, and
 	// of any other constant. gc can know a run-time address (it is 20000000
 	// where `p == 20000000` holds) and adds the offset to it, so that no
-	// bound of the offset is one of the sum; with small offsets only, few
-	// sums reach 24 bits.
+	// bound of the offset is one of the sum. With small offsets only, few
+	// sums reach 24 bits, but those that do still fail: where
+	// `p == 16777000` holds, two f64 loads at p+4000 and p+4008 do not
+	// assemble.
 	largeConstThreshold uint64 = 4096
 )
 
