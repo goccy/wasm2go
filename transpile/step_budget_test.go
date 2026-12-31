@@ -216,22 +216,16 @@ func TestStepBudgetOffEmitsNothing(t *testing.T) {
 	}
 }
 
-// The options whose loops have no Go code to take steps are refused with
-// the budget.
+// Fused loops have no Go code to take steps: the option is refused with the
+// budget.
 func TestStepBudgetRefusesLoopsWithoutGoCode(t *testing.T) {
-	bin := testfixture.Wasm(t, "cg_step_budget.wasm")
-	for _, opts := range []transpile.Options{
-		{StepBudget: true, FuseLoops: true},
-		{StepBudget: true, DirectAsmFuncs: []string{"Fn1"}},
-	} {
-		m, err := transpile.Parse(bytes.NewReader(bin))
-		if err != nil {
-			t.Fatal(err)
-		}
-		opts.Package, opts.OutputImportPath = "pkg", "m64test/pkg"
-		if _, err := transpile.Translate(&bytes.Buffer{}, m, opts); err == nil {
-			t.Errorf("%+v: translated", opts)
-		}
+	m, err := transpile.Parse(bytes.NewReader(testfixture.Wasm(t, "cg_step_budget.wasm")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := transpile.Options{Package: "pkg", OutputImportPath: "m64test/pkg", StepBudget: true, FuseLoops: true}
+	if _, err := transpile.Translate(&bytes.Buffer{}, m, opts); err == nil {
+		t.Errorf("%+v: translated", opts)
 	}
 }
 

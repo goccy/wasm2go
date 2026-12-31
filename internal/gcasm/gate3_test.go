@@ -129,9 +129,8 @@ func TestGate3RealModule(t *testing.T) {
 				return nil, false, 0, "", false
 			}
 			// Cross-package FnN resolve to the same bare local symbol:
-			// the pipeline provides ABI0 tail-JMP trampolines (the
-			// asm backend's appendAsmCrossChunkTrampolines pattern),
-			// so the callee's stack contract is identical.
+			// the pipeline provides ABI0 tail-JMP trampolines, so the
+			// callee's stack contract is identical.
 			sig, found := sigs[cname]
 			if !found || !sig.ok {
 				if failReason == "" {

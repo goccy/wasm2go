@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/goccy/wasm2go/internal/simdfuse"
-	"github.com/goccy/wasm2go/internal/ssa"
 )
 
 func mustExpr(t *testing.T, src string) ast.Expr {
@@ -144,7 +143,6 @@ func TestCompactDeadNodesHoistsForwardOperands(t *testing.T) {
 		{Op: "v128_load32_zero", Args: []simdfuse.Arg{{Kind: simdfuse.ArgConst, Const: 64}, {Kind: simdfuse.ArgConst, Const: 0}}}, // dead
 		{Op: "v128_load16x4_u", Args: []simdfuse.Arg{{Kind: simdfuse.ArgConst, Const: 128}, {Kind: simdfuse.ArgConst, Const: 0}}},
 	}
-	fb.nodeVals = make([]*ssa.Value, len(fb.nodes))
 	roots := fb.compactDeadNodes([]int{1})
 	if len(fb.nodes) != 3 {
 		t.Fatalf("live nodes = %d, want 3 (dead load32_zero dropped): %+v", len(fb.nodes), fb.nodes)

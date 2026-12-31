@@ -77,7 +77,7 @@ type ssaEmitter struct {
 	simdCalls  map[*ast.CallExpr]simdCallMark
 	simdConsts map[*ast.CompositeLit]bool
 	// curFn is the function whose body is being emitted; the fusion
-	// pass keys direct-asm window retention off its name.
+	// pass names it in its diagnostics.
 	curFn *ssa.Func
 
 	// untypedInts (per function) lets the emitter write integer
@@ -99,11 +99,6 @@ type simdCallMark struct {
 	resV128 bool
 	mem     bool // OpSimdMemCall: touches linear memory (load/store/lane)
 	args    []bool
-	// val is the SSA value this call was emitted from. The fusion pass
-	// uses it to report each fused window's member/root values back to
-	// direct-asm retention, so the asm emitter can splice the same
-	// windows straight from the retained SSA (see recordFusedWindow).
-	val *ssa.Value
 }
 
 // newSSAEmitter constructs an emitter bound to a translator. nil t
@@ -985,7 +980,7 @@ func (em *ssaEmitter) narrowExcSlot(slot ast.Expr, t ssa.Type) ast.Expr {
 		return call("int64", slot)
 	case ssa.TypeF32:
 		if em.t != nil {
-			em.t.UsePackage("math")
+			em.t.use("math")
 		}
 		return &ast.CallExpr{
 			Fun:  &ast.SelectorExpr{X: newID("math"), Sel: newID("Float32frombits")},
@@ -993,7 +988,7 @@ func (em *ssaEmitter) narrowExcSlot(slot ast.Expr, t ssa.Type) ast.Expr {
 		}
 	case ssa.TypeF64:
 		if em.t != nil {
-			em.t.UsePackage("math")
+			em.t.use("math")
 		}
 		// The uint64 conversion is required, not cosmetic: OpCatchArg
 		// narrows the dispatch's int64-typed snapshot, and
@@ -1024,14 +1019,14 @@ func (em *ssaEmitter) widenToExcSlot(v *ssa.Value, expr ast.Expr) ast.Expr {
 		return u64(expr)
 	case ssa.TypeF32:
 		if em.t != nil {
-			em.t.UsePackage("math")
+			em.t.use("math")
 		}
 		return u64(&ast.CallExpr{Fun: newID("uint32"), Args: []ast.Expr{
 			&ast.CallExpr{Fun: &ast.SelectorExpr{X: newID("math"), Sel: newID("Float32bits")}, Args: []ast.Expr{expr}},
 		}})
 	case ssa.TypeF64:
 		if em.t != nil {
-			em.t.UsePackage("math")
+			em.t.use("math")
 		}
 		return &ast.CallExpr{Fun: &ast.SelectorExpr{X: newID("math"), Sel: newID("Float64bits")}, Args: []ast.Expr{expr}}
 	default: // i32 / bool: zero-extend the 32-bit value
@@ -1098,13 +1093,13 @@ func (em *ssaEmitter) emitOp(v *ssa.Value, emit func(*ssa.Value) (ast.Expr, erro
 	case ssa.OpConstF32:
 		f := math.Float32frombits(uint32(v.AuxInt))
 		if floatNeedsBitsEmission(float64(f)) && em.t != nil {
-			em.t.UsePackage("math")
+			em.t.use("math")
 		}
 		return goConstF32(f), nil
 	case ssa.OpConstF64:
 		f := math.Float64frombits(uint64(v.AuxInt))
 		if floatNeedsBitsEmission(f) && em.t != nil {
-			em.t.UsePackage("math")
+			em.t.use("math")
 		}
 		return goConstF64(f), nil
 	case ssa.OpCopy:
@@ -1606,7 +1601,7 @@ func (em *ssaEmitter) emitCallImport(v *ssa.Value, emit func(*ssa.Value) (ast.Ex
 	}
 	// AuxInt is the callee's function index, which counts the function
 	// imports only.
-	imp, ok := em.t.Module().FuncImport(uint32(v.AuxInt))
+	imp, ok := em.t.mod.FuncImport(uint32(v.AuxInt))
 	if !ok {
 		return nil, fmt.Errorf("ssa emit: CallImport v%d: function %d is not an imported function", v.ID, v.AuxInt)
 	}
@@ -1637,7 +1632,7 @@ func (em *ssaEmitter) emitCallIndirect(v *ssa.Value, emit func(*ssa.Value) (ast.
 		return nil, err
 	}
 	table, typeIdx := v.Indexes()
-	ft := em.t.Module().Types[typeIdx]
+	ft := em.t.mod.Types[typeIdx]
 	// Construct typed function type for the assertion.
 	fnType := em.t.funcSignatureUnnamed(ft, true)
 	asserted := &ast.TypeAssertExpr{X: em.tableElem(table, v.Args[0], tableIdx), Type: fnType}
@@ -1659,7 +1654,7 @@ func (em *ssaEmitter) useHelper(name string) {
 	if em.t == nil {
 		return
 	}
-	em.t.UseHelper(name)
+	em.t.useHelper(name)
 }
 
 // useImport registers a Go import package with the translator (if
@@ -1668,7 +1663,7 @@ func (em *ssaEmitter) useImport(pkg string) {
 	if em.t == nil {
 		return
 	}
-	em.t.UsePackage(pkg)
+	em.t.use(pkg)
 }
 
 // helperRef returns the AST expression naming the helper, qualified for
@@ -2147,7 +2142,7 @@ func (em *ssaEmitter) markSimdCall(call *ast.CallExpr, name string, v *ssa.Value
 	if em.simdCalls == nil {
 		em.simdCalls = map[*ast.CallExpr]simdCallMark{}
 	}
-	mark := simdCallMark{name: name, resV128: v.Type == ssa.TypeV128, mem: skip == 1, args: make([]bool, skip+len(v.Args)), val: v}
+	mark := simdCallMark{name: name, resV128: v.Type == ssa.TypeV128, mem: skip == 1, args: make([]bool, skip+len(v.Args))}
 	for i, a := range v.Args {
 		mark.args[skip+i] = a.Type == ssa.TypeV128
 	}
