@@ -133,8 +133,10 @@ func main() {
 	}
 }
 
-// writeOutput writes the result of a translation: code, unless it is empty
-// because there are several packages (multi), and the files of res.
+// writeOutput writes the result of a translation: code to the file out, or to
+// one in outDir, and the files of res beside it. The code of several packages
+// (multi) is all in res. Without out and outDir, code goes to standard output
+// and the files of res are left out.
 func writeOutput(out, outDir string, multi bool, code []byte, res transpile.Result) error {
 	dir, main := outDir, ""
 	switch {

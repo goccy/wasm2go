@@ -230,31 +230,36 @@ func TestTranslateToDirectory(t *testing.T) {
 // What cannot be written is an error, and an output has no companions without
 // its main file.
 func TestWriteOutputErrors(t *testing.T) {
-	res := transpile.Result{Files: map[string][]byte{"base/base.go": nil}}
 	for _, c := range []struct {
 		name        string
-		out, outDir string // in the directory of the test, which has a file "file"
+		out, outDir string // in the directory of the test, which has "file" and "dir"
 		multi       bool
+		companion   string
 	}{
-		{name: "a directory as the main file", out: "/"},
-		{name: "a file as the directory", outDir: "/file"},
-		{name: "a file as the directory of several packages", outDir: "/file", multi: true},
+		{name: "a directory as the main file", out: "/", companion: "x.go"},
+		{name: "a directory as another file", multi: true, companion: "dir"},
+		{name: "a file as the directory", outDir: "/file", companion: "x.go"},
+		{name: "a file as the directory of several packages", outDir: "/file", multi: true, companion: "base/base.go"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := t.TempDir()
-			if err := os.WriteFile(filepath.Join(dir, "file"), nil, 0644); err != nil {
+			if err := errors.Join(os.WriteFile(filepath.Join(dir, "file"), nil, 0644), os.Mkdir(filepath.Join(dir, "dir"), 0755)); err != nil {
 				t.Fatal(err)
 			}
 			if c.out != "" {
 				c.out = dir + c.out
 			}
-			if err := writeOutput(c.out, dir+c.outDir, c.multi, nil, res); err == nil {
+			if err := writeOutput(c.out, dir+c.outDir, c.multi, nil, transpile.Result{Files: map[string][]byte{c.companion: nil}}); err == nil {
 				t.Error("no error")
 			}
-			if left, err := os.ReadDir(dir); err != nil || len(left) != 1 {
+			if left, err := os.ReadDir(dir); err != nil || len(left) != 2 {
 				t.Errorf("the directory has %v, %v", left, err)
 			}
 		})
+	}
+	cmd := buildAndRun(t, "-i", arithWasm(t), "-o", t.TempDir(), "-import", "example.com/test/pkg")
+	if cmd.ProcessState.ExitCode() == 0 {
+		t.Error("the command does not fail")
 	}
 }
 
