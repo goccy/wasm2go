@@ -1,6 +1,7 @@
 package transpile_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/goccy/wasm2go/internal/testfixture"
@@ -103,6 +104,44 @@ trap ok trap ok 2 1 3 1
 ok ok ok ok trap trap trap trap ok
 6 1500000 1500001`
 	requireOfEachLayout(t, testfixture.Wasm(t, "cg_elements"), src, want)
+}
+
+// An active element segment that does not fit its table traps, also if it is
+// empty.
+func TestElementSegmentOutOfBounds(t *testing.T) {
+	const src = `package main
+
+import (
+	"fmt"
+
+	"m64test/pkg"
+)
+
+func main() {
+	defer func() { fmt.Print(recover()) }()
+	fmt.Print(pkg.F(pkg.New()), " ")
+}
+`
+	const trap = "wasm: table access out of bounds"
+	module := func(segments string) []byte {
+		return testfixture.WasmOf(t, `(module (table 10 funcref) (func $f (export "f") (result i32) (call_indirect (result i32) (i32.const 9)))
+  (func $one (result i32) (i32.const 1)) (func $two (result i32) (i32.const 2)) `+segments+")")
+	}
+	requireOfEachLayout(t, module(`(elem (i32.const 9) $one) (elem (i32.const -5) $two)`), src, trap)
+	for name, tc := range map[string]struct{ segments, want string }{
+		"fits":             {`(elem (i32.const 8) $two $one)`, "1 <nil>"},
+		"past the end":     {`(elem (i32.const 8) $one $one $one)`, trap},
+		"empty at the end": {`(elem (i32.const 9) $two) (elem (i32.const 10))`, "2 <nil>"},
+		"empty past it":    {`(elem (i32.const 11)) (elem (i32.const 9) $two)`, trap},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dir := buildMem64Bin(t, module(tc.segments), strings.ReplaceAll(src, "pkg.F(", "(*pkg.Module).F("), transpile.Options{PureOnly: true})
+			if got := runMem64(t, dir); got != tc.want {
+				t.Errorf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
 }
 
 // The child of a fork has the element segments that its parent has left.

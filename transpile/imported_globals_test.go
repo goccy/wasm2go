@@ -302,7 +302,7 @@ func TestElementsOf64BitTableAtImportedGlobal(t *testing.T) {
 	)
 	for bin, want := range map[string]string{
 		imports + in32: "",
-		imports + in64: "wasm2go: element segment 0: elements of a 64-bit table at the value of an imported global, or after such elements, are not supported",
+		imports + in64: "wasm2go: element segment 0: elements of a 64-bit table at the value of an imported global, past the end of the table, or after such elements, are not supported",
 	} {
 		got := ""
 		if _, err := transpile.Transpile(strings.NewReader(bin), &bytes.Buffer{}, transpile.Options{Package: "pkg", OutputImportPath: "x/pkg"}); err != nil {
