@@ -1,12 +1,9 @@
 package transpile_test
 
 import (
-	"io"
-	"strings"
 	"testing"
 
 	"github.com/goccy/wasm2go/internal/testfixture"
-	"github.com/goccy/wasm2go/transpile"
 )
 
 // A call goes through the table that it names, and an element segment fills
@@ -78,25 +75,4 @@ trap trap trap trap
 40
 -7`
 	requireOfEachLayout(t, testfixture.WasmOf(t, wat), src, want)
-}
-
-// A table that the module does not define is refused.
-func TestTableThatIsNotDefined(t *testing.T) {
-	for name, c := range map[string]struct{ wat, want string }{
-		"call": {`(module (import "m" "t" (table 1 funcref)) (table $u 1 funcref)
-  (func (export "f") (call_indirect 0 (i32.const 0))))`, "call_indirect: table 0 is imported"},
-		"segment": {`(module (import "m" "t" (table 1 funcref)) (table $u 1 funcref) (func $g) (elem (i32.const 0) $g))`,
-			"element[0]: table 0 is imported"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			m, err := transpile.Parse(strings.NewReader(string(testfixture.WasmOf(t, c.wat))))
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, err = transpile.Translate(io.Discard, m, transpile.Options{Package: "pkg", OutputImportPath: "x/pkg"})
-			if err == nil || !strings.Contains(err.Error(), c.want) {
-				t.Errorf("got %v, want %q", err, c.want)
-			}
-		})
-	}
 }

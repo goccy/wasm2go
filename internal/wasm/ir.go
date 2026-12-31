@@ -111,6 +111,10 @@ type Limits struct {
 type TableType struct {
 	ElemType ValType
 	Limits   Limits
+	// Shared is set by the translator, for a table that others than the
+	// instance have as well: they can change it. It is no part of the binary,
+	// unlike Limits.Shared.
+	Shared bool
 }
 
 // TableSpace returns the module's table index space: the imported tables, then
@@ -350,6 +354,12 @@ func (m *Module) GlobalImport(idx uint32) (imp Import, ok bool) {
 	return m.importAt(ImportGlobal, idx)
 }
 
+// TableImport returns the import of the table at the given table index; ok is
+// false when the index is not an imported table's.
+func (m *Module) TableImport(idx uint32) (imp Import, ok bool) {
+	return m.importAt(ImportTable, idx)
+}
+
 // importAt returns the import that has idx imports of its kind before it.
 func (m *Module) importAt(kind ImportKind, idx uint32) (imp Import, ok bool) {
 	for _, imp := range m.Imports {
@@ -371,16 +381,4 @@ func (m *Module) FuncTypeOf(idx uint32) FuncType {
 		return m.Types[imp.TypeIdx]
 	}
 	return m.Types[m.Functions[idx-m.NumImportedFuncs].TypeIdx]
-}
-
-// UsableTable returns an error if code cannot use the table at the given table
-// index: if the module does not have it, or imports it.
-func (m *Module) UsableTable(idx uint32) error {
-	if idx < m.NumImportedTables {
-		return fmt.Errorf("table %d is imported, which is not supported", idx)
-	}
-	if idx-m.NumImportedTables >= uint32(len(m.Tables)) {
-		return fmt.Errorf("the module has no table %d", idx)
-	}
-	return nil
 }

@@ -24,7 +24,7 @@ runtime) is derived from the input.
 
 | Flag | Description |
 |---|---|
-| `-entry-exports` | Comma-separated exports that are dead-code-elimination roots; `NONE` for none. Also limits the per-export wrappers, and gives a named exported global an accessor. |
+| `-entry-exports` | Comma-separated exports that are dead-code-elimination roots; `NONE` for none. Also limits the per-export wrappers, and gives a named exported global or table an accessor. |
 | `-bulk-export-prefix` | Emit exports matching `<prefix><svc>_<mt>` as standalone `Inv_<svc>_<mt>` functions, so the linker drops unused ones. |
 | `-keep-dead-funcs` | Disable dead-code elimination. |
 
@@ -54,10 +54,10 @@ runtime) is derived from the input.
 
 The constructors take, for each module that the wasm imports from, the host's
 implementation of an interface named after it (`EnvImports` for `env`). It has
-a method for each function, and for each global that the module uses. The
-constructor calls the method of a global once: it returns the value of a
-constant, and the address of a variable, which the host and other instances can
-read and write as well.
+a method for each function, and for each global and table that the module uses
+(see [Shared tables](#shared-tables)). The constructor calls the method of a
+global once: it returns the value of a constant, and the address of a variable,
+which the host and other instances can read and write as well.
 
 ```go
 type EnvImports interface {
@@ -79,9 +79,7 @@ and the active ones after it, into the memory, also `NewWithMemory`;
 `NewFromSnapshot` has them in its memory. `InstallDataSegments` leaves them out.
 
 A module that starts threads cannot import a variable. The initial value of a
-global or of an element cannot be a reference of an imported global. The
-elements of a 64-bit table cannot take their offsets from an imported global,
-nor follow elements that do.
+global or of an element cannot be a reference of an imported global.
 
 ## Function references
 
@@ -108,6 +106,46 @@ assembly.
 
 A typed reference, such as `(ref null $type)`, cannot be a parameter or a
 result of an import or an export, nor the value of an imported global.
+
+## Shared tables
+
+A table that an instance has together with the host, or with other instances,
+is a pointer to a struct: its elements, and how many it can have. The type is
+the same for every translated module. Every constructor asks the host for an
+imported table, by a method of the interface, and an exported one that
+`-entry-exports` names has an accessor. So an instance can have the table of
+another one:
+
+```go
+type table = struct {
+	Elems []any
+	Max   uint32
+}
+
+type env struct{ table *table }
+
+func (e env) Table(m *b.Module) *table { return e.table } // (import "env" "table" (table 1 funcref))
+
+ma := a.New()                       // translated with -entry-exports table,...
+mb := b.New(env{table: ma.Table()}) // (export "table" (table $table))
+```
+
+An element is an `any`: nil for the null reference, a value of the host in a
+table of `externref`, and in one of `funcref` a function as above, of any
+instance or of the host. What one side changes, the others see, `table.grow`
+included. Only one goroutine at a time may use the instances that have a table
+together, unless none of them changes it.
+
+A constructor panics if the host's table has fewer elements than the module
+declares, or can have more. It cannot tell that a table has another type of
+elements or of indexes. `table.grow` fails if the table would have more than
+`Max` elements, which the host sets for a table that it makes. A constructor
+also puts the active element segments of the module into the table, as does
+`NewFromSnapshot`. Threads and forks get tables of their own, copies in which
+the functions of the instance are those of the new one.
+
+A module that starts threads cannot import a table. One with active elements
+in an imported table cannot fork.
 
 ## Diagnostics
 

@@ -68,6 +68,12 @@ func (t *translator) findFuncrefs() error {
 			cross(typ, nil)
 		}
 	}
+	for _, tab := range t.mod.TableSpace() {
+		if tab.Shared {
+			typ := []wasm.ValType{tab.ElemType}
+			cross(typ, typ)
+		}
+	}
 
 	if slices.ContainsFunc(t.mod.Imports, func(imp wasm.Import) bool {
 		if imp.Kind != wasm.ImportFunc {
@@ -122,14 +128,14 @@ func (t *translator) findFuncrefs() error {
 func (t *translator) callsOthers() bool { return t.funcrefsEnter && lower.ChangesTables(t.mod) }
 
 // callee returns the expression of the function that a call of type typeIdx
-// makes through elem, an element of a table. It panics if elem is no function
-// of that type.
-func (t *translator) callee(elem ast.Expr, typeIdx uint32) ast.Expr {
+// makes through elem, an element of the table at the given table index. It
+// panics if elem is no function of that type.
+func (t *translator) callee(table uint32, elem ast.Expr, typeIdx uint32) ast.Expr {
 	typ := t.funcSignatureUnnamed(t.mod.Types[typeIdx], true)
 	if !t.callsOthers() {
 		return &ast.TypeAssertExpr{X: elem, Type: typ}
 	}
-	return &ast.CallExpr{Fun: &ast.IndexExpr{X: t.refFunc("callee"), Index: typ}, Args: []ast.Expr{elem}}
+	return &ast.CallExpr{Fun: &ast.IndexExpr{X: t.refFunc("callee"), Index: typ}, Args: []ast.Expr{t.fromTable(table, elem)}}
 }
 
 // leave returns the expression of e, a value of type typ, as others than the
@@ -220,7 +226,15 @@ func foreignFunc(v any) any {
 	}
 	return v
 }
-`, t.fieldName("funcRef"), t.fieldName("enterRef"), t.fieldName("leaveRef"), t.fieldName("callee"))
+
+// %[5]s is tableCopy with each element converted for m.
+func %[5]s(m *Module, convert func(*Module, any) any, dst []any, d uint32, src []any, s, n uint32) {
+	%[6]s(dst, d, src, s, n)
+	for i, v := range dst[d:][:n] {
+		dst[d:][i] = convert(m, v)
+	}
+}
+`, t.fieldName("funcRef"), t.fieldName("enterRef"), t.fieldName("leaveRef"), t.fieldName("callee"), t.fieldName("copyRefs"), t.fieldName("tableCopy"))
 	f, err := parser.ParseFile(t.fset, "refs.go", src, parser.SkipObjectResolution)
 	if err != nil {
 		return nil, fmt.Errorf("wasm2go: emitting the functions for references: %w", err)
@@ -262,6 +276,9 @@ func foreignFunc(v any) any {
 	// convertIn puts `switch f := v.(type) { cases }` before the last statement
 	// of fn.
 	convertIn := func(fn ast.Decl, cases []ast.Stmt) {
+		if len(cases) == 0 { // Go refuses an f that no case uses
+			return
+		}
 		body := fn.(*ast.FuncDecl).Body
 		body.List = slices.Insert(body.List, len(body.List)-1, ast.Stmt(&ast.TypeSwitchStmt{
 			Assign: &ast.AssignStmt{Tok: token.DEFINE, Lhs: []ast.Expr{newID("f")}, Rhs: []ast.Expr{&ast.TypeAssertExpr{X: newID("v")}}},
@@ -273,6 +290,9 @@ func foreignFunc(v any) any {
 		return f.Decls[:4], nil
 	}
 	convertIn(f.Decls[5], foreign)
+	if !t.sharesFuncTable() {
+		return f.Decls[:6], nil
+	}
 	return f.Decls, nil
 }
 

@@ -61,7 +61,8 @@ func main() {
 // requireOfEachLayout requires the output want of the program src with the
 // module bin, translated to Go and to assembly, into one package and into
 // several. src calls the functions of the module as those of several packages.
-func requireOfEachLayout(t *testing.T, bin []byte, src, want string) {
+// If there are entryExports, only these exports have functions.
+func requireOfEachLayout(t *testing.T, bin []byte, src, want string, entryExports ...string) {
 	t.Helper()
 	// The exports are methods of the module in the single-package output.
 	single := strings.NewReplacer("\t\"m64test/pkg/base\"\n", "", "base.Module", "pkg.Module",
@@ -81,6 +82,7 @@ func requireOfEachLayout(t *testing.T, bin []byte, src, want string) {
 		{name: "multi/asm", src: src, packageBytes: 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			c.opts.EntryExports = entryExports
 			dir := buildWithPackageBytes(c.packageBytes, func() string {
 				return buildMem64Bin(t, bin, c.src, c.opts)
 			})
