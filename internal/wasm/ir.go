@@ -1,5 +1,7 @@
 package wasm
 
+import "fmt"
+
 // ValType is a wasm value type.
 type ValType byte
 
@@ -157,6 +159,7 @@ type Global struct {
 // terminating 0x0b. Codegen decodes on demand.
 type Function struct {
 	TypeIdx uint32
+	Offset  uint32 // where Body begins in the contents of the code section
 	Body    []byte
 }
 
@@ -197,6 +200,10 @@ type Module struct {
 	Datas     []DataSegment
 	Tags      []Tag // defined tags (section 13); tag index space is imported tags then these
 
+	// DWARF has the contents of the module's DWARF sections, by name. It is
+	// nil unless ParseDWARF read the module.
+	DWARF map[string][]byte
+
 	// Convenience: number of imported funcs (= count of Imports with Kind==ImportFunc).
 	// Function index space is [imported funcs ...] then Functions[i].
 	NumImportedFuncs   uint32
@@ -234,4 +241,16 @@ func (m *Module) FuncTypeOf(idx uint32) FuncType {
 		return m.Types[imp.TypeIdx]
 	}
 	return m.Types[m.Functions[idx-m.NumImportedFuncs].TypeIdx]
+}
+
+// UsableTable returns an error if code cannot use the table at the given table
+// index: if the module does not have it, or imports it.
+func (m *Module) UsableTable(idx uint32) error {
+	if idx < m.NumImportedTables {
+		return fmt.Errorf("table %d is imported, which is not supported", idx)
+	}
+	if idx-m.NumImportedTables >= uint32(len(m.Tables)) {
+		return fmt.Errorf("the module has no table %d", idx)
+	}
+	return nil
 }

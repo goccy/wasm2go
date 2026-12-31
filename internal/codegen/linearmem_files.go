@@ -9,15 +9,24 @@ import (
 )
 
 // The linear-memory allocation runtime ships as whole files, like the SIMD
-// set: the guarded reservation needs syscall.Mmap and syscall.Mprotect, which
-// the syscall package provides together only on linux and darwin, so the
-// implementation is split by build tag rather than name-filtered out of
-// helpers.go. Its functions keep their lowercase names in both layouts — only
-// the helpers.go helpers that call them (initLinearMemory, memoryGrow) are
-// referenced across packages.
+// set: the guarded reservation needs system calls that the syscall package
+// has only on linux and darwin (Mmap with Mprotect) and on windows
+// (VirtualAlloc, through its DLL), so the implementation is split by build
+// tag rather than name-filtered out of helpers.go. Its functions keep their
+// lowercase names in both layouts — only the helpers.go helpers that call
+// them (initLinearMemory, memoryGrow) are referenced across packages.
 
 //go:embed helpers/linearmem_guard.go
 var linearMemGuardSrc string
+
+//go:embed helpers/linearmem_posix.go
+var linearMemPosixSrc string
+
+//go:embed helpers/linearmem_windows.go
+var linearMemWindowsSrc string
+
+//go:embed helpers/linearmem_heap.go
+var linearMemHeapSrc string
 
 //go:embed helpers/linearmem_norace.go
 var linearMemNoRaceSrc string
@@ -43,12 +52,15 @@ func (t *translator) appendLinearMemoryFiles(files map[string][]byte) error {
 		dir, pkg = "base/", "base"
 	}
 	for name, src := range map[string]string{
-		"linearmem_guard.go":  linearMemGuardSrc,
-		"linearmem_norace.go": linearMemNoRaceSrc,
-		"linearmem_race.go":   linearMemRaceSrc,
-		"linearmem_mmap.go":   linearMemMmapSrc,
-		"linearmem_other.go":  linearMemOtherSrc,
-		"linearmem_limit.go":  t.linearMemoryLimitFile(pkg),
+		"linearmem_guard.go":   linearMemGuardSrc,
+		"linearmem_posix.go":   linearMemPosixSrc,
+		"linearmem_windows.go": linearMemWindowsSrc,
+		"linearmem_norace.go":  linearMemNoRaceSrc,
+		"linearmem_race.go":    linearMemRaceSrc,
+		"linearmem_heap.go":    linearMemHeapSrc,
+		"linearmem_mmap.go":    linearMemMmapSrc,
+		"linearmem_other.go":   linearMemOtherSrc,
+		"linearmem_limit.go":   t.linearMemoryLimitFile(pkg),
 	} {
 		content, err := runtimeSource([]byte(strings.Replace(src, "package helpers", "package "+pkg, 1)))
 		if err != nil {

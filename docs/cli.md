@@ -41,6 +41,7 @@ runtime) is derived from the input.
 | Flag | Description |
 |---|---|
 | `-pure` | Emit Go bodies only: no assembly, no architecture build constraints. |
+| `-dwarf-lines` | Place the generated code on the lines of the source the wasm was compiled from, so that panics, profiles and debuggers show those. The module must have DWARF line numbers. Implies `-pure`, and SIMD and memory64 code is slower than with that alone. See [Source lines](#source-lines). |
 | `-outline` | Outline loops of at least this many SSA values into their own functions (0 disables). |
 | `-simd-unroll` | Unroll eligible SIMD loops by this factor (2..8; 0 disables). |
 | `-fuse-loops` | Fuse countdown loops around fused SIMD regions into single assembly splices. On amd64, such a loop of a memory64 module that would leave memory traps before its first iteration, so the stores of its earlier iterations are not done. |
@@ -56,3 +57,40 @@ runtime) is derived from the input.
 |---|---|
 | `-promotion-report` | Write the memory-promotion report (JSON) to this path. |
 | `-fuse-debug` | Print SIMD fusion diagnostics to stderr. |
+
+## Source lines
+
+With `-dwarf-lines`, a line directive before each statement names the place in
+the source that its instruction was compiled from:
+
+```
+panic: wasm: integer divide by zero
+
+goroutine 1 [running]:
+...
+example.com/proj/mymodule.fn1(0x1f5bf76501e0?, 0xf771e0a0?)
+	/src/divide.c:9 +0x2e
+```
+
+The module needs DWARF line numbers: compile it with `-g`, and leave the debug
+information in (`wasm-opt` drops it unless it is given `-g` too). The files
+are named as the DWARF names them; `-ffile-prefix-map` of the C compiler
+changes that. A statement that computes several instructions is on the line of
+the last one. One that belongs to no instruction, or to one that the C compiler
+gave no line, may be on its own line of the generated file. From the first
+directive of a file on, that file is named by its import path, as with
+`go build -trimpath` (`example.com/proj/mymodule/mymodule_pure.go`): the Go
+compiler adds no directory to a name in a directive. A function that the C
+compiler or wasm2go inlined has no frame of its own in a trace, only its
+lines.
+
+The directives make the generated source larger. The code compiled from it is
+that of `-pure`, except that the translator does not merge memory accesses, nor
+test several at once, nor merge the SIMD instructions of several statements,
+since a statement has one line only. So SIMD code and memory64 loops are
+slower, and `-simd-unroll`, `-fuse-loops` and `-f16-table` have no effect.
+
+The Go compiler may still make one access of several to neighbouring
+addresses, leave out a store that a later one hides or a load whose value is
+not used, and load a value only where it is used. The trap of such an access
+can then be missing, or be on the line of another instruction.

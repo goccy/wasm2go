@@ -19,12 +19,13 @@ import (
 // bijection onto names that nothing else in fd spells, so every
 // identifier keeps the object it denotes, and gc compiles the same
 // instructions (only the frame offsets of spilled variables can move: gc
-// orders stack slots of one size by name). The result depends only on fd.
-func shortenNames(fd *ast.FuncDecl) {
+// orders stack slots of one size by name). The result depends only on fd and
+// on reserved, names that no local may get.
+func shortenNames(fd *ast.FuncDecl, reserved ...string) {
 	if fd.Body == nil {
 		return
 	}
-	renameLocals(fd)
+	renameLocals(fd, reserved)
 	renameLabels(fd)
 }
 
@@ -39,7 +40,7 @@ func shortenNames(fd *ast.FuncDecl) {
 // struct field instead of the variable. Local types keep their names: an
 // embedded field is named after its type, and a selector of that field
 // would not follow the renaming.
-func renameLocals(fd *ast.FuncDecl) {
+func renameLocals(fd *ast.FuncDecl, reserved []string) {
 	var order []string // in order of declaration
 	top := map[string]bool{}
 	topIDs := map[*ast.Ident]bool{} // the identifiers of those declarations
@@ -130,6 +131,9 @@ func renameLocals(fd *ast.FuncDecl) {
 	}
 	// Every name fd spells, except those being renamed, is taken.
 	taken := map[string]bool{}
+	for _, n := range reserved {
+		taken[n] = true
+	}
 	ast.Inspect(fd, func(n ast.Node) bool {
 		if id, ok := n.(*ast.Ident); ok && (!top[id.Name] || excluded[id.Name]) {
 			taken[id.Name] = true

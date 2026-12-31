@@ -1,11 +1,8 @@
-//go:build (linux || darwin) && race
+//go:build (linux || darwin || windows) && race
 
 package helpers
 
-import (
-	"syscall"
-	"unsafe"
-)
+import "unsafe"
 
 // Under the race detector the Go heap lives in [raceHeapStart,
 // raceHeapEnd): the runtime places it there for the detector
@@ -20,28 +17,27 @@ const (
 	raceHeapEnd   = 0x00e000000000
 )
 
-// mapAddressSpace is syscall.Mmap of length bytes from offset 0 of fd,
-// outside the race detector's heap window. The kernel chooses the
-// address, and there is no portable way to ask it for another one, so a
-// mapping that falls into the window is kept until one falls outside and
-// then unmapped: the mappings kept are disjoint and each holds part of the
-// window, so the window's free space runs out after at most its size over
-// length of them. They stand in the heap's way for the few system calls
-// that takes.
-func mapAddressSpace(fd, length, prot, flags int) ([]byte, error) {
+// placedMapping makes a mapping with mmap outside the race detector's heap
+// window. The host chooses the address, and there is no portable way to ask
+// it for another one, so a mapping that falls into the window is kept until
+// one falls outside and then unmapped: the mappings kept are disjoint and
+// each holds part of the window, so the window's free space runs out after at
+// most its size over the mapping's of them. They stand in the heap's way for
+// the few system calls that takes.
+func placedMapping(mmap func() ([]byte, error)) ([]byte, error) {
 	var kept [][]byte
 	defer func() {
 		for _, mem := range kept {
-			_ = syscall.Munmap(mem)
+			_ = unmapPages(mem)
 		}
 	}()
 	for {
-		mem, err := syscall.Mmap(fd, 0, length, prot, flags)
+		mem, err := mmap()
 		if err != nil {
 			return nil, err
 		}
 		start := uintptr(unsafe.Pointer(unsafe.SliceData(mem)))
-		if start >= raceHeapEnd || start+uintptr(length) <= raceHeapStart {
+		if start >= raceHeapEnd || start+uintptr(len(mem)) <= raceHeapStart {
 			return mem, nil
 		}
 		kept = append(kept, mem)

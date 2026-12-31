@@ -21,8 +21,8 @@ code instead, in three layers.
 0                 memory.size                    limit        limit + 4 GiB + 64 KiB
 ```
 
-- **Where**: 64-bit Linux and macOS. Each linear memory sits at the
-  start of a reservation of its limit plus a 4 GiB + 64 KiB guard.
+- **Where**: 64-bit Linux, macOS and Windows. Each linear memory sits at
+  the start of a reservation of its limit plus a 4 GiB + 64 KiB guard.
 - **wasm32**: the limit is 4 GiB. A base plus a u32 address plus a u32
   offset cannot leave the reservation, so accesses carry **no check**.
 - **memory64**: the limit is the declared maximum, else `-memory64-max`,
@@ -36,11 +36,11 @@ code instead, in three layers.
 - **`memory.grow`** commits pages in place. The memory never moves and
   never grows past the limit.
 
-Other hosts (32-bit, Windows, other Unix) have no reservation: linear
-memory lives on the Go heap, memory64 accesses are compared with
-`memory.size` exactly, and nothing else confines an out-of-bounds
-access to the instance's memory. Run untrusted guests on 64-bit Linux
-or macOS.
+Other hosts (32-bit, other Unix) have no reservation: linear memory
+lives on the Go heap, memory64 accesses are compared with `memory.size`
+exactly, and nothing else confines an out-of-bounds access to the
+instance's memory. Run untrusted guests on 64-bit Linux, macOS or
+Windows.
 
 ## Host access
 

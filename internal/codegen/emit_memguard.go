@@ -11,7 +11,7 @@ import (
 // Memory64 bounds checks
 //
 // Where linear memory is a guarded reservation (guardedLinearMemory: 64-bit
-// linux and darwin), every linear memory lives at the head of a reservation
+// linux, darwin and windows), every linear memory lives at the head of one
 // as long as its limit plus linearMemoryGuardBytes, and only the pages of
 // the memory are accessible (see helpers/linearmem_guard.go). The limit is
 // a constant of the translation (linearMemoryLimit): 4 GiB for wasm32, the
@@ -72,8 +72,8 @@ import (
 // the same checks. The assembly bundle of amd64 and arm64 is compiled once,
 // for linux, so it carries the reserved form, and a memory64 module's is
 // built only where memory is a reservation: an amd64 or arm64 host without
-// one (windows, the BSDs) builds the Go bodies, which take the exact form
-// there (see internal/asmhost).
+// one (the BSDs) builds the Go bodies, which take the exact form there (see
+// internal/asmhost).
 //
 // No check branches to a block that the function's other checks share: gc
 // places the phis of a large function without pruning dead ones, and such

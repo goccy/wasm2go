@@ -180,10 +180,12 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 				Path: &ast.BasicLit{Kind: token.STRING, Value: strconv.Quote(fmt.Sprintf("%s/p%d", t.opts.OutputImportPath, chunkIdx-1))},
 			})
 		}
+		// Kept only where it is used (renderFile).
+		imports = append(imports, bodyUnsafeImport())
 		pkgFile.Decls = append(pkgFile.Decls, &ast.GenDecl{
 			Tok:   token.IMPORT,
 			Specs: importsAsSpecs(imports),
-		})
+		}, bodyNameDecls())
 		// Package-level constant table — see translate.go's
 		// useLargeConst comment for why large memory offsets are
 		// routed through a runtime-loaded table instead of inline
@@ -352,7 +354,7 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 		return Result{}, err
 	}
 	t.appendDirectAsmLayoutFile(files)
-	res := Result{Files: files, Sidecars: sidecars, FusedSimd: t.FusedTrees(), FusedLoops: t.FusedLoops(), Outlined: t.outlinedByChunk, OutlinedSigs: t.outlinedSigs, GoBodies: t.goBodies, DirectAsmSSA: t.directAsmSSA}
+	res := Result{Files: files, Sidecars: sidecars, FusedSimd: t.FusedTrees(), FusedLoops: t.FusedLoops(), Outlined: t.outlinedByChunk, OutlinedSigs: t.outlinedSigs, GoBodies: t.goBodies, Lines: t.lines, DirectAsmSSA: t.directAsmSSA}
 	if len(t.directAsmSSA) > 0 {
 		res.DirectAsmGlobals = t.moduleGlobalOffsets()
 		res.DirectAsmExc = t.moduleExcOffsets()

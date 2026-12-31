@@ -298,17 +298,10 @@ func (se *structEmitter) region(b, stop *ssa.Block) ([]ast.Stmt, bool) {
 			}
 			out = append(out, se.em.stepsStore()...)
 			out = append(out, rs)
+			se.em.markStmts(endValue(se.f, b), rs)
 			b = nil
 		case ssa.BlockUnreachable:
-			// Out-of-line trap helper, matching the multi-block
-			// emitter: keeps the cold panic constructor out of hot
-			// function bodies.
-			out = append(out, &ast.ExprStmt{X: &ast.CallExpr{
-				Fun: se.em.helperRef("wasm_trap_unreachable"),
-			}})
-			// The helper never returns, but Go's termination analysis
-			// only trusts panic/for{} — keep the function well-formed.
-			out = append(out, &ast.ForStmt{Body: &ast.BlockStmt{}})
+			out = append(out, se.em.trapStmts(b)...)
 			b = nil
 		case ssa.BlockThrow:
 			ts, err := se.em.throwStmt(b, se.emitExpr)
@@ -351,11 +344,13 @@ func (se *structEmitter) region(b, stop *ssa.Block) ([]ast.Stmt, bool) {
 			if !ok {
 				return nil, false
 			}
-			out = append(out, &ast.IfStmt{
+			branch := &ast.IfStmt{
 				Cond: cond,
 				Body: &ast.BlockStmt{List: thenStmts},
 				Else: &ast.BlockStmt{List: elseStmts},
-			})
+			}
+			out = append(out, branch)
+			se.em.markStmts(b.Control, branch)
 			// Continue past the join. The join may itself be a
 			// continue/break target of an enclosing loop.
 			if join == nil {
@@ -402,7 +397,9 @@ func (se *structEmitter) region(b, stop *ssa.Block) ([]ast.Stmt, bool) {
 				swBody.List = append(swBody.List, &ast.CaseClause{List: caseExprs, Body: arm})
 			}
 			se.switchDepth--
-			out = append(out, &ast.SwitchStmt{Tag: sel, Body: swBody})
+			branch := &ast.SwitchStmt{Tag: sel, Body: swBody}
+			out = append(out, branch)
+			se.em.markStmts(b.Control, branch)
 			if join == nil {
 				b = nil
 			} else if js, ok := se.jump(join); ok {
@@ -554,54 +551,15 @@ func (se *structEmitter) phiCopies(pred, succ *ssa.Block, predIdx int) ([]ast.St
 	return tmp.List, true
 }
 
-// blockValues emits a block's value-computation statements: hoisted
-// assignments and side-effecting statements, skipping phis (assigned
-// on edges) and the Ret-tail return markers.
+// blockValues returns the statements of a block up to those of its end.
 func (se *structEmitter) blockValues(blk *ssa.Block) ([]ast.Stmt, error) {
 	var out []ast.Stmt
 	if mask, ok := se.em.spinHeaders[blk.ID]; ok {
 		out = append(out, se.em.spinGuardStmts(mask)...)
 	}
-	out = append(out, se.em.stepsAtBlock(blk.ID)...)
-	valuesEnd := len(blk.Values)
-	if blk.Kind == ssa.BlockRet {
-		valuesEnd -= len(se.f.Sig.Results)
-		if valuesEnd < 0 {
-			valuesEnd = 0
-		}
-	}
-	for i := 0; i < valuesEnd; i++ {
-		v := blk.Values[i]
-		if v.Op == ssa.OpPhi || v.Op == ssa.OpSelect { // assigned on the edges, and with its tuple
-			continue
-		}
-		if pre, err := se.em.valuePrelude(v, se.emitExpr); err != nil {
-			return nil, err
-		} else if len(pre) > 0 {
-			out = append(out, pre...)
-		}
-		out = append(out, se.em.stepsBeforeCall(v)...)
-		if se.hoist[v.ID] {
-			rhs, err := se.em.emitOp(v, se.emitExpr)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, &ast.AssignStmt{
-				Tok: token.ASSIGN,
-				Lhs: []ast.Expr{newID(varNameForValue(v))},
-				Rhs: []ast.Expr{se.em.untypedInt(v, rhs)},
-			})
-		} else if v.HasSideEffect() {
-			stmt, err := se.em.emitSideEffectStmt(v, se.emitExpr)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, stmt)
-		}
-		out = se.em.maybeMemBaseRefresh(out, v)
-		out = se.em.stepsAfterCall(out, v)
-	}
-	return out, nil
+	out = append(out, se.em.stepsAtBlock(blk)...)
+	vals, err := se.em.blockValueStmts(se.f, blk, se.hoist, se.emitExpr)
+	return append(out, vals...), err
 }
 
 // retStmt builds the return statement for a BlockRet.

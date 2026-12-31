@@ -40,6 +40,7 @@ func main() {
 	memory64InstanceLimit := flag.Bool("memory64-instance-limit", false, "give each instance of a memory64 module a limit of its own (NewWithWASIReserve's reserveBytes, or the length of the memory handed in), with which its accesses are compared, and reserve only that much address space plus the guard")
 	memory64Max := flag.Uint64("memory64-max", 0, "the most bytes a memory64 linear memory that declares no maximum may grow to (0: 4 GiB); its accesses are compared with this limit")
 	pureOnly := flag.Bool("pure", false, "emit the pure-Go backend only (no asm bundle, no arch build tags); the ABIInternal reference for benchmarking")
+	dwarfLines := flag.Bool("dwarf-lines", false, "place the generated code on the lines of the source the wasm was compiled from, which its DWARF has (implies -pure)")
 	outlineMin := flag.Int("outline", 0, "outline large loops into their own functions; the value is the minimum loop body size in SSA values (0 disables)")
 	simdUnroll := flag.Int("simd-unroll", 0, "unroll eligible SIMD loops by this factor (2..8; 0 disables)")
 	fuseLoops := flag.Bool("fuse-loops", false, "fuse whole countdown loops around fused SIMD regions into single asm splices")
@@ -68,7 +69,11 @@ func main() {
 		r = bufio.NewReader(f)
 	}
 
-	mod, err := wasm.Parse(r)
+	parse := wasm.Parse
+	if *dwarfLines {
+		parse = wasm.ParseDWARF
+	}
+	mod, err := parse(r)
 	if err != nil {
 		fail("parse: %v", err)
 	}
@@ -103,6 +108,7 @@ func main() {
 		Memory64InstanceLimit: *memory64InstanceLimit,
 		PromotionReportPath:   *promotionReport,
 		PureOnly:              *pureOnly,
+		DWARFLines:            *dwarfLines,
 		OutlineMinValues:      *outlineMin,
 		SIMDUnroll:            *simdUnroll,
 		FuseLoops:             *fuseLoops,

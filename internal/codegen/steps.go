@@ -197,15 +197,18 @@ func (em *ssaEmitter) stepsPrologue() []ast.Stmt {
 	if em.stepsCalls {
 		out = append(out, em.stepsTest())
 	}
+	em.markOffset(em.curFn.Entry.Offset, out...)
 	return out
 }
 
-// stepsAtBlock takes a step at the start of a step block.
-func (em *ssaEmitter) stepsAtBlock(id ssa.BlockID) []ast.Stmt {
-	if !em.stepsOn || !em.stepBlocks[id] {
+// stepsAtBlock takes a step at the start of blk if it is a step block.
+func (em *ssaEmitter) stepsAtBlock(blk *ssa.Block) []ast.Stmt {
+	if !em.stepsOn || !em.stepBlocks[blk.ID] {
 		return nil
 	}
-	return []ast.Stmt{&ast.IncDecStmt{X: newID(stepsLocal), Tok: token.DEC}, em.stepsTest()}
+	stmts := []ast.Stmt{&ast.IncDecStmt{X: newID(stepsLocal), Tok: token.DEC}, em.stepsTest()}
+	em.markOffset(blk.Offset, stmts...)
+	return stmts
 }
 
 // stepsBeforeCall takes the call's step and stores the count where the

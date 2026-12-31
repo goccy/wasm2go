@@ -204,6 +204,27 @@ func TestCSE_MergesDuplicates(t *testing.T) {
 	}
 }
 
+// Two reads of the memory's size are one, unless it may grow between them.
+func TestCSE_MemorySize(t *testing.T) {
+	bld := ssa.NewFuncBuilder("csememsize", ssa.FuncSig{Results: []ssa.Type{ssa.TypeI32}})
+	entry := bld.NewBlock(ssa.BlockPlain)
+	bld.SetEntry(entry)
+	bld.SetCurrent(entry)
+	size := func() *ssa.Value { return bld.NewValue(ssa.OpMemSize, ssa.TypeI32) }
+	a, b := size(), size()
+	bld.NewValue(ssa.OpMemGrow, ssa.TypeI32, a)
+	c, d := size(), size()
+	x := bld.NewValue(ssa.OpAdd32, ssa.TypeI32, a, b)
+	y := bld.NewValue(ssa.OpAdd32, ssa.TypeI32, c, d)
+	bld.FinishRet(bld.NewValue(ssa.OpAdd32, ssa.TypeI32, x, y))
+
+	CSE(bld.Func())
+	if x.Args[0] != a || x.Args[1] != a || y.Args[0] != c || y.Args[1] != c {
+		t.Errorf("got the sizes v%d, v%d and v%d, v%d, want v%d twice and v%d twice",
+			x.Args[0].ID, x.Args[1].ID, y.Args[0].ID, y.Args[1].ID, a.ID, c.ID)
+	}
+}
+
 // TestCSE_KeepsDistinct: different expressions must NOT be merged.
 func TestCSE_KeepsDistinct(t *testing.T) {
 	bld := ssa.NewFuncBuilder("csedistinct", ssa.FuncSig{

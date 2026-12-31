@@ -1,6 +1,7 @@
 package gcasm
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -18,11 +19,11 @@ func TestWriteDecls(t *testing.T) {
 	out := map[string][]byte{}
 	writeDecls(out, "p1/", map[string]*pkgDecls{
 		"amd64": pd("amd64", shared,
-			declPart{key: "Fn2", text: "func Fn2(m *base.Module) { _ = math.Pi }\n", std: []string{"math"}},
+			declPart{key: "Fn2", text: "func Fn2(m *base.Module) { _ = math.Pi }\n", imports: []goImport{{path: "math"}, {path: "example.com/m/base", name: "base"}, {path: "unsafe", name: "p"}}},
 			declPart{key: "gcasmH0", text: "func gcasmH0() {}\n"}),
 		"arm64": pd("arm64", shared,
 			declPart{key: "Fn2", text: "func Fn2(m *base.Module)\n"},
-			declPart{key: "gcasmBitsOnesCount64", text: "func gcasmBitsOnesCount64(x uint64) int { return bits.OnesCount64(x) }\n", std: []string{"math/bits"}}),
+			declPart{key: "gcasmBitsOnesCount64", text: "func gcasmBitsOnesCount64(x uint64) int { return bits.OnesCount64(x) }\n", imports: []goImport{{path: "math/bits"}}}),
 	})
 	if len(out) != 3 {
 		t.Fatalf("got files %v, want decls.go, decls_amd64.go, decls_arm64.go", keysOf(out))
@@ -32,8 +33,8 @@ func TestWriteDecls(t *testing.T) {
 		has, not []string
 	}{
 		"p1/decls.go":       {"(linux || darwin) && amd64 || (linux || darwin) && arm64", []string{"func Fn1("}, []string{"Fn2", "gcasmH0", "gcasmBits", `"math`}},
-		"p1/decls_amd64.go": {"(linux || darwin) && amd64", []string{"func Fn2(m *base.Module) {", "func gcasmH0(", "\t\"math\"\n"}, []string{"Fn1", `"math/bits"`}},
-		"p1/decls_arm64.go": {"(linux || darwin) && arm64", []string{"func Fn2(m *base.Module)\n", "func gcasmBitsOnesCount64(", "\t\"math/bits\"\n"}, []string{"Fn1", "gcasmH0", "\t\"math\"\n"}},
+		"p1/decls_amd64.go": {"(linux || darwin) && amd64", []string{"func Fn2(m *base.Module) {", "func gcasmH0(", "import (\n\t\"math\"\n\t\"unsafe\"\n\tp \"unsafe\"\n\n\tbase \"example.com/m/base\"\n)\n"}, []string{"Fn1"}},
+		"p1/decls_arm64.go": {"(linux || darwin) && arm64", []string{"func Fn2(m *base.Module)\n", "func gcasmBitsOnesCount64(", "import (\n\t\"math/bits\"\n\t\"unsafe\"\n\n"}, []string{"Fn1", "gcasmH0"}},
 	} {
 		src := string(out[name])
 		if !strings.HasPrefix(src, "//go:build "+want.tag+"\n") {
@@ -52,6 +53,43 @@ func TestWriteDecls(t *testing.T) {
 				t.Errorf("%s: holds %q:\n%s", name, s, src)
 			}
 		}
+	}
+}
+
+// TestImportsUsedBy: the imports of a function are those of its file whose
+// name it uses as a package, whatever else has that name.
+func TestImportsUsedBy(t *testing.T) {
+	const file = `package p1
+
+import (
+	"math"
+	"math/bits"
+	p "unsafe"
+	base "example.com/m/base"
+	_ "example.com/m/p0"
+)
+`
+	for _, tc := range []struct {
+		body string
+		want []goImport
+	}{
+		{"func Fn1(m *base.Module) int32 { return *I(p.Add(m.M, 4)) }", []goImport{{"unsafe", "p"}, {"example.com/m/base", "base"}}},
+		{"func Fn2(x float64) (float64, int) { return math.Sqrt(x), bits.Len(1) }", []goImport{{"math", ""}, {"math/bits", ""}}},
+		{"func Fn3(m int) int { bits := `p.math.`; return len(bits) + m }", nil},
+	} {
+		got, err := importsUsedBy(tc.body, []byte(file))
+		if err != nil {
+			t.Errorf("%s: %v", tc.body, err)
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%s: got %v, want %v", tc.body, got, tc.want)
+		}
+	}
+	if _, err := importsUsedBy("func", []byte(file)); err == nil {
+		t.Error("a body that is no function: no error")
+	}
+	if _, err := importsUsedBy("func f() {}", []byte("package")); err == nil {
+		t.Error("a file that is none: no error")
 	}
 }
 

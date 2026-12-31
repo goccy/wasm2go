@@ -879,15 +879,16 @@ func reservationLimit(m *Module) uint64 {
 // whose cleanup could be held back by its neighbours), so it is released once
 // none of them is reachable — and a slice of it is valid only while one is.
 func adoptLinearMemory(m *Module, minBytes, capBytes uint64) ([]byte, error) {
-	mem, reserve, err := newLinearMemory(minBytes, capBytes, reservationLimit(m))
+	if !guardedLinearMemory {
+		return heapLinearMemory(minBytes, capBytes)
+	}
+	mem, reserve, err := newLinearMemory(minBytes, reservationLimit(m))
 	if err != nil {
 		return nil, err
 	}
-	if reserve != nil {
-		m.memReserve = reserve
-		c := runtime.AddCleanup(m.threads, releaseLinearMemory, reserve)
-		m.threads.memCleanup = &c
-	}
+	m.memReserve = reserve
+	c := runtime.AddCleanup(m.threads, releaseLinearMemory, reserve)
+	m.threads.memCleanup = &c
 	return mem, nil
 }
 

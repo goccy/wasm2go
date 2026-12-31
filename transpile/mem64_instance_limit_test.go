@@ -67,7 +67,7 @@ func mapped(addr uintptr) bool {
 func TestMem64InstanceLimit(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" || !strings.HasSuffix(runtime.GOARCH, "64") {
-		t.Skip("guarded reservations need a 64-bit linux or darwin host")
+		t.Skip("the program maps pages next to the reservation as 64-bit linux and darwin do")
 	}
 	for _, tc := range []struct {
 		name string
@@ -152,7 +152,7 @@ func main() {
 func TestMem64InstanceLimitFromReserve(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" || !strings.HasSuffix(runtime.GOARCH, "64") {
-		t.Skip("guarded reservations need a 64-bit linux or darwin host")
+		t.Skip("the program maps pages next to the reservation as 64-bit linux and darwin do")
 	}
 	got := runMem64(t, buildMem64Main(t, "cg_mem64_instance_limit_wasi.wat", `package main
 
@@ -216,7 +216,7 @@ func main() {
 func TestMem64InstanceLimitOfALongerMemory(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" || !strings.HasSuffix(runtime.GOARCH, "64") {
-		t.Skip("guarded reservations need a 64-bit linux or darwin host")
+		t.Skip("the program maps pages next to the reservation as 64-bit linux and darwin do")
 	}
 	for _, tc := range []struct {
 		name string
@@ -288,7 +288,7 @@ func main() {
 func TestMem64InstanceLimitOfAForkChild(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" || !strings.HasSuffix(runtime.GOARCH, "64") {
-		t.Skip("guarded reservations need a 64-bit linux or darwin host")
+		t.Skip("the program maps pages next to the reservation as 64-bit linux and darwin do")
 	}
 	got := runMem64(t, buildMem64Main(t, "cg_mem64_instance_limit_fork.wat", `package main
 

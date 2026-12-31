@@ -47,8 +47,12 @@ func TestOutOfBoundsStartSectionTraps(t *testing.T) {
 // direct, one the direct-asm path emitted (and no pure build runs);
 // otherwise one the listing transform made.
 func runOOBPrograms(t *testing.T, fixture, mainSrc string, fns []int, direct bool, want string) {
-	if runtime.GOOS == "windows" || runtime.GOOS == "js" || runtime.GOOS == "wasip1" {
-		t.Skip("linear memories are confined only on unix hosts")
+	if runtime.GOOS == "js" || runtime.GOOS == "wasip1" {
+		t.Skip("linear memories are not confined in WebAssembly")
+	}
+	if runtime.GOOS == "windows" {
+		// It has no snapshots, with which the programs end.
+		want, _, _ = strings.Cut(want, "\nsnap-")
 	}
 	bin := testfixture.Wasm(t, fixture)
 	for _, multi := range []bool{false, true} {
@@ -249,7 +253,9 @@ func main() {
 	direct(m)
 
 	img := $RT.NewSharedSnapshot(func() (*$MOD, error) { return pkg.New(), nil })
-	if err := img.Err(); err != nil {
+	if err := img.Err(); errors.Is(err, errors.ErrUnsupported) {
+		return
+	} else if err != nil {
 		panic(err)
 	}
 	mem, err := img.Memory(2 * 65536)
@@ -382,7 +388,9 @@ func main() {
 	direct(m)
 
 	img := $RT.NewSharedSnapshot(func() (*$MOD, error) { return pkg.New(), nil })
-	if err := img.Err(); err != nil {
+	if err := img.Err(); errors.Is(err, errors.ErrUnsupported) {
+		return
+	} else if err != nil {
 		panic(err)
 	}
 	// The smallest ceiling longer than a wasm32 reservation.

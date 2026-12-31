@@ -37,9 +37,9 @@ import (
 //
 // The wasm spec traps on out-of-bounds memory access. A wasm32 access
 // itself carries no bounds check; the memory layout enforces it instead.
-// On 64-bit linux and darwin a wasm32 linear memory sits at the start of
-// a reservation that covers every address an access can form (base + u32
-// address + u32 offset, plus the access width), and only the instance's
+// On 64-bit linux, darwin and windows a wasm32 linear memory sits at the
+// start of a reservation that covers every address an access can form (base
+// + u32 address + u32 offset, plus the access width), and only the instance's
 // own pages are mapped readable and writable — see
 // helpers/linearmem_guard.go. An out-of-range access faults in the
 // reservation, and the export entry points turn that fault into the
