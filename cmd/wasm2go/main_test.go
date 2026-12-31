@@ -7,9 +7,11 @@ import (
 	"go/parser"
 	"go/token"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -195,6 +197,70 @@ func TestTranslateToFile(t *testing.T) {
 	}
 	if !strings.Contains(string(data), "package wasm2go") {
 		t.Errorf("output file missing expected package declaration")
+	}
+}
+
+// With -out-dir, a module that fits one package gives the files that it gives
+// with -o.
+func TestTranslateToDirectory(t *testing.T) {
+	files := func(dir string) map[string]string {
+		got := map[string]string{}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			data, err := os.ReadFile(filepath.Join(dir, e.Name()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got[e.Name()] = string(data)
+		}
+		return got
+	}
+	want, got := t.TempDir(), t.TempDir()
+	runMain(t, "-i", arithWasm(t), "-o", filepath.Join(want, "module.go"), "-pkg", "mymod", "-import", "example.com/test/mymod")
+	runMain(t, "-i", arithWasm(t), "-out-dir", got, "-pkg", "mymod", "-import", "example.com/test/mymod")
+	if w, g := files(want), files(got); len(w) < 2 || !maps.Equal(w, g) {
+		t.Errorf("files %v, want %v and more than one", slices.Sorted(maps.Keys(g)), slices.Sorted(maps.Keys(w)))
+	}
+}
+
+// Without its main file, the output has no companions either.
+func TestOutputToNameOfDirectory(t *testing.T) {
+	dir := t.TempDir()
+	cmd := buildAndRun(t, "-i", arithWasm(t), "-o", dir+string(filepath.Separator), "-import", "example.com/test/pkg")
+	if cmd.ProcessState.ExitCode() == 0 {
+		t.Error("no error for a directory as the output file")
+	}
+	if left, err := os.ReadDir(dir); err != nil || len(left) > 0 {
+		t.Errorf("the directory has %v, %v", left, err)
+	}
+}
+
+// A translation that fails leaves the output of an earlier one.
+func TestFailedTranslationKeepsOutput(t *testing.T) {
+	outFile := filepath.Join(t.TempDir(), "out.go")
+	if err := os.WriteFile(outFile, []byte("package old\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := buildAndRun(t, "-i", arithWasm(t), "-o", outFile, "-import", "example.com/test/pkg", "-asm-overrides", outFile+".missing")
+	if cmd.ProcessState.ExitCode() == 0 {
+		t.Error("no error without the file of -asm-overrides")
+	}
+	if got, err := os.ReadFile(outFile); err != nil || string(got) != "package old\n" {
+		t.Errorf("the output is %q, %v", got, err)
+	}
+}
+
+func TestDumpOfTag(t *testing.T) {
+	in := filepath.Join(t.TempDir(), "tag.wasm")
+	if err := os.WriteFile(in, testfixture.WasmOf(t, `(module (tag (export "t")))`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	out := captureStderr(t, func() { runMain(t, "-i", in, "-dump") })
+	if !strings.Contains(out, `tag "t" -> 0`) {
+		t.Errorf("-dump output:\n%s", out)
 	}
 }
 
