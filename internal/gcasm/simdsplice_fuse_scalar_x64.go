@@ -184,14 +184,46 @@ func (p *x64ScalarPre) takeFpr(a simdfuse.Arg) (int, error) {
 	return f, nil
 }
 
+// takeLoad consumes the operands of a load and returns the memory operand and
+// the GPR of the address, which the caller may clobber with the load. The
+// offsets go to the displacement and the memory base, at 64 bits, where they
+// do not wrap.
+func (p *x64ScalarPre) takeLoad(args []simdfuse.Arg) (mem, g string, err error) {
+	g, err = p.takeGpr(args[0])
+	if err != nil {
+		return "", "", err
+	}
+	base, disp := "", int64(0)
+	for _, off := range args[1:] {
+		switch {
+		case off.Kind == simdfuse.ArgConst:
+			disp += int64(uint32(off.Const))
+		case base != "":
+			return "", "", fmt.Errorf("fused splice %s: a load with two offset parameters", p.tree.Name)
+		default:
+			base = "AX"
+			fmt.Fprintf(p.b, "\tMOVL %s, AX\n", p.scalarReg(off))
+			if p.offs.HoistM != "" {
+				fmt.Fprintf(p.b, "\tADDQ %s, AX\n", p.offs.HoistM)
+			} else {
+				fmt.Fprintf(p.b, "\tADDQ %d(R13), AX\n", p.offs.M)
+			}
+		}
+	}
+	if base == "" {
+		base = x64MemBase(p.b, p.offs)
+	}
+	return fmt.Sprintf("%s(%s)(%s*1)", x64Disp(disp), base, g), g, nil
+}
+
 func (p *x64ScalarPre) emit(i int, n *simdfuse.Node) error {
 	switch n.Op {
 	case "scalar_i32_load16_u":
-		g, err := p.takeGpr(n.Args[0])
+		mem, g, err := p.takeLoad(n.Args)
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(p.b, "\tMOVWLZX (%s)(%s*1), %s\n", x64MemBase(p.b, p.offs), g, g)
+		fmt.Fprintf(p.b, "\tMOVWLZX %s, %s\n", mem, g)
 		p.gprOf[i] = g
 	case "scalar_i32_shl":
 		g, err := p.takeGpr(n.Args[0])
@@ -230,7 +262,7 @@ func (p *x64ScalarPre) emit(i int, n *simdfuse.Node) error {
 		}
 		p.gprOf[i] = g
 	case "scalar_f32_load":
-		g, err := p.takeGpr(n.Args[0])
+		mem, g, err := p.takeLoad(n.Args)
 		if err != nil {
 			return err
 		}
@@ -238,7 +270,7 @@ func (p *x64ScalarPre) emit(i int, n *simdfuse.Node) error {
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(p.b, "\tVMOVSS (%s)(%s*1), X%d\n", x64MemBase(p.b, p.offs), g, f)
+		fmt.Fprintf(p.b, "\tVMOVSS %s, X%d\n", mem, f)
 		p.freeGpr = append(p.freeGpr, g)
 		p.fprOf[i] = f
 	case "scalar_f32_mul":

@@ -1891,7 +1891,7 @@ func (sc *simdScalarizer) tryFuseWindowEx(list []ast.Stmt, start int, prelude *[
 			}
 		}
 		for _, n := range fb.nodes {
-			if n.Class() != simdfuse.ClassV128 || simdfuse.IsStore(n.Op) {
+			if (n.Class() != simdfuse.ClassV128 || simdfuse.IsStore(n.Op)) && !isOffsetLoad(n) {
 				helper := "simd_" + n.Op
 				if fb.addr64 && (isMemHelperOp(n.Op) || simdfuse.IsStore(n.Op)) {
 					helper = "simd_m64_" + n.Op
@@ -2070,6 +2070,12 @@ func (t *translator) fusedHelperDecls() []ast.Decl {
 	return out
 }
 
+// isOffsetLoad reports that n is a scalar load with an offset, which
+// fusedHelperDecl writes out: the helpers take an address only.
+func isOffsetLoad(n simdfuse.Node) bool {
+	return simdfuse.ScalarMemOp(n.Op) && len(n.Args) > 1
+}
+
 func fusedHelperDecl(tree *simdfuse.Tree, multiPackage bool) *ast.FuncDecl {
 	// Memory64 trees carry every scalar at pointer width; the register
 	// assignment is identical (one integer register either way).
@@ -2169,6 +2175,24 @@ func fusedHelperDecl(tree *simdfuse.Tree, multiPackage bool) *ast.FuncDecl {
 				},
 			}
 			assign(i, &ast.CallExpr{Fun: newID(helper), Args: callArgs})
+			continue
+		}
+		if isOffsetLoad(n) {
+			// As in a plain load, the offsets are added to the pointer,
+			// where they do not wrap.
+			var ptr ast.Expr = &ast.SelectorExpr{X: newID("m"), Sel: newID("M")}
+			for _, a := range n.Args {
+				if a.Kind == simdfuse.ArgConst {
+					ptr = unsafeAdd(ptr, uintLit(uint64(uint32(a.Const))))
+				} else {
+					ptr = unsafeAdd(ptr, &ast.CallExpr{Fun: newID("uint32"), Args: []ast.Expr{argExpr(a, false)}})
+				}
+			}
+			if n.Class() == simdfuse.ClassF32 {
+				assign(i, derefExpr("float32", ptr))
+			} else {
+				assign(i, &ast.CallExpr{Fun: newID("int32"), Args: []ast.Expr{derefExpr("uint16", ptr)}})
+			}
 			continue
 		}
 		helper := "simd_" + n.Op

@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"slices"
 	"testing"
 
 	"github.com/goccy/wasm2go/internal/simdfuse"
@@ -32,12 +33,12 @@ func parseStmts(t *testing.T, body string) []ast.Stmt {
 }
 
 // narrowFB builds a builder with one intervener definition: a 64-bit
-// linear-memory load of the pointer local p.
+// linear-memory load of the pointer local p, in a memory64 module.
 func narrowFB(t *testing.T) *fusedTreeBuilder {
 	t.Helper()
 	def := parseStmts(t, "v = *(*int64)(unsafe.Add(mBase, uint64(p)))")[0].(*ast.AssignStmt)
 	return &fusedTreeBuilder{
-		sc:        &simdScalarizer{},
+		sc:        &simdScalarizer{em: &ssaEmitter{mem64: true}},
 		wideChase: true,
 		interDef:  map[string]*ast.AssignStmt{"v": def},
 	}
@@ -91,6 +92,44 @@ func TestChaseNarrowExtract16ShiftedLanes(t *testing.T) {
 		n := loadNodeOf(t, fb, arg)
 		if a := n.Args[0]; a.Kind != simdfuse.ArgSum || a.Const != tc.off {
 			t.Fatalf("%s: addr arg %+v, want sum +%d", tc.src, a, tc.off)
+		}
+	}
+}
+
+// The offset of a wasm32 load, to which the bytes a narrowed one skips belong,
+// is no part of its address, which wraps at 2^32.
+func TestChaseLoadOffset(t *testing.T) {
+	address := simdfuse.Arg{Kind: simdfuse.ArgScalar, Index: 0}
+	param := simdfuse.Arg{Kind: simdfuse.ArgScalar, Index: 1}
+	konst := func(c int32) simdfuse.Arg { return simdfuse.Arg{Kind: simdfuse.ArgConst, Const: c} }
+	for _, tc := range []struct {
+		ptr      string
+		load     []simdfuse.Arg
+		narrowed []simdfuse.Arg // to the bits from 32 on
+	}{
+		{"unsafe.Add(mBase, uint32(p))", []simdfuse.Arg{address}, []simdfuse.Arg{address, konst(4)}},
+		{"unsafe.Add(unsafe.Add(mBase, uint32(p)), 8)", []simdfuse.Arg{address, konst(8)}, []simdfuse.Arg{address, konst(12)}},
+		{"unsafe.Add(unsafe.Add(mBase, uint32(p)), _consts[3])", []simdfuse.Arg{address, param}, []simdfuse.Arg{address, param, konst(4)}},
+	} {
+		def := parseStmts(t, "v = *(*int64)("+tc.ptr+")")[0].(*ast.AssignStmt)
+		newFB := func() *fusedTreeBuilder {
+			return &fusedTreeBuilder{
+				sc:        &simdScalarizer{em: &ssaEmitter{}},
+				wideChase: true,
+				interDef:  map[string]*ast.AssignStmt{"v": def},
+			}
+		}
+		fb := newFB()
+		if i, ok := fb.chaseF32(parseExprT(t, "*(*float32)("+tc.ptr+")")); !ok || !slices.Equal(fb.nodes[i].Args, tc.load) {
+			t.Errorf("%s: f32 load %v, want the arguments %v", tc.ptr, fb.nodes, tc.load)
+		}
+		fb = newFB()
+		if arg, ok := fb.chaseLoad16Deref(parseExprT(t, "*(*uint16)("+tc.ptr+")").(*ast.StarExpr)); !ok || !slices.Equal(loadNodeOf(t, fb, arg).Args, tc.load) {
+			t.Errorf("%s: u16 load %v, want the arguments %v", tc.ptr, fb.nodes, tc.load)
+		}
+		fb = newFB()
+		if arg, ok := fb.chaseNarrowExtract16(parseExprT(t, "(v >> 32) & 65535").(*ast.BinaryExpr)); !ok || !slices.Equal(loadNodeOf(t, fb, arg).Args, tc.narrowed) {
+			t.Errorf("%s: narrowed load %v, want the arguments %v", tc.ptr, fb.nodes, tc.narrowed)
 		}
 	}
 }

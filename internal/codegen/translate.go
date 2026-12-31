@@ -1102,9 +1102,8 @@ type translator struct {
 	// unlimited range.
 	//
 	// Key: file index. -1 == single-package main file; -2 == base file;
-	// 0..N-1 == chunk indices in the linkname-split layout. Each map
-	// runs <const value> -> <slot index in the table>.
-	largeConsts map[int]map[uint64]int
+	// 0..N-1 == chunk indices in the linkname-split layout.
+	largeConsts map[int]*constTable
 
 	// memMetrics accumulates the memory-promotion observability
 	// data: every SSA-lowered function's load/store classification is
@@ -1441,20 +1440,27 @@ const (
 // the zero value, which is also fine — only one file emits.
 func (t *translator) useLargeConst(value uint64) int {
 	if t.largeConsts == nil {
-		t.largeConsts = map[int]map[uint64]int{}
+		t.largeConsts = map[int]*constTable{}
 	}
 	file := t.currentChunk
 	tbl := t.largeConsts[file]
 	if tbl == nil {
-		tbl = map[uint64]int{}
+		tbl = &constTable{slots: map[uint64]int{}}
 		t.largeConsts[file] = tbl
 	}
-	if idx, ok := tbl[value]; ok {
+	if idx, ok := tbl.slots[value]; ok {
 		return idx
 	}
-	idx := len(tbl)
-	tbl[value] = idx
+	idx := len(tbl.values)
+	tbl.slots[value] = idx
+	tbl.values = append(tbl.values, value)
 	return idx
+}
+
+// constTable is the _consts table of a file.
+type constTable struct {
+	values []uint64
+	slots  map[uint64]int // the index of each value
 }
 
 // emitLargeConstsDecl returns the `var _consts = [N]uintptr{...}`
@@ -1466,15 +1472,11 @@ func (t *translator) useLargeConst(value uint64) int {
 // 64-bit host the two have the same layout.
 func (t *translator) emitLargeConstsDecl(file int) ast.Decl {
 	tbl := t.largeConsts[file]
-	if len(tbl) == 0 {
+	if tbl == nil {
 		return nil
 	}
-	sorted := make([]uint64, len(tbl))
-	for v, i := range tbl {
-		sorted[i] = v
-	}
-	values := make([]ast.Expr, len(sorted))
-	for i, v := range sorted {
+	values := make([]ast.Expr, len(tbl.values))
+	for i, v := range tbl.values {
 		values[i] = uintLit(v)
 	}
 	elt := "uintptr"
@@ -1482,7 +1484,7 @@ func (t *translator) emitLargeConstsDecl(file int) ast.Decl {
 		elt = "uint64"
 	}
 	arrType := &ast.ArrayType{
-		Len: &ast.BasicLit{Kind: token.INT, Value: strconv.Itoa(len(sorted))},
+		Len: &ast.BasicLit{Kind: token.INT, Value: strconv.Itoa(len(values))},
 		Elt: newID(elt),
 	}
 	name := "_consts"

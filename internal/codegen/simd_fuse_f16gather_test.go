@@ -117,6 +117,33 @@ func TestArgOffsetByAddPeel(t *testing.T) {
 	}
 }
 
+// Two loads are apart by their offsets and addresses, unless the address of the
+// second is the lower one: it may have wrapped at 2^32, and be out of bounds
+// with its offset where the first is in memory.
+func TestLoadOffsetBy(t *testing.T) {
+	scalar := func(i int) simdfuse.Arg { return simdfuse.Arg{Kind: simdfuse.ArgScalar, Index: i} }
+	sum := func(c int32) simdfuse.Arg { return simdfuse.Arg{Kind: simdfuse.ArgSum, Const: c} }
+	konst := func(c int32) simdfuse.Arg { return simdfuse.Arg{Kind: simdfuse.ArgConst, Const: c} }
+	for _, tc := range []struct {
+		a, b []simdfuse.Arg
+		want bool // that b is 2 bytes past a
+	}{
+		{[]simdfuse.Arg{scalar(0)}, []simdfuse.Arg{scalar(0), konst(2)}, true},
+		{[]simdfuse.Arg{scalar(0), konst(8)}, []simdfuse.Arg{scalar(0), konst(10)}, true},
+		{[]simdfuse.Arg{scalar(0), konst(8)}, []simdfuse.Arg{scalar(0), konst(12)}, false},
+		{[]simdfuse.Arg{scalar(0), konst(8)}, []simdfuse.Arg{sum(2), konst(8)}, true},
+		{[]simdfuse.Arg{scalar(0), konst(8)}, []simdfuse.Arg{sum(4), konst(6)}, true},
+		{[]simdfuse.Arg{sum(2), konst(8)}, []simdfuse.Arg{scalar(0), konst(12)}, false},
+		{[]simdfuse.Arg{scalar(0), scalar(1)}, []simdfuse.Arg{scalar(0), scalar(1), konst(2)}, true},
+		{[]simdfuse.Arg{scalar(0), scalar(1)}, []simdfuse.Arg{scalar(0), scalar(2), konst(2)}, false},
+		{[]simdfuse.Arg{scalar(0), konst(8)}, []simdfuse.Arg{scalar(1), konst(10)}, false},
+	} {
+		if got := (&fusedTreeBuilder{}).loadOffsetBy(tc.a, tc.b, 2); got != tc.want {
+			t.Errorf("%v and %v: %v, want %v", tc.a, tc.b, got, tc.want)
+		}
+	}
+}
+
 func TestWordOperandIdent(t *testing.T) {
 	if n, ok := wordOperandIdent(mustExpr(t, "v3140")); !ok || n != "v3140" {
 		t.Fatalf("plain ident: %q %v", n, ok)

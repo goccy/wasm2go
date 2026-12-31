@@ -142,9 +142,13 @@ func (em *ssaEmitter) emitMemStoreStmt(v *ssa.Value, emitExpr func(*ssa.Value) (
 // every load/store can deref without any per-function prologue or
 // per-call refresh statements.
 func (em *ssaEmitter) unsafeDerefExpr(spec memOpSpec, baseExpr ast.Expr, offset uint64, baseVal *ssa.Value) ast.Expr {
-	castFn := &ast.ParenExpr{X: &ast.StarExpr{X: newID(spec.elemType)}}
-	cast := &ast.CallExpr{Fun: castFn, Args: []ast.Expr{em.memPtrExpr(baseExpr, offset, baseVal)}}
-	return &ast.StarExpr{X: cast}
+	return derefExpr(spec.elemType, em.memPtrExpr(baseExpr, offset, baseVal))
+}
+
+// derefExpr returns *(*typ)(ptr).
+func derefExpr(typ string, ptr ast.Expr) ast.Expr {
+	castFn := &ast.ParenExpr{X: &ast.StarExpr{X: newID(typ)}}
+	return &ast.StarExpr{X: &ast.CallExpr{Fun: castFn, Args: []ast.Expr{ptr}}}
 }
 
 // memPtrExpr returns the pointer to the byte at baseExpr plus the static
@@ -169,10 +173,15 @@ func (em *ssaEmitter) memPtrExpr(baseExpr ast.Expr, offset uint64, baseVal *ssa.
 	addr, off := em.memOffsetExpr(baseExpr, offset, baseVal)
 	for _, n := range []ast.Expr{addr, off} {
 		if n != nil {
-			ptr = &ast.CallExpr{Fun: &ast.SelectorExpr{X: newID("unsafe"), Sel: newID("Add")}, Args: []ast.Expr{ptr, n}}
+			ptr = unsafeAdd(ptr, n)
 		}
 	}
 	return ptr
+}
+
+// unsafeAdd returns unsafe.Add(ptr, n).
+func unsafeAdd(ptr, n ast.Expr) ast.Expr {
+	return &ast.CallExpr{Fun: &ast.SelectorExpr{X: newID("unsafe"), Sel: newID("Add")}, Args: []ast.Expr{ptr, n}}
 }
 
 // memBasePtrExpr returns the expression for the linear-memory base
