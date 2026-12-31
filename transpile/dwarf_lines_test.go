@@ -324,13 +324,31 @@ func TestDWARFLinesOfBranchResults(t *testing.T) {
       local.get 1
       i32.const 5
       i32.mul                                     ;; 111
-    end))`), 0)
+    end)
+  (func (export "g") (param i32) (result i32)
+    block
+      block
+        loop ;; with two exits, so in the goto form
+          local.get 0
+          br_if 2
+          local.get 0
+          i32.const 7
+          i32.mul                                 ;; 208
+          local.set 0
+          global.get 0                            ;; 210
+          br_table 1 1 0
+        end
+      end
+      i32.const 77
+      return
+    end
+    local.get 0))`), 0)
 	res, err := transpile.Transpile(bytes.NewReader(bin), io.Discard, transpile.Options{Package: "pkg", OutputImportPath: "example.com/pkg", DWARFLines: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	src := res.Files["pkg_pure.go"]
-	for _, want := range []string{":105:7*/a = l1 * 3", ":108:7*/m.g0 = l1", ":111:7*/a = l1 * 5"} {
+	for _, want := range []string{":105:7*/a = l1 * 3", ":108:7*/m.g0 = l1", ":111:7*/a = l1 * 5", ":208:7*/a = a * 7", ":210:7*/switch"} {
 		if !bytes.Contains(src, []byte(want)) {
 			t.Errorf("no %q in\n%s", want, src)
 		}

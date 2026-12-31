@@ -22,6 +22,30 @@ func TestVectorLoopsOfVaryingValues(t *testing.T) {
 `)
 }
 
+// A vector loop is fused also where the function is written with labels and
+// gotos, in the function's list of statements and in an arm.
+func TestVectorLoopsAmongGotos(t *testing.T) {
+	t.Parallel()
+	requireFusedLoopOutput(t, "cg_fused_goto_loops.wasm", 2, `
+	for f := range int32(2) {
+		for _, p := range []int32{0, 1000, 65472, 65504, 65520, -32} {
+			for _, rounds := range []int32{0, 1, 2, 3, 80} {
+				for _, n := range []int32{1, 2, 3, 4, 9} {
+					$CALL{Fill}()
+					fmt.Print(f, p, rounds, n, ": ")
+					run := func() {
+						defer printTrap()
+						fmt.Println($CALL{Run}(f, p, rounds, n))
+					}
+					run()
+					fmt.Println($CALL{Seen}())
+				}
+			}
+		}
+	}
+`)
+}
+
 // What is read after a vector loop has the value that the last iteration left
 // in it, or the one before the loop if none ran, and what an iteration reads
 // has the one of that iteration.
