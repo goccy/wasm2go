@@ -182,6 +182,7 @@ make build             # build the CLI into ./bin
 make test              # run the test suite
 make test-race         # run the tests of concurrent code with the race detector
 make test-cover        # run with coverage and enforce the threshold
+make test-spec         # translate the modules of the WebAssembly specification test suite
 make lint              # run golangci-lint as linux and as darwin
 ```
 
