@@ -19,11 +19,6 @@ import (
 // downstream invariant.
 const maxSectionPayload = 1 << 28 // 256 MiB
 
-// maxVectorLen caps the count field of any vec(...) in a section
-// payload. Tied to maxSectionPayload — a vector that big could not
-// fit in a single section even if every element were one byte.
-const maxVectorLen = maxSectionPayload
-
 // maxFuncTypeLen caps the number of the parameters of a function type, and of
 // its results. It is the limit that the WebAssembly JavaScript Interface sets,
 // so that no engine of a browser takes more. It bounds the validation, where an
@@ -136,7 +131,7 @@ func (m *Module) fitsTable(s ElementSegment) bool {
 	return err == nil && at <= table.Min && n <= table.Min-at
 }
 
-func readHeader(r byteReader) error {
+func readHeader(r io.Reader) error {
 	var hdr [8]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		return fmt.Errorf("read header: %w", err)
@@ -202,12 +197,9 @@ func parseSection(m *Module, id byte, r *bytes.Reader, raw []byte) error {
 }
 
 func parseTypeSection(m *Module, r byteReader) error {
-	n, err := readU32(r)
+	n, err := readCount(r)
 	if err != nil {
 		return err
-	}
-	if n > maxVectorLen {
-		return fmt.Errorf("type section: count %d exceeds %d-element cap", n, maxVectorLen)
 	}
 	for i := uint32(0); i < n; i++ {
 		m.Types = append(m.Types, FuncType{}) // which can refer to itself
@@ -324,12 +316,9 @@ func readLimits(r byteReader) (Limits, error) {
 }
 
 func parseImportSection(m *Module, r byteReader) error {
-	n, err := readU32(r)
+	n, err := readCount(r)
 	if err != nil {
 		return err
-	}
-	if n > maxVectorLen {
-		return fmt.Errorf("import section: count %d exceeds %d-element cap", n, maxVectorLen)
 	}
 	m.Imports = make([]Import, n)
 	for i := uint32(0); i < n; i++ {
@@ -403,12 +392,9 @@ func parseImportSection(m *Module, r byteReader) error {
 // proposal: a vec of tags, each an attribute byte (0x00 = exception) followed
 // by a type index whose params are the exception's operand types.
 func parseTagSection(m *Module, r byteReader) error {
-	n, err := readU32(r)
+	n, err := readCount(r)
 	if err != nil {
 		return err
-	}
-	if n > maxVectorLen {
-		return fmt.Errorf("tag section: count %d exceeds %d-element cap", n, maxVectorLen)
 	}
 	m.Tags = make([]Tag, n)
 	for i := uint32(0); i < n; i++ {
@@ -426,12 +412,9 @@ func parseTagSection(m *Module, r byteReader) error {
 }
 
 func parseFunctionSection(m *Module, r byteReader) error {
-	n, err := readU32(r)
+	n, err := readCount(r)
 	if err != nil {
 		return err
-	}
-	if n > maxVectorLen {
-		return fmt.Errorf("function section: count %d exceeds %d-element cap", n, maxVectorLen)
 	}
 	m.Functions = make([]Function, n)
 	for i := uint32(0); i < n; i++ {
@@ -445,12 +428,9 @@ func parseFunctionSection(m *Module, r byteReader) error {
 }
 
 func parseTableSection(m *Module, r byteReader) error {
-	n, err := readU32(r)
+	n, err := readCount(r)
 	if err != nil {
 		return err
-	}
-	if n > maxVectorLen {
-		return fmt.Errorf("table section: count %d exceeds %d-element cap", n, maxVectorLen)
 	}
 	m.Tables = make([]TableType, n)
 	for i := uint32(0); i < n; i++ {
@@ -474,12 +454,9 @@ func (m *Module) readTableType(r byteReader) (TableType, error) {
 }
 
 func parseMemorySection(m *Module, r byteReader) error {
-	n, err := readU32(r)
+	n, err := readCount(r)
 	if err != nil {
 		return err
-	}
-	if n > maxVectorLen {
-		return fmt.Errorf("memory section: count %d exceeds %d-element cap", n, maxVectorLen)
 	}
 	m.Memories = make([]MemoryType, n)
 	for i := uint32(0); i < n; i++ {
@@ -493,12 +470,9 @@ func parseMemorySection(m *Module, r byteReader) error {
 }
 
 func parseGlobalSection(m *Module, r byteReader) error {
-	n, err := readU32(r)
+	n, err := readCount(r)
 	if err != nil {
 		return err
-	}
-	if n > maxVectorLen {
-		return fmt.Errorf("global section: count %d exceeds %d-element cap", n, maxVectorLen)
 	}
 	m.Globals = make([]Global, 0, n)
 	for i := uint32(0); i < n; i++ {
@@ -537,12 +511,9 @@ func (m *Module) readGlobalType(r byteReader) (GlobalType, error) {
 }
 
 func parseExportSection(m *Module, r byteReader) error {
-	n, err := readU32(r)
+	n, err := readCount(r)
 	if err != nil {
 		return err
-	}
-	if n > maxVectorLen {
-		return fmt.Errorf("export section: count %d exceeds %d-element cap", n, maxVectorLen)
 	}
 	m.Exports = make([]Export, n)
 	for i := uint32(0); i < n; i++ {
@@ -564,12 +535,9 @@ func parseExportSection(m *Module, r byteReader) error {
 }
 
 func parseElementSection(m *Module, r byteReader) error {
-	n, err := readU32(r)
+	n, err := readCount(r)
 	if err != nil {
 		return err
-	}
-	if n > maxVectorLen {
-		return fmt.Errorf("element section: count %d exceeds %d-element cap", n, maxVectorLen)
 	}
 	m.Elements = make([]ElementSegment, n)
 	for i := range m.Elements {
@@ -621,12 +589,9 @@ func readElementSegment(m *Module, r byteReader) (ElementSegment, error) {
 			seg.ElemType = ValType(kind)
 		}
 	}
-	n, err := readU32(r)
+	n, err := readCount(r)
 	if err != nil {
 		return seg, err
-	}
-	if n > maxVectorLen {
-		return seg, fmt.Errorf("count %d exceeds %d-element cap", n, maxVectorLen)
 	}
 	seg.FuncIdxs = make([]uint32, n)
 	for i := range seg.FuncIdxs {
@@ -703,12 +668,9 @@ func parseCodeSection(m *Module, r *bytes.Reader) error {
 }
 
 func parseDataSection(m *Module, r byteReader) error {
-	n, err := readU32(r)
+	n, err := readCount(r)
 	if err != nil {
 		return err
-	}
-	if n > maxVectorLen {
-		return fmt.Errorf("data section: count %d exceeds %d-element cap", n, maxVectorLen)
 	}
 	m.Datas = make([]DataSegment, 0, n)
 	for i := uint32(0); i < n; i++ {

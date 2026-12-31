@@ -169,4 +169,20 @@ func TestParseInvalidDeclarations(t *testing.T) {
 			t.Errorf("with the section %d % x: %v, want %q", id, tc.sections[id], err, tc.want)
 		}
 	}
+
+	// A vector of 2^28 elements that are not there is refused by its length: its
+	// elements would take gigabytes.
+	count := []byte{0x80, 0x80, 0x80, 0x80, 1}
+	for _, section := range [][]byte{
+		{1}, {2}, {3}, {4}, {5}, {13}, {6}, {7}, {9}, {11},
+		{2, 1},             // the name of an import's module
+		{9, 1, 1, 0},       // the functions of an element segment
+		{9, 1, 5, funcref}, // the constant expressions of one
+		{11, 1, 1},         // the bytes of a data segment
+	} {
+		id, vector := section[0], slices.Concat(section[1:], count)
+		if err := parse(map[byte][]byte{id: vector}); err == nil || !strings.Contains(err.Error(), "a vector of 268435456 elements in 0 bytes") {
+			t.Errorf("with the section %d % x: %v", id, vector, err)
+		}
+	}
 }

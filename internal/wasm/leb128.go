@@ -12,9 +12,11 @@ var (
 	errLEB128Truncated = errors.New("wasm: LEB128 integer truncated")
 )
 
+// byteReader reads the contents of a section.
 type byteReader interface {
 	io.Reader
 	io.ByteReader
+	Len() int // the number of the bytes that are left
 }
 
 func readU32(r io.ByteReader) (uint32, error) {
@@ -139,20 +141,21 @@ func readS64Bits(r io.ByteReader, bits uint) (int64, error) {
 	return 0, errLEB128Overflow
 }
 
-// readByteVecCap is the safety cap on raw byte-vector lengths read
-// from a wasm input. Matches the parser-side maxSectionPayload —
-// nothing in any single section payload can plausibly exceed it,
-// but a malformed LEB128 could otherwise demand a multi-gigabyte
-// allocation before io.ReadFull truncates.
-const readByteVecCap = 1 << 28
+// readCount reads the number of the elements of a vector. As each of them takes
+// a byte at least, one that is above the number of the bytes left is an error,
+// before anything of that length is allocated.
+func readCount(r byteReader) (uint32, error) {
+	n, err := readU32(r)
+	if left := r.Len(); err == nil && int64(n) > int64(left) {
+		err = fmt.Errorf("a vector of %d elements in %d bytes: %w", n, left, io.ErrUnexpectedEOF)
+	}
+	return n, err
+}
 
 func readByteVec(r byteReader) ([]byte, error) {
-	n, err := readU32(r)
+	n, err := readCount(r)
 	if err != nil {
 		return nil, err
-	}
-	if n > readByteVecCap {
-		return nil, fmt.Errorf("wasm: byte vector length %d exceeds %d-byte safety cap", n, readByteVecCap)
 	}
 	buf := make([]byte, n)
 	if _, err := io.ReadFull(r, buf); err != nil {
