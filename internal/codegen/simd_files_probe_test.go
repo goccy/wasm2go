@@ -15,7 +15,6 @@ func TestSimdHelperFileSetIncludesAmd64CPUFeat(t *testing.T) {
 		{"SIMD module", translator{usesSimd: true}, true, true},
 		{"assembly overrides", translator{opts: Options{AsmOverrides: "overrides.json"}}, true, false},
 		{"assembly overrides, pure", translator{opts: Options{AsmOverrides: "overrides.json", PureOnly: true}}, false, false},
-		{"direct asm", translator{directAsmSet: map[string]bool{"fn0": true}}, true, false},
 	} {
 		tc.tr.opts.Package = "pkg"
 		files := map[string][]byte{}

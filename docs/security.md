@@ -85,5 +85,5 @@ defer func() {
 m.Run()
 ```
 
-Not available together with `-direct-asm` or `-fuse-loops`; a function
-replaced by an [assembly override](asm-overrides.md) takes no steps.
+Not available together with `-fuse-loops`; a function replaced by an
+[assembly override](asm-overrides.md) takes no steps.
