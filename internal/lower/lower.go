@@ -934,7 +934,11 @@ func (ls *lowerState) handleFCOp(r *wasm.InstrReader) error {
 		if err != nil {
 			return err
 		}
-		ls.b.NewValueAuxInt(ssa.OpDataDrop, ssa.TypeMem, int64(segIdx))
+		// The constructor has dropped an active segment, and without a memory
+		// nothing can copy a passive one.
+		if ls.mod.Datas[segIdx].Passive && len(ls.mod.MemorySpace()) > 0 {
+			ls.b.NewValueAuxInt(ssa.OpDataDrop, ssa.TypeMem, int64(segIdx))
+		}
 		return nil
 	case 10: // memory.copy
 		if _, err := r.ReadU32(); err != nil { // dst mem index

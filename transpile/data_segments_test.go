@@ -83,6 +83,58 @@ func main() {
 	}
 }
 
+// An active data segment is dropped once it is in the memory: memory.init finds
+// nothing in it, and data.drop does nothing.
+func TestActiveDataSegmentIsDropped(t *testing.T) {
+	const wat = `(module (memory %[1]s) (data $d (%[2]s.const 0) "abcd")
+  (func (export "init") (param %[2]s i32 i32) (memory.init $d (local.get 0) (local.get 1) (local.get 2)))
+  (func (export "drop") (data.drop $d)))`
+	const src = `package main
+
+import (
+	"fmt"
+
+	"m64test/pkg"
+)
+
+func traps(f func()) (trap bool) {
+	defer func() { trap = recover() != nil }()
+	f()
+	return false
+}
+
+func main() {
+	m := pkg.New()
+	fmt.Println(traps(func() { pkg.Init(m, 0, 0, 0) }), traps(func() { pkg.Init(m, 65536, 0, 0) }))
+	fmt.Println(traps(func() { pkg.Init(m, 65537, 0, 0) }), traps(func() { pkg.Init(m, -1, 0, 0) }))
+	fmt.Println(traps(func() { pkg.Init(m, 0, 1, 0) }), traps(func() { pkg.Init(m, 0, 0, 1) }))
+	pkg.Drop(m)
+	fmt.Println(traps(func() { pkg.Init(m, 0, 0, 0) }))
+}
+`
+	const want = "false false\ntrue true\ntrue true\nfalse"
+	for _, address := range []struct{ limits, typ string }{{"1", "i32"}, {"i64 1", "i64"}} {
+		t.Run(address.typ, func(t *testing.T) {
+			requireOfEachLayout(t, testfixture.WasmOf(t, fmt.Sprintf(wat, address.limits, address.typ)), src, want)
+		})
+	}
+}
+
+// A module without a memory can have data segments, which nothing can copy.
+func TestDataSegmentsWithoutMemory(t *testing.T) {
+	bin := testfixture.WasmOf(t, `(module (data $d "abcd") (func (export "drop") (result i32) (data.drop $d) (i32.const 1)))`)
+	requireOfEachLayout(t, bin, `package main
+
+import (
+	"fmt"
+
+	"m64test/pkg"
+)
+
+func main() { fmt.Println(pkg.Drop(pkg.New())) }
+`, "1")
+}
+
 // An active data segment that does not fit the memory traps, also if it is
 // empty. A memory that is larger than the declared minimum can hold it.
 func TestDataSegmentOutOfBounds(t *testing.T) {
