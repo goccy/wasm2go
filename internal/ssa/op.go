@@ -34,8 +34,10 @@ const (
 	OpConstF64 // Aux holds float64 (boxed). AuxInt = math.Float64bits.
 
 	// OpHiddenConst32 is an OpConst32 that the emitted code reads from a table,
-	// so that gc does not know it. pass.HideMemAddends, the last pass, makes it.
+	// so that gc does not know it, and OpHiddenConst64 such an OpConst64. The
+	// last passes, HideMemAddends and HideKnownAddresses, make them.
 	OpHiddenConst32
+	OpHiddenConst64
 
 	// --- Integer arithmetic ---
 	OpAdd32
@@ -274,6 +276,7 @@ var opNames = [...]string{
 	OpConstF64: "OpConstF64",
 
 	OpHiddenConst32: "OpHiddenConst32",
+	OpHiddenConst64: "OpHiddenConst64",
 
 	OpAdd32:  "OpAdd32",
 	OpAdd64:  "OpAdd64",
@@ -420,7 +423,7 @@ func (op Op) IsCommutative() bool {
 // and the [0] must be visible).
 func (op Op) UsesAuxInt() bool {
 	switch op {
-	case OpConst32, OpConst64, OpConstF32, OpConstF64, OpHiddenConst32,
+	case OpConst32, OpConst64, OpConstF32, OpConstF64, OpHiddenConst32, OpHiddenConst64,
 		OpParam,
 		OpLoad8U, OpLoad8S, OpLoad16U, OpLoad16S, OpLoad32, OpLoad32U, OpLoad32S, OpLoad64, OpLoadF32, OpLoadF64,
 		OpStore8, OpStore16, OpStore32, OpStore64, OpStoreF32, OpStoreF64,
