@@ -24,6 +24,12 @@ const maxSectionPayload = 1 << 28 // 256 MiB
 // fit in a single section even if every element were one byte.
 const maxVectorLen = maxSectionPayload
 
+// maxFuncTypeLen caps the number of the parameters of a function type, and of
+// its results. It is the limit that the WebAssembly JavaScript Interface sets,
+// so that no engine of a browser takes more. It bounds the validation, where an
+// instruction can take and give as many operands.
+const maxFuncTypeLen = 1000
+
 // maxFunctionBody caps the byte size of a single function body in the
 // code section. The largest real-world wasm function (LLVM IR bundles,
 // generated SQL parsers) is far under 32 MiB; this guard blocks a
@@ -188,8 +194,8 @@ func (m *Module) readFuncType(r byteReader) (FuncType, error) {
 	if err != nil {
 		return FuncType{}, err
 	}
-	if np > maxVectorLen {
-		return FuncType{}, fmt.Errorf("functype params count %d exceeds %d-element cap", np, maxVectorLen)
+	if np > maxFuncTypeLen {
+		return FuncType{}, fmt.Errorf("functype params count %d exceeds %d-element cap", np, maxFuncTypeLen)
 	}
 	params := make([]ValType, np)
 	for i := uint32(0); i < np; i++ {
@@ -201,8 +207,8 @@ func (m *Module) readFuncType(r byteReader) (FuncType, error) {
 	if err != nil {
 		return FuncType{}, err
 	}
-	if nr > maxVectorLen {
-		return FuncType{}, fmt.Errorf("functype results count %d exceeds %d-element cap", nr, maxVectorLen)
+	if nr > maxFuncTypeLen {
+		return FuncType{}, fmt.Errorf("functype results count %d exceeds %d-element cap", nr, maxFuncTypeLen)
 	}
 	results := make([]ValType, nr)
 	for i := uint32(0); i < nr; i++ {
@@ -216,7 +222,7 @@ func (m *Module) readFuncType(r byteReader) (FuncType, error) {
 // readValType reads the type of a value. Of a typed reference, which is not
 // supported but which a function type that nothing uses may have, it returns the
 // kind alone.
-func (m *Module) readValType(r byteReader) (ValType, error) {
+func (m *Module) readValType(r io.ByteReader) (ValType, error) {
 	b, err := r.ReadByte()
 	if err != nil {
 		return 0, err
@@ -232,7 +238,7 @@ func (m *Module) readValType(r byteReader) (ValType, error) {
 
 // readHeapType reads what a reference refers to, and returns the type of all
 // references to things of that kind.
-func (m *Module) readHeapType(r byteReader) (ValType, error) {
+func (m *Module) readHeapType(r io.ByteReader) (ValType, error) {
 	heap, err := readS64Bits(r, 33)
 	if err != nil {
 		return 0, err

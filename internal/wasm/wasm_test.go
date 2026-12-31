@@ -1856,7 +1856,7 @@ func TestFuncTypeOfImportedMultiple(t *testing.T) {
 
 	funcPayload := []byte{0x01, 0x02} // 1 local func, type 2
 
-	codePayload := []byte{0x01, 0x02, 0x00, 0x0b}
+	codePayload := []byte{0x01, 0x04, 0x00, 0x20, 0x00, 0x0b} // local.get 0
 
 	data := buildModule(
 		encodeSection(1, typePayload),

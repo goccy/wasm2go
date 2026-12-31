@@ -69,9 +69,10 @@ func (v ValType) isAbstractRef() bool { return ValExnref <= v && v <= valNullexn
 // only the kind.
 func (v ValType) IsTypedRef() bool { return v == valRef || v == valRefNull }
 
-// isSubtypeOf reports whether a value of the type v is one of the type t.
+// isSubtypeOf reports whether a value of the type v is one of the type t, which
+// is not known for a typed reference: any reference may be one.
 func (v ValType) isSubtypeOf(t ValType) bool {
-	if v == t {
+	if v == t || v.IsTypedRef() && t.IsRef() || t.IsTypedRef() && v.IsRef() {
 		return true
 	}
 	switch t {

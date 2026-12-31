@@ -597,7 +597,7 @@ func (ls *lowerState) handleOp(op byte, r *wasm.InstrReader) error {
 		ls.unreachable = true
 		return nil
 	case op == wasm.OpRefNull:
-		if _, err := r.ReadByte(); err != nil { // the type
+		if _, err := r.ReadS33(); err != nil { // the heap type
 			return err
 		}
 		ls.push(ls.b.NewValue(ssa.OpRefNull, ssa.TypeRef))
