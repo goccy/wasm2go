@@ -74,14 +74,20 @@ func parse(r io.Reader, m *Module) (*Module, error) {
 		if _, err := io.ReadFull(br, raw); err != nil {
 			return nil, fmt.Errorf("section %d: read payload: %w", id, err)
 		}
-		sr := &readerAt{r: bufio.NewReader(bytes.NewReader(raw))}
+		sr := bytes.NewReader(raw)
 		if err := parseSection(m, id, sr, raw); err != nil {
 			return nil, fmt.Errorf("section %d: %w", id, err)
+		}
+		if id != 0 && sr.Len() != 0 {
+			return nil, fmt.Errorf("section %d: %d bytes are left after its contents", id, sr.Len())
 		}
 	}
 	// The translation has no notion of the memory an instruction names.
 	if n := len(m.MemorySpace()); n > 1 {
 		return nil, fmt.Errorf("the module has %d memories; only one is supported", n)
+	}
+	if err := m.validate(); err != nil {
+		return nil, err
 	}
 	return m, nil
 }
@@ -100,7 +106,7 @@ func readHeader(r byteReader) error {
 	return nil
 }
 
-func parseSection(m *Module, id byte, r byteReader, raw []byte) error {
+func parseSection(m *Module, id byte, r *bytes.Reader, raw []byte) error {
 	switch id {
 	case 0:
 		// Custom sections other than those of DWARF are ignored, and so are
@@ -137,7 +143,7 @@ func parseSection(m *Module, id byte, r byteReader, raw []byte) error {
 	case 9:
 		return parseElementSection(m, r)
 	case 10:
-		return parseCodeSection(m, raw)
+		return parseCodeSection(m, r)
 	case 11:
 		return parseDataSection(m, r)
 	case 12:
@@ -159,8 +165,8 @@ func parseTypeSection(m *Module, r byteReader) error {
 	if n > maxVectorLen {
 		return fmt.Errorf("type section: count %d exceeds %d-element cap", n, maxVectorLen)
 	}
-	m.Types = make([]FuncType, n)
 	for i := uint32(0); i < n; i++ {
+		m.Types = append(m.Types, FuncType{}) // which can refer to itself
 		tag, err := r.ReadByte()
 		if err != nil {
 			return err
@@ -168,7 +174,7 @@ func parseTypeSection(m *Module, r byteReader) error {
 		if tag != 0x60 {
 			return fmt.Errorf("type[%d]: bad tag 0x%02x (want 0x60)", i, tag)
 		}
-		ft, err := readFuncType(r)
+		ft, err := m.readFuncType(r)
 		if err != nil {
 			return fmt.Errorf("type[%d]: %w", i, err)
 		}
@@ -177,7 +183,7 @@ func parseTypeSection(m *Module, r byteReader) error {
 	return nil
 }
 
-func readFuncType(r byteReader) (FuncType, error) {
+func (m *Module) readFuncType(r byteReader) (FuncType, error) {
 	np, err := readU32(r)
 	if err != nil {
 		return FuncType{}, err
@@ -187,11 +193,9 @@ func readFuncType(r byteReader) (FuncType, error) {
 	}
 	params := make([]ValType, np)
 	for i := uint32(0); i < np; i++ {
-		b, err := r.ReadByte()
-		if err != nil {
+		if params[i], err = m.readValType(r); err != nil {
 			return FuncType{}, err
 		}
-		params[i] = ValType(b)
 	}
 	nr, err := readU32(r)
 	if err != nil {
@@ -202,13 +206,45 @@ func readFuncType(r byteReader) (FuncType, error) {
 	}
 	results := make([]ValType, nr)
 	for i := uint32(0); i < nr; i++ {
-		b, err := r.ReadByte()
-		if err != nil {
+		if results[i], err = m.readValType(r); err != nil {
 			return FuncType{}, err
 		}
-		results[i] = ValType(b)
 	}
 	return FuncType{Params: params, Results: results}, nil
+}
+
+// readValType reads the type of a value. Of a typed reference, which is not
+// supported but which a function type that nothing uses may have, it returns the
+// kind alone.
+func (m *Module) readValType(r byteReader) (ValType, error) {
+	b, err := r.ReadByte()
+	if err != nil {
+		return 0, err
+	}
+	t := ValType(b)
+	if t.IsTypedRef() {
+		_, err = m.readHeapType(r)
+	} else if !t.isNumber() && !t.isAbstractRef() {
+		err = fmt.Errorf("unknown type %v", t)
+	}
+	return t, err
+}
+
+// readHeapType reads what a reference refers to, and returns the type of all
+// references to things of that kind.
+func (m *Module) readHeapType(r byteReader) (ValType, error) {
+	heap, err := readS64Bits(r, 33)
+	if err != nil {
+		return 0, err
+	}
+	if heap >= 0 { // the index of a type, which is one of functions
+		return ValFuncref, has("type", uint32(heap), len(m.Types))
+	}
+	t := ValType(heap & 0x7f)
+	if heap < -0x40 || !t.isAbstractRef() {
+		return 0, fmt.Errorf("unknown heap type %d", heap)
+	}
+	return t, nil
 }
 
 func readLimits(r byteReader) (Limits, error) {
@@ -273,15 +309,9 @@ func parseImportSection(m *Module, r byteReader) error {
 				return err
 			}
 		case ImportTable:
-			et, err := r.ReadByte()
-			if err != nil {
-				return err
+			if imp.Table, err = m.readTableType(r); err != nil {
+				return fmt.Errorf("import[%d]: %w", i, err)
 			}
-			lim, err := readLimits(r)
-			if err != nil {
-				return err
-			}
-			imp.Table = TableType{ElemType: ValType(et), Limits: lim}
 		case ImportMemory:
 			lim, err := readLimits(r)
 			if err != nil {
@@ -289,15 +319,9 @@ func parseImportSection(m *Module, r byteReader) error {
 			}
 			imp.Memory = MemoryType{Limits: lim, Is64: lim.Is64}
 		case ImportGlobal:
-			vt, err := r.ReadByte()
-			if err != nil {
-				return err
+			if imp.Global, err = m.readGlobalType(r); err != nil {
+				return fmt.Errorf("import[%d]: %w", i, err)
 			}
-			mut, err := r.ReadByte()
-			if err != nil {
-				return err
-			}
-			imp.Global = GlobalType{Type: ValType(vt), Mutable: mut == 1}
 		case ImportTag:
 			attr, err := r.ReadByte()
 			if err != nil {
@@ -386,17 +410,23 @@ func parseTableSection(m *Module, r byteReader) error {
 	}
 	m.Tables = make([]TableType, n)
 	for i := uint32(0); i < n; i++ {
-		et, err := r.ReadByte()
-		if err != nil {
-			return err
+		if m.Tables[i], err = m.readTableType(r); err != nil {
+			return fmt.Errorf("table[%d]: %w", i, err)
 		}
-		lim, err := readLimits(r)
-		if err != nil {
-			return err
-		}
-		m.Tables[i] = TableType{ElemType: ValType(et), Limits: lim}
 	}
 	return nil
+}
+
+func (m *Module) readTableType(r byteReader) (TableType, error) {
+	et, err := m.readValType(r)
+	if et == 0x40 {
+		return TableType{}, errors.New("an initial value of the elements is not supported")
+	}
+	if err != nil {
+		return TableType{}, err
+	}
+	lim, err := readLimits(r)
+	return TableType{ElemType: et, Limits: lim}, err
 }
 
 func parseMemorySection(m *Module, r byteReader) error {
@@ -428,27 +458,38 @@ func parseGlobalSection(m *Module, r byteReader) error {
 	}
 	m.Globals = make([]Global, 0, n)
 	for i := uint32(0); i < n; i++ {
-		vt, err := r.ReadByte()
+		typ, err := m.readGlobalType(r)
 		if err != nil {
-			return err
+			return fmt.Errorf("global[%d]: %w", i, err)
 		}
-		mut, err := r.ReadByte()
-		if err != nil {
-			return err
+		if typ.Type.IsTypedRef() {
+			return fmt.Errorf("global[%d]: a typed reference is not supported", i)
 		}
 		expr, err := readConstExpr(m, r)
 		if err != nil {
 			return fmt.Errorf("global[%d] init: %w", i, err)
 		}
-		if ValType(vt).IsRef() && expr[0] == OpGlobalGet {
-			return fmt.Errorf("global[%d] init: a reference of an imported global is not supported", i)
+		switch typ.Type { // nothing can read a global of another type of reference
+		case ValFuncref, ValExternref, ValExnref:
+			if expr[0] == OpGlobalGet {
+				return fmt.Errorf("global[%d] init: a reference of an imported global is not supported", i)
+			}
 		}
-		m.Globals = append(m.Globals, Global{
-			Type: GlobalType{Type: ValType(vt), Mutable: mut == 1},
-			Init: expr,
-		})
+		m.Globals = append(m.Globals, Global{Type: typ, Init: expr})
 	}
 	return nil
+}
+
+func (m *Module) readGlobalType(r byteReader) (GlobalType, error) {
+	t, err := m.readValType(r)
+	if err != nil {
+		return GlobalType{}, err
+	}
+	mut, err := r.ReadByte()
+	if mut > 1 {
+		return GlobalType{}, fmt.Errorf("unknown mutability 0x%02x", mut)
+	}
+	return GlobalType{Type: t, Mutable: mut == 1}, err
 }
 
 func parseExportSection(m *Module, r byteReader) error {
@@ -523,6 +564,7 @@ func readElementSegment(m *Module, r byteReader) (ElementSegment, error) {
 			return seg, fmt.Errorf("offset: %w", err)
 		}
 	}
+	seg.ElemType = ValFuncref
 	if flags&3 != 0 {
 		kind, err := r.ReadByte()
 		if err != nil {
@@ -530,6 +572,9 @@ func readElementSegment(m *Module, r byteReader) (ElementSegment, error) {
 		}
 		if t := ValType(kind); exprs && t != ValFuncref && t != ValExternref || !exprs && kind != 0 {
 			return seg, fmt.Errorf("unsupported kind of elements 0x%02x", kind)
+		}
+		if exprs {
+			seg.ElemType = ValType(kind)
 		}
 	}
 	n, err := readU32(r)
@@ -541,7 +586,7 @@ func readElementSegment(m *Module, r byteReader) (ElementSegment, error) {
 	}
 	seg.FuncIdxs = make([]uint32, n)
 	for i := range seg.FuncIdxs {
-		if seg.FuncIdxs[i], err = readElement(m, r, exprs); err != nil {
+		if seg.FuncIdxs[i], err = readElement(m, r, seg.ElemType, exprs); err != nil {
 			return seg, fmt.Errorf("[%d]: %w", i, err)
 		}
 	}
@@ -551,40 +596,34 @@ func readElementSegment(m *Module, r byteReader) (ElementSegment, error) {
 	return seg, nil
 }
 
-// readElement reads an element, a constant expression if isExpr and the index of
-// a function if not. It returns the index of the function that the element
-// refers to, or NullElem.
-func readElement(m *Module, r byteReader, isExpr bool) (uint32, error) {
-	var fn uint32
-	var err error
+// readElement reads an element of the type t, a constant expression if isExpr
+// and the index of a function if not. It returns the index of the function that
+// the element refers to, or NullElem.
+func readElement(m *Module, r byteReader, t ValType, isExpr bool) (uint32, error) {
 	if !isExpr {
-		if fn, err = readU32(r); err != nil {
-			return 0, err
-		}
-	} else {
-		expr, err := readConstExpr(m, r)
+		fn, err := readU32(r)
 		if err != nil {
 			return 0, err
 		}
-		var ok bool
-		if fn, ok = constFunc(expr); !ok {
-			switch expr[0] {
-			case OpRefNull:
-				return NullElem, nil
-			case OpGlobalGet: // of an imported global: readConstExpr replaces the others
-				return 0, fmt.Errorf("a reference of an imported global is not supported")
-			}
-			return 0, fmt.Errorf("opcode 0x%02x gives no reference", expr[0])
-		}
+		return fn, has("function", fn, int(m.NumImportedFuncs)+len(m.Functions))
 	}
-	if int64(fn) >= int64(m.NumImportedFuncs)+int64(len(m.Functions)) {
-		return 0, fmt.Errorf("function %d is out of range", fn)
+	expr, err := readConstExpr(m, r)
+	if err != nil {
+		return 0, err
 	}
-	return fn, nil
+	if expr[0] == OpGlobalGet { // of an imported global: readConstExpr replaces the others
+		return 0, fmt.Errorf("a reference of an imported global is not supported")
+	}
+	if err := m.validateConstExpr(expr, t, nil); err != nil {
+		return 0, err
+	}
+	if fn, ok := constFunc(expr); ok {
+		return fn, nil
+	}
+	return NullElem, nil
 }
 
-func parseCodeSection(m *Module, raw []byte) error {
-	r := bytes.NewReader(raw)
+func parseCodeSection(m *Module, r *bytes.Reader) error {
 	n, err := readU32(r)
 	if err != nil {
 		return err
@@ -600,7 +639,7 @@ func parseCodeSection(m *Module, raw []byte) error {
 		if size > maxFunctionBody {
 			return fmt.Errorf("code[%d]: body size %d exceeds %d-byte cap", i, size, maxFunctionBody)
 		}
-		m.Functions[i].Offset = uint32(len(raw) - r.Len())
+		m.Functions[i].Offset = uint32(int(r.Size()) - r.Len())
 		body := make([]byte, size)
 		if _, err := io.ReadFull(r, body); err != nil {
 			return fmt.Errorf("code[%d]: %w", i, err)
@@ -748,11 +787,11 @@ func readConstExpr(m *Module, r byteReader) ([]byte, error) {
 			}
 			writeULEB(&buf, uint64(v))
 		case 0xd0: // ref.null t
-			t, err := r.ReadByte()
+			t, err := m.readHeapType(r)
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("const expr: %w", err)
 			}
-			buf.WriteByte(t)
+			buf.WriteByte(byte(t))
 		case 0xd2: // ref.func x
 			v, err := readU32(r)
 			if err != nil {

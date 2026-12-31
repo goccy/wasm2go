@@ -1879,6 +1879,10 @@ func (ls *lowerState) callIndirect(call IndirectCall) error {
 		return fmt.Errorf("call_indirect: %w", err)
 	}
 	ft := ls.mod.Types[call.Type]
+	if slices.ContainsFunc(slices.Concat(ft.Params, ft.Results), wasm.ValType.IsTypedRef) {
+		// The function called must be of this type, of which only a part is known.
+		return fmt.Errorf("%w: call_indirect of a type with a typed reference", ErrSSAUnsupported)
+	}
 	if len(ls.stack) < 1+len(ft.Params) {
 		return fmt.Errorf("call_indirect: stack underflow")
 	}

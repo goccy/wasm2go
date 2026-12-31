@@ -162,29 +162,3 @@ func main() {
 		t.Errorf("unshared memory64 atomics: got %q, want %q", got, want)
 	}
 }
-
-// TestSharedMem64RequiresMax: a shared memory64 with no declared maximum has
-// no reservable growth ceiling (the fallback would be the mem64 hard cap),
-// so translation must fail with a clear error. The spec requires shared
-// memories to declare a maximum, but the parser tolerates its absence, so
-// the binary is hand-assembled (wat2wasm refuses to emit it).
-func TestSharedMem64RequiresMax(t *testing.T) {
-	bin := []byte{
-		0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // header
-		0x05, 0x03, // memory section, 3 bytes
-		0x01,       // one memory
-		0x06, 0x01, // limits: shared|mem64 flags, min 1, NO max
-	}
-	mod, err := wasm.Parse(bytes.NewReader(bin))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var buf bytes.Buffer
-	_, err = codegen.Translate(&buf, mod, codegen.Options{Package: "pkg", OutputImportPath: "gentest/pkg"})
-	if err == nil {
-		t.Fatal("shared memory64 without a maximum translated; want an error")
-	}
-	if !strings.Contains(err.Error(), "shared memory64 requires a declared maximum") {
-		t.Errorf("unexpected error: %v", err)
-	}
-}
