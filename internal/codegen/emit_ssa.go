@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/token"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 
@@ -120,9 +121,10 @@ func newSSAEmitter(t *translator) *ssaEmitter {
 //   - Hoist every multiply-referenced value into a `var vN T` declared
 //     at function top, assigned where the value is computed. Single-use
 //     values are inlined into the user site.
-//   - Each block becomes a labeled section. Plain transitions emit a
-//     `goto LN`. If blocks emit `if <cond> { goto Lthen } else { goto Lelse }`.
-//     Ret blocks emit `return <vals...>`. Unreachable blocks are skipped.
+//   - Each block becomes a labeled section, a small one in the arm of the if
+//     or switch that alone goes to it. Plain transitions emit a `goto LN`. If
+//     blocks emit `if <cond> { goto Lthen }; goto Lelse`. Ret blocks emit
+//     `return <vals...>`. Unreachable blocks are skipped.
 //   - Phis at block entry lower to assignments at the END of each
 //     predecessor block, BEFORE the goto / branch. Phi result is the
 //     pre-declared variable; argument is the predecessor-specific value.
@@ -362,24 +364,18 @@ func (em *ssaEmitter) maybeMemBaseRefresh(stmts []ast.Stmt, v *ssa.Value) []ast.
 // emitMultiBlock handles multi-block CFGs using a goto/label form.
 //
 // Algorithm:
-//  1. Walk blocks in reverse-postorder (entry first, then successors
-//     before predecessors-of-merge). For simplicity we use block-id
-//     order, which matches construction order in lower.go.
-//  2. For each value with ≥1 use OR side-effecting OR a phi, declare a
+//  1. For each value with ≥1 use OR side-effecting OR a phi, declare a
 //     `var vN T` hoisted to function top, and assign at definition site
 //     (or at predecessor-block-end for phis).
-//  3. For each block: emit `L<id>:` followed by a do-nothing statement
-//     (Go's `;`), each value's assignment, the phi-assign hooks for
-//     each successor's phis where this block is the pred, and the
-//     terminator (`goto`, `if/goto/goto`, `return`).
+//  2. Emit the blocks along the dominator tree (see emitFrom). For each
+//     block: emit `L<id>:` followed by a do-nothing statement (Go's `;`),
+//     each value's assignment, the phi-assign hooks for each successor's
+//     phis where this block is the pred, and the terminator (`goto`,
+//     `if/goto`, `return`).
 func (em *ssaEmitter) emitMultiBlock(f *ssa.Func) (*ast.BlockStmt, error) {
 	if f.Entry == nil {
 		return nil, fmt.Errorf("ssa emit: func %s has no entry block", f.Name)
 	}
-	// EH catch handlers are landing pads entered by unwinding, not by a CFG
-	// edge, so they cannot be laid out flat. A function with try regions is
-	// emitted as a recover-trampoline (see the len(f.TryRegions) > 0 branch
-	// after the value-decl setup below).
 
 	usage := emit.ComputeValueUsage(f)
 	hoist := emit.ComputeHoist(f, usage)
@@ -455,201 +451,134 @@ func (em *ssaEmitter) emitMultiBlock(f *ssa.Func) (*ast.BlockStmt, error) {
 		return em.emitOp(v, emitExpr)
 	}
 
-	// Precompute the set of blocks that are referenced as goto targets
-	// from another block. The entry block is reached by function
-	// invocation, not goto, so its label is omitted to avoid Go's
-	// "label defined and not used" error.
-	gotoTargets := map[ssa.BlockID]bool{}
-	for _, blk := range f.Blocks {
-		for _, e := range blk.Succs {
-			gotoTargets[e.Block.ID] = true
+	ec := &emitCtx{
+		f: f, hoist: hoist, stagedPhi: stagedPhi, emitExpr: emitExpr,
+		merges: map[ssa.BlockID][]*ssa.Block{}, lines: map[ssa.BlockID]int{}, depth: 1,
+	}
+	idom, order := ssa.DominatorTree(f)
+	for _, b := range slices.Backward(order) {
+		// One for its label or end, two for each arm, and the copies.
+		ec.lines[b.ID] += max(1, 2*len(b.Succs)-1)
+		for _, v := range b.Values {
+			if hoist[v.ID] || v.HasSideEffect() {
+				ec.lines[b.ID]++
+			}
+		}
+		for _, e := range b.Succs {
+			for _, v := range e.Block.Values {
+				if v.Op == ssa.OpPhi && e.Index < len(v.Args) && v.Args[e.Index] != v {
+					ec.lines[b.ID]++
+					if stagedPhi[v.ID] {
+						ec.lines[b.ID]++
+					}
+				}
+			}
+		}
+		if b == f.Entry {
+			break
+		}
+		up := idom[b.ID].ID
+		ec.lines[up] += ec.lines[b.ID]
+		if !ec.enteredOnce(b) {
+			ec.merges[up] = append(ec.merges[up], b)
 		}
 	}
-
-	flatEc := &emitCtx{
-		f: f, hoist: hoist, stagedPhi: stagedPhi,
-		emitExpr: emitExpr, labelSet: gotoTargets,
-	}
-
-	for _, blk := range layoutBlocks(f) {
-		if err := em.emitBlockInto(blk, &body.List, flatEc); err != nil {
-			return nil, err
-		}
+	if err := em.emitFrom(f.Entry, &body.List, ec); err != nil {
+		return nil, err
 	}
 	return body, nil
 }
 
-// layoutBlocks orders the blocks of f for the goto form: the entry first,
-// then each block followed, where that block is not placed yet, by the
-// successor it would fall through to: the only one of a Plain block, the
-// else edge of an If (else its then edge), the default of a BrTable. The
-// goto of that edge then goes to the statement after it, and
-// simplifyJumps drops it (or turns `if c { goto T }; goto E; T:` into
-// `if !c { goto E }`). A block no such chain reaches starts a chain of its
-// own, in the order of f.Blocks.
-func layoutBlocks(f *ssa.Func) []*ssa.Block {
-	placed := make(map[ssa.BlockID]bool, len(f.Blocks))
-	order := make([]*ssa.Block, 0, len(f.Blocks))
-	chain := func(b *ssa.Block) {
-		for b != nil && !placed[b.ID] {
-			placed[b.ID] = true
-			order = append(order, b)
-			b = fallthroughSucc(b, placed)
-		}
-	}
-	chain(f.Entry)
-	for _, b := range f.Blocks {
-		chain(b)
-	}
-	return order
-}
-
-// fallthroughSucc returns the successor b is laid out before (see
-// layoutBlocks), or nil.
-func fallthroughSucc(b *ssa.Block, placed map[ssa.BlockID]bool) *ssa.Block {
-	switch b.Kind {
-	case ssa.BlockPlain:
-		if len(b.Succs) == 1 {
-			return b.Succs[0].Block
-		}
-	case ssa.BlockIf:
-		if len(b.Succs) == 2 {
-			if s := b.Succs[1].Block; !placed[s.ID] {
-				return s
-			}
-			return b.Succs[0].Block
-		}
-	case ssa.BlockBrTable:
-		if b.TableDefault < len(b.Succs) {
-			return b.Succs[b.TableDefault].Block
-		}
-	}
-	return nil
-}
-
-// emitCtx carries the shared per-function goto-emitter state, plus (when `tramp`
-// is set) the recover-trampoline exit protocol used while emitting blocks inside
-// the trampoline closure.
+// emitCtx carries the per-function state of the goto emitter.
 type emitCtx struct {
 	f         *ssa.Func
 	hoist     map[ssa.ValueID]bool
 	stagedPhi map[ssa.ValueID]bool
 	emitExpr  func(*ssa.Value) (ast.Expr, error)
-	labelSet  map[ssa.BlockID]bool // blocks that get a Go label
-
-	tramp *trampCtx
+	// merges has the blocks that are not enteredOnce, by the block that
+	// immediately dominates them, the last in reverse postorder first.
+	merges map[ssa.BlockID][]*ssa.Block
+	// lines is about how many lines the blocks take that a block dominates.
+	lines map[ssa.BlockID]int
+	// depth is how many statement lists the current one is in, with itself.
+	depth int
 }
 
-// trampCtx is the recover-trampoline protocol (see emitTrampoline): a BlockRet
-// records the function return in flags and exits the closure with `return nil`;
-// entering a try body sets its __inTryN flag; any edge LEAVING a try's body
-// clears it. Exit edges — not just edges to the try's Post — matter: a br out
-// of a protected body (a break crossing the try, which is exactly what routes
-// a function to the trampoline) must drop the flag, or a later unrelated
-// throw would misroute into this try's handler.
-type trampCtx struct {
-	retVar   string
-	rvVars   []string
-	entrySet map[ssa.BlockID]string // try-entry block → __inTryN var to set true
-	// edgeClears returns the __inTryN vars to clear on the pred→succ edge
-	// (the trys whose body contains pred but not succ). Nil outside
-	// emitTrampoline.
-	edgeClears func(pred, succ ssa.BlockID) []string
+// enteredOnce reports whether one edge is the only way into b.
+func (ec *emitCtx) enteredOnce(b *ssa.Block) bool {
+	return len(b.Preds) == 1 && b != ec.f.Entry
 }
 
-// edge is ec.edge preceded by the checks the edge carries into a loop
-// (memLoopEntryGuards).
-func (em *ssaEmitter) edge(ec *emitCtx, pred, succ *ssa.Block, predIdx int) ([]ast.Stmt, error) {
-	guards, err := em.memLoopEntryGuards(pred, succ, predIdx, ec.emitExpr)
-	if err != nil {
-		return nil, err
-	}
-	s, err := ec.edge(em, pred, succ, predIdx)
-	if err != nil {
-		return nil, err
-	}
-	return append(guards, s...), nil
+// inPlace reports whether b, a block that is enteredOnce, from an arm of a
+// statement of the current list, is put into that arm. Each of its lines then
+// has a tab more, but there is no `goto L` in the arm and no `L:` in the list,
+// which take 2*depth+10 bytes with their tabs and newlines. So the output gets
+// smaller, and no block is nested deeply.
+func (ec *emitCtx) inPlace(b *ssa.Block) bool {
+	return ec.lines[b.ID] <= 2*ec.depth+10
 }
 
-// edge emits the pred→succ transition: phi edge-copies, the __inTryN clears
-// for every try body this edge leaves (trampoline), then the goto.
-func (ec *emitCtx) edge(em *ssaEmitter, pred, succ *ssa.Block, predIdx int) ([]ast.Stmt, error) {
-	tmp := &ast.BlockStmt{}
-	if err := em.emitPhiAssignsFor(tmp, pred, succ, predIdx, ec.emitExpr, ec.stagedPhi); err != nil {
-		return nil, err
-	}
-	out := tmp.List
-	if ec.tramp != nil && ec.tramp.edgeClears != nil {
-		for _, v := range ec.tramp.edgeClears(pred.ID, succ.ID) {
-			out = append(out, assignBool(v, false))
-		}
-	}
-	out = append(out, &ast.BranchStmt{Tok: token.GOTO, Label: newID(labelForBlock(succ))})
-	return out, nil
-}
-
-// ret emits a BlockRet terminator: a plain `return <vals>` at function level, or
-// — in the trampoline — a flag-set + `return nil` so the return escapes the
-// closure and is re-issued by the trampoline loop.
-func (ec *emitCtx) ret(em *ssaEmitter, blk *ssa.Block) ([]ast.Stmt, error) {
-	nRes := len(ec.f.Sig.Results)
-	results := make([]ast.Expr, nRes)
-	var retVals []*ssa.Value
-	if nRes > 0 {
-		retVals = blk.Values[len(blk.Values)-nRes:]
-		for i, rv := range retVals {
-			if rv.Op != ssa.OpCopy {
-				return nil, fmt.Errorf("ssa emit: expected OpCopy at Ret tail, got %v", rv.Op)
-			}
-			e, err := ec.emitExpr(rv.Args[0])
-			if err != nil {
-				return nil, err
-			}
-			results[i] = e
-		}
-	}
-	if ec.tramp == nil {
-		for i, rv := range retVals {
-			results[i] = em.untypedInt(rv.Args[0], results[i])
-		}
-		return []ast.Stmt{&ast.ReturnStmt{Results: results}}, nil
-	}
-	out := []ast.Stmt{assignBool(ec.tramp.retVar, true)}
-	for i := range results {
-		out = append(out, &ast.AssignStmt{
-			Tok: token.ASSIGN,
-			Lhs: []ast.Expr{newID(ec.tramp.rvVars[i])},
-			Rhs: []ast.Expr{results[i]},
-		})
-	}
-	out = append(out, &ast.ReturnStmt{Results: []ast.Expr{newID("nil")}})
-	return out, nil
-}
-
-func assignBool(name string, v bool) ast.Stmt {
-	lit := "false"
-	if v {
-		lit = "true"
-	}
-	return &ast.AssignStmt{Tok: token.ASSIGN, Lhs: []ast.Expr{newID(name)}, Rhs: []ast.Expr{newID(lit)}}
-}
-
-// emitBlockInto emits one block (label, an optional __inTryN set, values,
-// terminator) into out. It is the single per-block emission path shared by the
-// flat function-level loop and the trampoline closure; ec.tramp selects the exit
-// protocol.
-func (em *ssaEmitter) emitBlockInto(blk *ssa.Block, out *[]ast.Stmt, ec *emitCtx) error {
-	if ec.labelSet[blk.ID] {
+// emitFrom appends b and every block that it dominates to out: in the list of
+// the block that immediately dominates it, or in the arm it is entered from
+// (see inPlace). Every goto to a block comes from a block that its immediate
+// dominator dominates too, which is in the same list or in one inside it, so it
+// does not jump into a list.
+func (em *ssaEmitter) emitFrom(b *ssa.Block, out *[]ast.Stmt, ec *emitCtx) error {
+	for rest := []*ssa.Block{b}; len(rest) > 0; {
+		b := rest[len(rest)-1]
+		rest = rest[:len(rest)-1]
 		*out = append(*out, &ast.LabeledStmt{
-			Label: newID(labelForBlock(blk)),
+			Label: newID(labelForBlock(b)),
 			Stmt:  &ast.EmptyStmt{Implicit: true},
 		})
-	}
-	if ec.tramp != nil {
-		if v := ec.tramp.entrySet[blk.ID]; v != "" {
-			*out = append(*out, assignBool(v, true))
+		if err := em.emitBlockInto(b, out, &rest, ec); err != nil {
+			return err
 		}
 	}
+	return nil
+}
+
+// gotoBlock returns the goto to b.
+func gotoBlock(b *ssa.Block) ast.Stmt {
+	return &ast.BranchStmt{Tok: token.GOTO, Label: newID(labelForBlock(b))}
+}
+
+// edge returns the statements of the edge e from pred, before the goto: the
+// checks it carries into a loop (memLoopEntryGuards) and the copies to the phis.
+func (em *ssaEmitter) edge(ec *emitCtx, pred *ssa.Block, e ssa.Edge) ([]ast.Stmt, error) {
+	guards, err := em.memLoopEntryGuards(pred, e.Block, e.Index, ec.emitExpr)
+	if err != nil {
+		return nil, err
+	}
+	tmp := &ast.BlockStmt{List: guards}
+	err = em.emitPhiAssignsFor(tmp, pred, e.Block, e.Index, ec.emitExpr, ec.stagedPhi)
+	return tmp.List, err
+}
+
+// retStmt returns the return statement of blk, a BlockRet.
+func (em *ssaEmitter) retStmt(blk *ssa.Block, ec *emitCtx) (ast.Stmt, error) {
+	nRes := len(ec.f.Sig.Results)
+	results := make([]ast.Expr, nRes)
+	for i, rv := range blk.Values[len(blk.Values)-nRes:] {
+		if rv.Op != ssa.OpCopy {
+			return nil, fmt.Errorf("ssa emit: expected OpCopy at Ret tail, got %v", rv.Op)
+		}
+		e, err := ec.emitExpr(rv.Args[0])
+		if err != nil {
+			return nil, err
+		}
+		results[i] = em.untypedInt(rv.Args[0], e)
+	}
+	return &ast.ReturnStmt{Results: results}, nil
+}
+
+// emitBlockInto appends the values and the end of blk to out. It adds the
+// blocks that blk immediately dominates and that are not in an arm to rest, of
+// which the last one follows: that is the one blk goes to after an if or
+// switch, and then come the merges. What the arms go to is written after
+// everything else in the list, so that it does not part a block from the merge
+// that it goes on to.
+func (em *ssaEmitter) emitBlockInto(blk *ssa.Block, out *[]ast.Stmt, rest *[]*ssa.Block, ec *emitCtx) error {
 	if mask, ok := em.spinHeaders[blk.ID]; ok {
 		*out = append(*out, em.spinGuardStmts(mask)...)
 	}
@@ -659,19 +588,33 @@ func (em *ssaEmitter) emitBlockInto(blk *ssa.Block, out *[]ast.Stmt, ec *emitCtx
 		return err
 	}
 	*out = append(*out, vals...)
-	begin := len(*out)
-	defer func() { em.markStmts(endValue(ec.f, blk), (*out)[begin:]...) }()
-
+	end := func(stmts ...ast.Stmt) {
+		em.markStmts(endValue(ec.f, blk), stmts...)
+		*out = append(*out, stmts...)
+	}
+	arm := func(e ssa.Edge) ([]ast.Stmt, error) {
+		stmts, err := em.edge(ec, blk, e)
+		if err != nil {
+			return nil, err
+		}
+		if ec.enteredOnce(e.Block) {
+			if ec.inPlace(e.Block) {
+				ec.depth++
+				err = em.emitFrom(e.Block, &stmts, ec)
+				ec.depth--
+				return stmts, err
+			}
+			*rest = slices.Insert(*rest, 0, e.Block)
+		}
+		return append(stmts, gotoBlock(e.Block)), nil
+	}
+	var last ssa.Edge // the one that is not in an arm
 	switch blk.Kind {
 	case ssa.BlockPlain:
 		if len(blk.Succs) != 1 {
 			return fmt.Errorf("ssa emit: Plain block b%d has %d successors", blk.ID, len(blk.Succs))
 		}
-		s, err := em.edge(ec, blk, blk.Succs[0].Block, blk.Succs[0].Index)
-		if err != nil {
-			return err
-		}
-		*out = append(*out, s...)
+		last = blk.Succs[0]
 	case ssa.BlockIf:
 		if len(blk.Succs) != 2 || blk.Control == nil {
 			return fmt.Errorf("ssa emit: malformed If block b%d", blk.ID)
@@ -680,19 +623,12 @@ func (em *ssaEmitter) emitBlockInto(blk *ssa.Block, out *[]ast.Stmt, ec *emitCtx
 		if err != nil {
 			return err
 		}
-		thenS, err := em.edge(ec, blk, blk.Succs[0].Block, blk.Succs[0].Index)
+		then, err := arm(blk.Succs[0])
 		if err != nil {
 			return err
 		}
-		elseS, err := em.edge(ec, blk, blk.Succs[1].Block, blk.Succs[1].Index)
-		if err != nil {
-			return err
-		}
-		*out = append(*out, &ast.IfStmt{
-			Cond: condExpr,
-			Body: &ast.BlockStmt{List: thenS},
-			Else: &ast.BlockStmt{List: elseS},
-		})
+		end(&ast.IfStmt{Cond: condExpr, Body: &ast.BlockStmt{List: then}})
+		last = blk.Succs[1]
 	case ssa.BlockBrTable:
 		if blk.Control == nil || len(blk.Succs) == 0 || len(blk.TableCases) != len(blk.Succs) {
 			return fmt.Errorf("ssa emit: malformed BrTable block b%d", blk.ID)
@@ -703,38 +639,51 @@ func (em *ssaEmitter) emitBlockInto(blk *ssa.Block, out *[]ast.Stmt, ec *emitCtx
 		}
 		swBody := &ast.BlockStmt{}
 		for si, e := range blk.Succs {
-			arm, err := em.edge(ec, blk, e.Block, e.Index)
+			if si == blk.TableDefault {
+				last = e
+				continue
+			}
+			body, err := arm(e)
 			if err != nil {
 				return err
 			}
-			var caseExprs []ast.Expr
-			if si != blk.TableDefault {
-				caseExprs = make([]ast.Expr, len(blk.TableCases[si]))
-				for ci, cv := range blk.TableCases[si] {
-					caseExprs[ci] = &ast.BasicLit{Kind: token.INT, Value: fmt.Sprintf("%d", cv)}
-				}
+			caseExprs := make([]ast.Expr, len(blk.TableCases[si]))
+			for ci, cv := range blk.TableCases[si] {
+				caseExprs[ci] = &ast.BasicLit{Kind: token.INT, Value: fmt.Sprintf("%d", cv)}
 			}
-			swBody.List = append(swBody.List, &ast.CaseClause{List: caseExprs, Body: arm})
+			swBody.List = append(swBody.List, &ast.CaseClause{List: caseExprs, Body: body})
 		}
-		*out = append(*out, &ast.SwitchStmt{Tag: selExpr, Body: swBody})
+		end(&ast.SwitchStmt{Tag: selExpr, Body: swBody})
 	case ssa.BlockRet:
-		s, err := ec.ret(em, blk)
+		s, err := em.retStmt(blk, ec)
 		if err != nil {
 			return err
 		}
-		*out = append(*out, em.stepsStore()...)
-		*out = append(*out, s...)
+		end(append(em.stepsStore(), s)...)
+		return nil
 	case ssa.BlockUnreachable:
-		*out = append(*out, em.trapStmts(blk)...)
+		end(em.trapStmts(blk)...)
+		return nil
 	case ssa.BlockThrow:
 		ts, err := em.throwStmt(blk, ec.emitExpr)
 		if err != nil {
 			return err
 		}
-		*out = append(*out, em.stepsStore()...)
-		*out = append(*out, ts)
+		end(append(em.stepsStore(), ts)...)
+		return nil
 	default:
 		return fmt.Errorf("ssa emit: unknown block kind %v on b%d", blk.Kind, blk.ID)
+	}
+	stmts, err := em.edge(ec, blk, last)
+	if err != nil {
+		return err
+	}
+	*out = append(*out, stmts...)
+	*rest = append(*rest, ec.merges[blk.ID]...)
+	if ec.enteredOnce(last.Block) {
+		*rest = append(*rest, last.Block)
+	} else {
+		*out = append(*out, gotoBlock(last.Block))
 	}
 	return nil
 }

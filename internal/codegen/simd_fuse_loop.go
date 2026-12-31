@@ -329,19 +329,24 @@ func (sc *simdScalarizer) loopReject(tag string) (ast.Stmt, bool) {
 //
 //	L: ;
 //	   <body...; d = c - K>
-//	   if <exit test> { <bumps/carries; c = d>; goto L } else { goto Lexit }
+//	   if <exit test> { <bumps/carries; c = d>; goto L }
+//	   <exit copies>; goto Lexit
 //
 // which is the do-while shape with the branches spelled as jumps —
 // and exactly where the big mul_mat hosts' INLINED kernel loops
 // land, so skipping it leaves the hottest loops at the window
-// boundary. The span converts to a synthetic ForStmt (goto L ->
-// continue, goto Lexit -> break) and reuses the whole upgrade; on
-// success the emitted replacement keeps the label (it is a loop
-// ENTRY other code jumps to) and ends with the exit jump.
+// boundary. In place of the goto there may be Lexit itself, the label
+// of a block that follows (see emitBlockInto). The backedge is always
+// in the arm: the lowering makes a new block for the way on after a
+// branch, so a block is never its own false successor.
+// The span converts to a synthetic ForStmt (goto L -> continue, the
+// exit -> break) and reuses the whole upgrade; on success the emitted
+// replacement keeps the label (it is a loop ENTRY other code jumps to)
+// and the exit is what comes next in list.
 //
 // list[i] must be the label. Returns the replacement statements and
 // the number of input statements consumed.
-func (sc *simdScalarizer) tryFuseGotoLoop(list []ast.Stmt, i int, prelude *[]ast.Stmt) ([]ast.Stmt, int, bool) {
+func (sc *simdScalarizer) tryFuseGotoLoop(list []ast.Stmt, i int) ([]ast.Stmt, int, bool) {
 	lbl, ok := list[i].(*ast.LabeledStmt)
 	if !ok {
 		return nil, 0, false
@@ -354,64 +359,33 @@ func (sc *simdScalarizer) tryFuseGotoLoop(list []ast.Stmt, i int, prelude *[]ast
 	// side entry would skip the hoisted region — and no nested jumps).
 	j := i + 1
 	for ; j < len(list); j++ {
-		switch s := list[j].(type) {
-		case *ast.AssignStmt:
-			continue
-		case *ast.IfStmt:
-			if s.Else == nil {
-				return nil, 0, false
-			}
-		default:
-			return nil, 0, false
+		if _, ok := list[j].(*ast.AssignStmt); !ok {
+			break
 		}
-		break
 	}
 	if j >= len(list) {
 		return nil, 0, false
 	}
-	term := list[j].(*ast.IfStmt)
-	// Both arms must end in gotos; the backedge names our label.
-	armGoto := func(bs *ast.BlockStmt) (*ast.Ident, []ast.Stmt, bool) {
-		if bs == nil || len(bs.List) == 0 {
-			return nil, nil, false
-		}
-		br, ok := bs.List[len(bs.List)-1].(*ast.BranchStmt)
-		if !ok || br.Tok != token.GOTO || br.Label == nil {
-			return nil, nil, false
-		}
-		return br.Label, bs.List[:len(bs.List)-1], true
-	}
-	elseBlk, _ := term.Else.(*ast.BlockStmt)
-	thenLbl, thenPre, tok1 := armGoto(term.Body)
-	elseLbl, elsePre, tok2 := armGoto(elseBlk)
-	if !tok1 || !tok2 {
+	term, ok := list[j].(*ast.IfStmt)
+	if !ok || term.Else != nil {
 		return nil, 0, false
 	}
-	var contPre, brkPre []ast.Stmt
-	var exit *ast.Ident
-	var contFirst bool
-	switch {
-	case thenLbl.Name == lbl.Label.Name && elseLbl.Name != lbl.Label.Name:
-		contPre, brkPre, exit, contFirst = thenPre, elsePre, elseLbl, true
-	case elseLbl.Name == lbl.Label.Name && thenLbl.Name != lbl.Label.Name:
-		contPre, brkPre, exit, contFirst = elsePre, thenPre, thenLbl, false
-	default:
+	// The backedge names our label. What follows leaves the loop.
+	back, contPre := jumpOf(term.Body.List)
+	exit, brkPre := jumpOf(list[j+1:])
+	if back == nil || back.Name != lbl.Label.Name || exit == nil {
 		return nil, 0, false
 	}
 	// Synthesize the structured do-while and reuse the upgrade. The
 	// arm contents are shared (not copied): on failure nothing was
 	// mutated, on success the originals are discarded wholesale.
-	contArm := append(append([]ast.Stmt{}, contPre...), &ast.BranchStmt{Tok: token.CONTINUE})
-	brkArm := append(append([]ast.Stmt{}, brkPre...), &ast.BranchStmt{Tok: token.BREAK})
-	var synthIf *ast.IfStmt
-	if contFirst {
-		synthIf = &ast.IfStmt{Cond: term.Cond, Body: &ast.BlockStmt{List: contArm}, Else: &ast.BlockStmt{List: brkArm}}
-	} else {
-		synthIf = &ast.IfStmt{Cond: term.Cond, Body: &ast.BlockStmt{List: brkArm}, Else: &ast.BlockStmt{List: contArm}}
-	}
 	synth := &ast.ForStmt{Body: &ast.BlockStmt{List: append(
 		append([]ast.Stmt{}, list[i+1:j]...),
-		synthIf,
+		&ast.IfStmt{
+			Cond: term.Cond,
+			Body: &ast.BlockStmt{List: append(slices.Clone(contPre), &ast.BranchStmt{Tok: token.CONTINUE})},
+			Else: &ast.BlockStmt{List: append(slices.Clone(brkPre), &ast.BranchStmt{Tok: token.BREAK})},
+		},
 		&ast.BranchStmt{Tok: token.BREAK},
 	)}}
 	// The hoisted invariants must sit AFTER the label: the label is a
@@ -422,11 +396,26 @@ func (sc *simdScalarizer) tryFuseGotoLoop(list []ast.Stmt, i int, prelude *[]ast
 	if !ok {
 		return nil, 0, false
 	}
-	_ = prelude
 	out := []ast.Stmt{&ast.LabeledStmt{Label: lbl.Label, Stmt: &ast.EmptyStmt{}}}
 	out = append(out, hoisted...)
-	out = append(out, repl, &ast.BranchStmt{Tok: token.GOTO, Label: exit})
-	return out, j - i + 1, true
+	return append(out, repl), j + 1 + len(brkPre) - i, true
+}
+
+// jumpOf returns where the edge goes to that list begins with, in the goto
+// form, and the statements before that: the edge ends with a goto, or with the
+// label of a block that follows in place. It returns nil if there is neither.
+func jumpOf(list []ast.Stmt) (to *ast.Ident, pre []ast.Stmt) {
+	for i, st := range list {
+		switch s := st.(type) {
+		case *ast.BranchStmt:
+			if s.Tok == token.GOTO {
+				return s.Label, list[:i]
+			}
+		case *ast.LabeledStmt:
+			return s.Label, list[:i]
+		}
+	}
+	return nil, nil
 }
 
 // blankFor returns n blank identifiers for a keep-alive assignment.

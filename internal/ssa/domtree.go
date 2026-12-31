@@ -10,8 +10,14 @@ package ssa
 // Entry block itself; every other reachable block maps to its unique
 // immediate dominator.
 func Dominators(f *Func) map[BlockID]*Block {
-	idom, _ := iterativeDom(f.Entry, cfgSuccs, f.Blocks)
+	idom, _ := DominatorTree(f)
 	return idom
+}
+
+// DominatorTree returns the Dominators of f, and its reachable blocks in
+// reverse postorder.
+func DominatorTree(f *Func) (map[BlockID]*Block, []*Block) {
+	return iterativeDom(f.Entry, cfgSuccs, f.Blocks)
 }
 
 // cfgSuccs is the plain successor list. Branch-based exception handling
@@ -68,9 +74,9 @@ func PostDominators(f *Func) map[BlockID]*Block {
 
 // iterativeDom runs Cooper-Harvey-Kennedy over a CFG defined by `root`
 // and a successor function. `all` is every node (used only to size
-// maps). Returns the immediate-dominator map and the reverse-postorder
-// numbering.
-func iterativeDom(root *Block, succs func(*Block) []*Block, all []*Block) (map[BlockID]*Block, map[BlockID]int) {
+// maps). Returns the immediate-dominator map and the reachable blocks in
+// reverse postorder.
+func iterativeDom(root *Block, succs func(*Block) []*Block, all []*Block) (map[BlockID]*Block, []*Block) {
 	// Reverse-postorder via iterative DFS.
 	seen := map[BlockID]bool{}
 	var post []*Block
@@ -148,7 +154,7 @@ func iterativeDom(root *Block, succs func(*Block) []*Block, all []*Block) (map[B
 			}
 		}
 	}
-	return idom, rpoNum
+	return idom, rpo
 }
 
 // BackEdges returns the CFG back-edges: an edge src→dst where dst
