@@ -26,7 +26,7 @@ import (
 //
 // The inline form collapses an access to a single expression:
 //
-//	*(*T)(unsafe.Add(unsafe.Pointer(unsafe.SliceData(m.Memory)), uintptr(uint32(base)+offset)))
+//	*(*T)(unsafe.Add(unsafe.Add(unsafe.Pointer(unsafe.SliceData(m.Memory)), uint32(base)), offset))
 //
 // Every step is a Go compiler intrinsic — no CALL, no PC++. The
 // shared slice header (m.Memory) is read fresh on every access so
@@ -64,7 +64,7 @@ import (
 
 // emitMemLoadExpr renders the read expression for an OpLoad* value.
 //
-//	full-width:        *(*T)(unsafe.Add(..., uintptr(uint32(base)+offset)))
+//	full-width:        *(*T)(unsafe.Add(unsafe.Add(..., uint32(base)), offset))
 //	with outer cast:   <outerCast>(*(*T)(unsafe.Add(...)))
 //
 // The outer cast handles wasm's sub-word sign- or zero-extension
@@ -131,7 +131,7 @@ func (em *ssaEmitter) emitMemStoreStmt(v *ssa.Value, emitExpr func(*ssa.Value) (
 // unsafeDerefExpr builds the typed-pointer dereference used as both
 // the load source and the store destination:
 //
-//	*(*<elemType>)(unsafe.Add(m.M, <off>))
+//	*(*<elemType>)(<memPtrExpr>)
 //
 // m.M is the per-Module unsafe.Pointer cache populated by New() and
 // kept current by memoryGrow's reallocate path. Reslice grows leave
@@ -141,8 +141,19 @@ func (em *ssaEmitter) emitMemStoreStmt(v *ssa.Value, emitExpr func(*ssa.Value) (
 // before returning to the caller. The result is one shared pointer
 // every load/store can deref without any per-function prologue or
 // per-call refresh statements.
+func (em *ssaEmitter) unsafeDerefExpr(spec memOpSpec, baseExpr ast.Expr, offset uint64, baseVal *ssa.Value) ast.Expr {
+	castFn := &ast.ParenExpr{X: &ast.StarExpr{X: newID(spec.elemType)}}
+	cast := &ast.CallExpr{Fun: castFn, Args: []ast.Expr{em.memPtrExpr(baseExpr, offset, baseVal)}}
+	return &ast.StarExpr{X: cast}
+}
+
+// memPtrExpr returns the pointer to the byte at baseExpr plus the static
+// offset of an access:
 //
-// The <off> argument is passed to unsafe.Add directly — Add's signature
+//	unsafe.Add(m.M, <addr>)
+//	unsafe.Add(unsafe.Add(m.M, <addr>), <off>)
+//
+// The arguments are passed to unsafe.Add directly — Add's signature
 // is `Add(ptr Pointer, len IntegerType) Pointer` and the spec already
 // performs the implicit uintptr conversion, so the caller does not need
 // to wrap it. wasm i32 addresses are semantically unsigned 32-bit, so
@@ -152,15 +163,16 @@ func (em *ssaEmitter) emitMemStoreStmt(v *ssa.Value, emitExpr func(*ssa.Value) (
 //
 // Registers "unsafe" with the translator so the generated file picks
 // up the import.
-func (em *ssaEmitter) unsafeDerefExpr(spec memOpSpec, baseExpr ast.Expr, offset uint64, baseVal *ssa.Value) ast.Expr {
+func (em *ssaEmitter) memPtrExpr(baseExpr ast.Expr, offset uint64, baseVal *ssa.Value) ast.Expr {
 	em.useImport("unsafe")
-	added := &ast.CallExpr{
-		Fun:  &ast.SelectorExpr{X: newID("unsafe"), Sel: newID("Add")},
-		Args: []ast.Expr{em.memBasePtrExpr(), em.memOffsetExpr(baseExpr, offset, baseVal)},
+	ptr := em.memBasePtrExpr()
+	addr, off := em.memOffsetExpr(baseExpr, offset, baseVal)
+	for _, n := range []ast.Expr{addr, off} {
+		if n != nil {
+			ptr = &ast.CallExpr{Fun: &ast.SelectorExpr{X: newID("unsafe"), Sel: newID("Add")}, Args: []ast.Expr{ptr, n}}
+		}
 	}
-	castFn := &ast.ParenExpr{X: &ast.StarExpr{X: newID(spec.elemType)}}
-	cast := &ast.CallExpr{Fun: castFn, Args: []ast.Expr{added}}
-	return &ast.StarExpr{X: cast}
+	return ptr
 }
 
 // memBasePtrExpr returns the expression for the linear-memory base
@@ -180,7 +192,10 @@ func (em *ssaEmitter) memBasePtrExpr() ast.Expr {
 	return &ast.SelectorExpr{X: newID("m"), Sel: newID("M")}
 }
 
-// memOffsetExpr returns the integer offset passed to unsafe.Add. It
+// memOffsetExpr returns the integers passed to unsafe.Add: the address, and
+// the static offset where it is added on its own (else nil). The two are not
+// added as uint32: their sum may pass 2^32, which is out of bounds, and gc
+// computes an address with several offsets once this way. It
 // elides redundant casts and routes large constant offsets through
 // the package-level _consts table:
 //
@@ -197,9 +212,9 @@ func (em *ssaEmitter) memBasePtrExpr() ast.Expr {
 //     already hold the full uintptr bit pattern).
 //   - Runtime int32 baseExprs are wrapped in uint32(...) for the same
 //     zero-extension guarantee.
-func (em *ssaEmitter) memOffsetExpr(baseExpr ast.Expr, offset uint64, baseVal *ssa.Value) ast.Expr {
+func (em *ssaEmitter) memOffsetExpr(baseExpr ast.Expr, offset uint64, baseVal *ssa.Value) (addr, off ast.Expr) {
 	if em.mem64 {
-		return em.memOffsetExpr64(baseExpr, offset, baseVal)
+		return em.memOffsetExpr64(baseExpr, offset, baseVal), nil
 	}
 	n, ok := constInt32(baseExpr)
 	if !ok {
@@ -222,9 +237,9 @@ func (em *ssaEmitter) memOffsetExpr(baseExpr ast.Expr, offset uint64, baseVal *s
 		// the runtime cast path with an explicit uint32 wrap so wasm's
 		// unsigned-i32 address semantics survive Go's sign-extension
 		// to uintptr.
-		addr := ast.Expr(&ast.CallExpr{Fun: newID("uint32"), Args: []ast.Expr{baseExpr}})
+		addr = &ast.CallExpr{Fun: newID("uint32"), Args: []ast.Expr{baseExpr}}
 		if offset != 0 {
-			var off ast.Expr = uintLit(offset)
+			off = uintLit(offset)
 			// A large static offset added to a runtime index must NOT be
 			// emitted as a bare immediate: the gc ARM64 backend fuses
 			// adjacent f64 loads at a common base into an FLDPD (load-pair)
@@ -233,14 +248,12 @@ func (em *ssaEmitter) memOffsetExpr(baseExpr ast.Expr, offset uint64, baseVal *s
 			// ("constant is not in pool"). Routing the offset through the
 			// _consts table forces a runtime memory load, so the backend
 			// keeps the offset in a register (register-offset LDR) and no
-			// out-of-range immediate is ever formed. uint32(...) preserves
-			// the wasm unsigned-i32 wrap of the index+offset addition.
+			// out-of-range immediate is ever formed.
 			if offset >= largeConstThreshold && em.t != nil {
-				off = &ast.CallExpr{Fun: newID("uint32"), Args: []ast.Expr{em.constsIndexExpr(offset)}}
+				off = em.constsIndexExpr(offset)
 			}
-			addr = &ast.BinaryExpr{X: addr, Op: token.ADD, Y: off}
 		}
-		return addr
+		return addr, off
 	}
 	total := uint64(uint32(n)) + offset
 	// Large positive offsets land in the table. Negative-int32
@@ -249,12 +262,12 @@ func (em *ssaEmitter) memOffsetExpr(baseExpr ast.Expr, offset uint64, baseVal *s
 	// as uint64, and the table entry stores the full pattern so we
 	// don't need the uint32 wrap on the access site.
 	if total >= largeConstThreshold && em.t != nil {
-		return em.constsIndexExpr(total)
+		return em.constsIndexExpr(total), nil
 	}
 	if n >= 0 {
-		return uintLit(total)
+		return uintLit(total), nil
 	}
-	return &ast.CallExpr{Fun: newID("uint32"), Args: []ast.Expr{uintLit(total)}}
+	return &ast.CallExpr{Fun: newID("uint32"), Args: []ast.Expr{uintLit(total)}}, nil
 }
 
 // memOffsetExpr64 is memOffsetExpr for a memory64 module: the address
@@ -723,14 +736,7 @@ func (em *ssaEmitter) emitAtomicInline(v *ssa.Value, emitExpr func(*ssa.Value) (
 	if err != nil {
 		return nil, false, err
 	}
-	em.useImport("unsafe")
-	added := &ast.CallExpr{
-		Fun: &ast.SelectorExpr{X: newID("unsafe"), Sel: newID("Add")},
-		Args: []ast.Expr{
-			em.memBasePtrExpr(),
-			em.memOffsetExpr(baseExpr, offU, v.Args[0]),
-		},
-	}
+	added := em.memPtrExpr(baseExpr, offU, v.Args[0])
 	if spec.rmw != "" {
 		expr, err := em.emitAtomicRmw(v, spec, added, emitExpr)
 		return expr, err == nil, err

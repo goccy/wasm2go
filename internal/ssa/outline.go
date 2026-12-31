@@ -504,7 +504,7 @@ func outlineScalarType(t Type) bool {
 // extracted body instead of passing as parameters.
 func isOutlineConst(v *Value) bool {
 	switch v.Op {
-	case OpConst32, OpConst64, OpConstF32, OpConstF64:
+	case OpConst32, OpConst64, OpConstF32, OpConstF64, OpHiddenConst32:
 		return true
 	}
 	return false

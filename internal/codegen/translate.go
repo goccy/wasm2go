@@ -3637,19 +3637,9 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32, fn wasm.Function) (*ast.B
 		// emits correctly either way.
 		fmt.Fprintf(os.Stderr, "wasm2go: SSA fixpoint cap reached at function %s\n", t.funcName(funcIdx))
 	}
-	// FoldMemAddend runs ONCE after the fixpoint, never inside it: it
-	// requires that no later ConstProp can constify the base it leaves
-	// behind (see the pass doc for the wraparound hazard). It moves
-	// large constant addends of access bases into the AuxInt offset so
-	// the emitter's _consts-table guard sees them — a constant that
-	// stays in the base sum bypasses the guard and can fail to
-	// assemble on arm64 ("constant is not in pool").
-	if pass.FoldMemAddend(ssaFn, largeConstThreshold) {
-		pass.DCE(ssaFn)
-	}
 	// Bounds-check coalescing for v128 load groups. After the fixpoint
-	// and FoldMemAddend so the address expressions it groups on are in
-	// their final constant-folded shape. The coalesced check is exact
+	// so the address expressions it groups on are in their final
+	// constant-folded shape. The coalesced check is exact
 	// only while memSize stays below the wasmMemHardCap margin under
 	// 2^32 (see the helper's doc); growth is capped there by
 	// memoryGrow, but a module whose declared MINIMUM already exceeds
@@ -3697,9 +3687,9 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32, fn wasm.Function) (*ast.B
 	if pass.MergeF16Stores(ssaFn) {
 		pass.DCE(ssaFn)
 	}
-	if pass.FuseF16CvtStores(ssaFn, t.mod.Memory64()) {
-		pass.DCE(ssaFn)
-	}
+	pass.FuseF16CvtStores(ssaFn, t.mod.Memory64())
+	pass.HideMemAddends(ssaFn, int64(largeConstThreshold))
+	pass.DCE(ssaFn)
 	ssa.Compact(ssaFn)
 	t.curOutlineFunc = funcIdx
 	if err := t.maybeOutline(ssaFn); err != nil {

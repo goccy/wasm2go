@@ -137,7 +137,7 @@ jobs:
         run: go test -count=1 -race ./internal/codegen/helpers/
 
       - name: Test the out-of-bounds traps
-        run: go test -count=1 -run '^(TestOutOfBoundsAccessTraps|TestOutOfBoundsStartSectionTraps|TestMemory64OutOfBoundsAccessTraps|TestMem64ExactBounds|TestMem64LoopEntryBounds|TestMem64BeyondFourGiB)$' ./transpile/
+        run: go test -count=1 -run '^(TestOutOfBoundsAccessTraps|TestOutOfBoundsStartSectionTraps|TestAddressPlusOffsetPast4GiBTraps|TestMemory64OutOfBoundsAccessTraps|TestMem64ExactBounds|TestMem64LoopEntryBounds|TestMem64BeyondFourGiB)$' ./transpile/
 
   lint:
     runs-on: ubuntu-latest
