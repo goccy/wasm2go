@@ -113,18 +113,24 @@ const linearMemoryGuardBytes = 1<<32 + 1<<16
 // a request the host cannot place fails when it is mapped).
 const memReserveMax64 = 1 << 47
 
-// memory64DefaultMax is the limit of a memory64 memory that declares no
-// maximum, unless Options.Memory64Max gives another: 4 GiB.
+// memory64DefaultMax is the limit of a memory64 memory without a
+// reachableMax, unless Options.Memory64Max gives another: 4 GiB.
 const memory64DefaultMax = 1 << 32
 
 // linearMemoryLimit is the most bytes the module's linear memory may grow
 // to, the limit of its reservation. A wasm32 memory's is 4 GiB, which its
 // addresses cannot pass, so its accesses need no check. A memory64
 // memory's is its declared maximum, or Options.Memory64Max
-// (memory64DefaultMax) when it declares none; the generated code compares
-// memory64 addresses with it as a constant. Translate has refused the
-// modules whose limit is not usable (validateMemory64Limit).
+// (memory64DefaultMax) when it has no reachableMax; the generated code
+// compares memory64 addresses with it as a constant.
+// Translate has refused the modules whose limit is not usable
+// (validateMemory64Limit).
 func (t *translator) linearMemoryLimit() uint64 { return memory64Limit(t.mod, t.opts) }
+
+// reachableMax reports whether a memory64 memory with the limits l declares a
+// maximum of at most memReserveMax64. A maximum is only a bound, memory.grow
+// may fail before it, so one that cannot be reached is like none.
+func reachableMax(l wasm.Limits) bool { return l.HasMax && l.Max <= memReserveMax64>>16 }
 
 // memInstanceLimit reports whether the module's memory64 accesses are
 // compared with each instance's own limit, its maxMem, rather than with
@@ -139,7 +145,7 @@ func memory64Limit(mod *wasm.Module, opts Options) uint64 {
 		return 1 << 32
 	}
 	switch l := mod.MemorySpace()[0].Limits; {
-	case l.HasMax:
+	case reachableMax(l):
 		return l.Max * 65536
 	case opts.Memory64Max != 0:
 		return (opts.Memory64Max + 0xffff) &^ 0xffff
@@ -148,21 +154,18 @@ func memory64Limit(mod *wasm.Module, opts Options) uint64 {
 }
 
 // validateMemory64Limit reports why mod cannot be translated with opts: a
-// memory64 limit past memReserveMax64, or below the memory's declared
+// Memory64Max past memReserveMax64, or a limit below the memory's declared
 // minimum.
 func validateMemory64Limit(mod *wasm.Module, opts Options) error {
 	if !mod.Memory64() || len(mod.MemorySpace()) == 0 {
 		return nil
 	}
 	l := mod.MemorySpace()[0].Limits
-	switch {
-	case l.HasMax && l.Max > memReserveMax64>>16:
-		return fmt.Errorf("wasm2go: the memory64 memory declares a maximum of %d pages, more than the %d bytes a reservation of address space may hold", l.Max, uint64(memReserveMax64))
-	case !l.HasMax && opts.Memory64Max > memReserveMax64:
+	if !reachableMax(l) && opts.Memory64Max > memReserveMax64 {
 		return fmt.Errorf("wasm2go: Memory64Max %d is more than the %d bytes a reservation of address space may hold", opts.Memory64Max, uint64(memReserveMax64))
 	}
 	if limit := memory64Limit(mod, opts); l.Min > limit>>16 {
-		return fmt.Errorf("wasm2go: the memory64 memory's minimum of %d pages exceeds its limit of %d bytes (Memory64Max, -memory64-max, sets the limit of a memory that declares no maximum)", l.Min, limit)
+		return fmt.Errorf("wasm2go: the memory64 memory's minimum of %d pages exceeds its limit of %d bytes (Memory64Max, -memory64-max, sets the limit of a memory that declares no maximum, or one that cannot be reached)", l.Min, limit)
 	}
 	return nil
 }
