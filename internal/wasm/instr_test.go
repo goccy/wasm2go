@@ -1,6 +1,7 @@
 package wasm
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math"
 	"slices"
@@ -59,46 +60,61 @@ func TestInstrReaderCatches(t *testing.T) {
 	}
 }
 
-// TestInstrReaderLEB covers the LEB128 readers: unsigned u32/u64
-// (incl. overflow) and signed sN over a range of bit widths.
-func TestInstrReaderLEB(t *testing.T) {
-	// u32: 624485 = 0xe5 0x8e 0x26 in unsigned LEB128.
-	r := NewInstrReader([]byte{0xe5, 0x8e, 0x26})
-	if v, err := r.ReadU32(); err != nil || v != 624485 {
-		t.Errorf("ReadU32=%d,%v want 624485", v, err)
-	}
-	// u32 overflow: a value > 0xffffffff must error.
-	rov := NewInstrReader([]byte{0x80, 0x80, 0x80, 0x80, 0x10})
-	if _, err := rov.ReadU32(); err == nil {
-		t.Error("ReadU32 should reject a value over 2^32")
-	}
-	// u64 overflow: 10+ continuation bytes.
-	rbad := NewInstrReader([]byte{0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01})
-	if _, err := rbad.ReadU64(); err == nil {
-		t.Error("ReadU64 should reject an over-long encoding")
-	}
-	// ReadByte EOF.
-	empty := NewInstrReader(nil)
-	if _, err := empty.ReadByte(); err == nil {
-		t.Error("ReadByte on empty input should error")
-	}
-	if !empty.EOF() {
-		t.Error("EOF() should be true for empty input")
-	}
-	// signed: -123456 in signed LEB128 = 0xc0 0xbb 0x78.
-	rs := NewInstrReader([]byte{0xc0, 0xbb, 0x78})
-	if v, err := rs.ReadS64(); err != nil || v != -123456 {
-		t.Errorf("ReadS64=%d,%v want -123456", v, err)
-	}
-	// small positive signed value.
-	rs2 := NewInstrReader([]byte{0x02})
-	if v, err := rs2.ReadS32(); err != nil || v != 2 {
-		t.Errorf("ReadS32=%d,%v want 2", v, err)
-	}
-	// small negative signed value (-1 = 0x7f).
-	rs3 := NewInstrReader([]byte{0x7f})
-	if v, err := rs3.ReadS64(); err != nil || v != -1 {
-		t.Errorf("ReadS64(0x7f)=%d,%v want -1", v, err)
+// The integers of code and of the sections: the limits of each size, with as many
+// bytes as it can have, and what is past them.
+func TestReadLEB128(t *testing.T) {
+	u32 := func(r *InstrReader) (any, error) { return r.ReadU32() }
+	u64 := func(r *InstrReader) (any, error) { return r.ReadU64() }
+	s32 := func(r *InstrReader) (any, error) { return r.ReadS32() }
+	s33 := func(r *InstrReader) (any, error) { return r.ReadS33() }
+	s64 := func(r *InstrReader) (any, error) { return r.ReadS64() }
+	// n bytes that say that another one follows, and the last one.
+	long := func(b byte, n int, last byte) []byte { return append(bytes.Repeat([]byte{b}, n), last) }
+	for _, tc := range []struct {
+		name string
+		read func(*InstrReader) (any, error)
+		code []byte
+		want any // nil for an error
+	}{
+		{"u32", u32, []byte{0xe5, 0x8e, 0x26}, uint32(624485)},
+		{"u32, 0 in 5 bytes", u32, long(0x80, 4, 0), uint32(0)},
+		{"u32, the largest", u32, long(0xff, 4, 0x0f), uint32(math.MaxUint32)},
+		{"u32, 1<<32", u32, long(0x80, 4, 0x10), nil},
+		{"u32, 1<<34", u32, long(0x80, 4, 0x40), nil},
+		{"u32, 0 in 6 bytes", u32, long(0x80, 5, 0), nil},
+		{"u32, cut off", u32, []byte{0x80}, nil},
+		{"u64, 0 in 10 bytes", u64, long(0x80, 9, 0), uint64(0)},
+		{"u64, the largest", u64, long(0xff, 9, 1), uint64(math.MaxUint64)},
+		{"u64, 1<<64", u64, long(0x80, 9, 2), nil},
+		{"u64, 0 in 11 bytes", u64, long(0x80, 10, 0), nil},
+		{"s32", s32, []byte{2}, int32(2)},
+		{"s32, -1 in 5 bytes", s32, long(0xff, 4, 0x7f), int32(-1)},
+		{"s32, the smallest", s32, long(0x80, 4, 0x78), int32(math.MinInt32)},
+		{"s32, the largest", s32, long(0xff, 4, 0x07), int32(math.MaxInt32)},
+		{"s32, 1<<31", s32, long(0x80, 4, 0x08), nil},
+		{"s32, 1<<32", s32, long(0x80, 4, 0x10), nil},
+		{"s32, -1<<31-1", s32, long(0xff, 4, 0x77), nil},
+		{"s32, 0 in 6 bytes", s32, long(0x80, 5, 0), nil},
+		{"s32, -1 in 6 bytes", s32, long(0xff, 5, 0x7f), nil},
+		{"s33, the largest", s33, long(0xff, 4, 0x0f), int64(math.MaxUint32)},
+		{"s33, 1<<32", s33, long(0x80, 4, 0x10), nil},
+		{"s33, 0 in 6 bytes", s33, long(0x80, 5, 0), nil},
+		{"s64", s64, []byte{0xc0, 0xbb, 0x78}, int64(-123456)},
+		{"s64, -1", s64, []byte{0x7f}, int64(-1)},
+		{"s64, the smallest", s64, long(0x80, 9, 0x7f), int64(math.MinInt64)},
+		{"s64, the largest", s64, long(0xff, 9, 0), int64(math.MaxInt64)},
+		{"s64, 1<<63", s64, long(0x80, 9, 1), nil},
+		{"s64, 0 in 11 bytes", s64, long(0x80, 10, 0), nil},
+		{"s64, cut off", s64, long(0x80, 8, 0x80), nil},
+	} {
+		r := NewInstrReader(tc.code)
+		got, err := tc.read(r)
+		if err != nil {
+			got = nil
+		}
+		if got != tc.want || err == nil && !r.EOF() {
+			t.Errorf("%s: got %v, %v with %d bytes read; want %v", tc.name, got, err, r.Pos(), tc.want)
+		}
 	}
 }
 

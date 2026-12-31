@@ -153,16 +153,12 @@ func readHeader(r byteReader) error {
 func parseSection(m *Module, id byte, r *bytes.Reader, raw []byte) error {
 	switch id {
 	case 0:
-		// Custom sections other than those of DWARF are ignored, and so are
-		// malformed ones.
-		if m.DWARF == nil {
-			return nil
+		// Custom sections other than those of DWARF are ignored, but have a name.
+		name, err := readName(r)
+		if m.DWARF != nil && strings.HasPrefix(name, ".debug_") && m.DWARF[name] == nil {
+			m.DWARF[name] = raw[len(raw)-r.Len():]
 		}
-		body := bytes.NewReader(raw)
-		if name, err := readName(body); err == nil && strings.HasPrefix(name, ".debug_") && m.DWARF[name] == nil {
-			m.DWARF[name] = raw[len(raw)-body.Len():]
-		}
-		return nil
+		return err
 	case 1:
 		return parseTypeSection(m, r)
 	case 2:
@@ -191,8 +187,8 @@ func parseSection(m *Module, id byte, r *bytes.Reader, raw []byte) error {
 	case 11:
 		return parseDataSection(m, r)
 	case 12:
-		// DataCount: just a u32; we don't need it because we read the data section directly.
-		_, err := readU32(r)
+		n, err := readU32(r)
+		m.DataCount = &n
 		return err
 	case 13:
 		return parseTagSection(m, r)
@@ -277,7 +273,7 @@ func (m *Module) readValType(r io.ByteReader) (ValType, error) {
 // readHeapType reads what a reference refers to, and returns the type of all
 // references to things of that kind.
 func (m *Module) readHeapType(r io.ByteReader) (ValType, error) {
-	heap, err := readS64Bits(r, 33)
+	heap, err := readSigned(r, 33)
 	if err != nil {
 		return 0, err
 	}

@@ -1332,23 +1332,6 @@ func TestParseConstExprRefFunc(t *testing.T) {
 	}
 }
 
-// ---- LEB128 edge-case tests ----
-
-// TestLEB128OverflowU32 verifies that a 5-byte LEB128 exceeding uint32 is an error.
-func TestLEB128OverflowU32(t *testing.T) {
-	// Encode a value > 0xFFFFFFFF as a valid u64 LEB128 (e.g. 0x1_0000_0000).
-	// 0x1_0000_0000 in uleb128 = 0x80 0x80 0x80 0x80 0x10
-	overflow := []byte{0x80, 0x80, 0x80, 0x80, 0x10}
-
-	// Put it as the count in a type section — section payload = overflow bytes.
-	sec := encodeSection(1, overflow)
-	data := buildModule(sec)
-	_, err := parseBytes(data)
-	if err == nil {
-		t.Fatal("expected overflow error for u32 > 0xFFFFFFFF, got nil")
-	}
-}
-
 // TestLEB128TruncatedU32 verifies that a LEB128 with continuation bits but no next byte errors.
 func TestLEB128TruncatedU32(t *testing.T) {
 	// Type section with count byte 0x80 (continuation bit set) then EOF.
@@ -1493,90 +1476,7 @@ func TestParseDataOffsetRawBytes(t *testing.T) {
 	}
 }
 
-// ---- Extra error-path coverage for LEB128 and section parsers ----
-
-// TestLEB128U64TenByteOverflow verifies that a 10-byte LEB128 value > max u64 returns overflow.
-// The last (10th) byte of a valid u64 LEB128 may be at most 0x01; 0x02 overflows.
-func TestLEB128U64TenByteOverflow(t *testing.T) {
-	// 10 bytes, all with continuation except the last:
-	// bytes 0-8: 0x80; byte 9: 0x02 (overflows since i==9 && b>1)
-	overflow10 := []byte{0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02}
-	// Embed as count in a type section.
-	sec := encodeSection(1, overflow10)
-	data := buildModule(sec)
-	_, err := parseBytes(data)
-	if err == nil {
-		t.Fatal("expected overflow for 10-byte LEB128 > maxU64, got nil")
-	}
-}
-
-// TestLEB128U64ElevenBytesOverflow verifies that an 11-byte LEB128 (all continuation) overflows
-// after 10 iterations.
-func TestLEB128U64ElevenBytesOverflow(t *testing.T) {
-	// 11 bytes all with continuation bit — exits after 10 iterations returning overflow.
-	overflow11 := []byte{0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01}
-	sec := encodeSection(1, overflow11)
-	data := buildModule(sec)
-	_, err := parseBytes(data)
-	if err == nil {
-		t.Fatal("expected overflow for 11-byte LEB128, got nil")
-	}
-}
-
-// TestLEB128U64ShiftOverflow exercises the shift >= 64 branch inside readU64.
-// After 10 bytes of all-continuation the loop exits with overflow, but the shift>=64 guard
-// fires at byte 10 (shift=63 after 9 bytes, so byte 10: shift=63 is not >=64 yet; we need
-// byte 10 to have shift=70). Actually the loop caps at 10 bytes. Drive it via a crafted
-// section whose count would require shift>=64 to hit — the 10-iteration loop with
-// continuation bytes forces the overflow exit at i=10.
-// This test drives the same overflow path through a multi-byte count in a section.
-func TestLEB128U64LargeMultiByteValue(t *testing.T) {
-	// Encode the count of a type section as a valid but large u32 (128 = 0x80 0x01)
-	// to exercise the multi-byte LEB128 path in readU64/readU32.
-	var payload []byte
-	// Count = 1 encoded as two bytes 0x81, 0x00 (same as 1 but uses continuation).
-	payload = append(payload, 0x81, 0x00)
-	// One type: 0x60 tag, 0 params, 0 results.
-	payload = append(payload, 0x60, 0x00, 0x00)
-	sec := encodeSection(1, payload)
-	data := buildModule(sec)
-	m := mustParseBytes(t, data)
-	if len(m.Types) != 1 {
-		t.Errorf("want 1 type from two-byte LEB128 count, got %d", len(m.Types))
-	}
-}
-
-// TestReadS64BitsShiftOverflow exercises the shift > 70 error path in readS64Bits.
-// To reach that branch we need a signed LEB128 with more than 10 bytes of continuation.
-// We feed such a value as an i64.const in a global init expression.
-func TestReadS64BitsShiftOverflow(t *testing.T) {
-	// Build a global section whose init expr uses i64.const with an 11-byte SLEB128.
-	// 11 bytes all with continuation: 0x80 * 11 — truncated (never terminates without end byte).
-	// However, once shift > 70 (after the 11th byte, shift would be 77) the overflow fires.
-	// We need continuation bytes: shift increases by 7 per byte. After byte 11, shift=77 > 70.
-	// Construct 11 continuation bytes followed by a terminating byte.
-	sleb11 := []byte{
-		0x80, 0x80, 0x80, 0x80, 0x80, // bytes 0-4
-		0x80, 0x80, 0x80, 0x80, 0x80, // bytes 5-9
-		0x80, // byte 10: continuation (shift would be 70 here — hits shift>70 on next check)
-		0x00, // byte 11: final byte (but shift>70 fires before we get here... let's check)
-	}
-
-	var payload []byte
-	payload = append(payload, encodeLEB128U32(1)...)
-	payload = append(payload, 0x7e) // i64 value type
-	payload = append(payload, 0x00) // immutable
-	payload = append(payload, 0x42) // i64.const
-	payload = append(payload, sleb11...)
-	payload = append(payload, 0x0b) // end
-	sec := encodeSection(6, payload)
-	data := buildModule(sec)
-	// This should error (overflow or truncated).
-	_, err := parseBytes(data)
-	if err == nil {
-		t.Fatal("expected error for very long SLEB128 in i64.const, got nil")
-	}
-}
+// ---- Extra error-path coverage for section parsers ----
 
 // TestReadByteVecTruncated exercises the readByteVec error path when the data is truncated.
 func TestReadByteVecTruncated(t *testing.T) {
@@ -1871,57 +1771,6 @@ func TestFuncTypeOfImportedMultiple(t *testing.T) {
 	ft2 := m.FuncTypeOf(2)
 	if len(ft2.Params) != 2 || len(ft2.Results) != 1 {
 		t.Errorf("FuncTypeOf(2) = %+v, want (i32, i32) -> (i32)", ft2)
-	}
-}
-
-// buildI32ConstGlobal wraps a raw SLEB128 byte sequence as the init
-// expression of an i32 global, returning the full wasm binary. Used by
-// the LEB128 boundary tests below to drive readS32 through the public
-// Parse entry point.
-func buildI32ConstGlobal(t *testing.T, sleb []byte) []byte {
-	t.Helper()
-	var payload []byte
-	payload = append(payload, encodeLEB128U32(1)...)
-	payload = append(payload, 0x7f) // value type i32
-	payload = append(payload, 0x00) // immutable
-	payload = append(payload, 0x41) // i32.const opcode
-	payload = append(payload, sleb...)
-	payload = append(payload, 0x0b) // end
-	sec := encodeSection(6, payload)
-	return buildModule(sec)
-}
-
-// TestReadS32MinusOneFiveBytes verifies that the five-byte SLEB128
-// encoding of -1 (0xff 0xff 0xff 0xff 0x7f) is accepted by readS32.
-// The pre-fix readS64Bits ran the bit-width validation BEFORE OR'ing
-// the current byte's payload into the assembled result, which made
-// bit 31 read as 0 in the final byte's check and falsely rejected
-// this otherwise legal encoding.
-func TestReadS32MinusOneFiveBytes(t *testing.T) {
-	enc := []byte{0xff, 0xff, 0xff, 0xff, 0x7f}
-	if _, err := parseBytes(buildI32ConstGlobal(t, enc)); err != nil {
-		t.Fatalf("5-byte SLEB128 for i32(-1): %v", err)
-	}
-}
-
-// TestReadS32MinInt32FiveBytes verifies the same fix for the canonical
-// 5-byte SLEB128 of math.MinInt32 (0x80 0x80 0x80 0x80 0x78).
-func TestReadS32MinInt32FiveBytes(t *testing.T) {
-	enc := []byte{0x80, 0x80, 0x80, 0x80, 0x78}
-	if _, err := parseBytes(buildI32ConstGlobal(t, enc)); err != nil {
-		t.Fatalf("5-byte SLEB128 for i32(MinInt32): %v", err)
-	}
-}
-
-// TestReadS32OverflowAboveSignBit verifies that an otherwise-valid
-// 5-byte SLEB128 whose payload bits above bit 31 do NOT match the
-// sign-extension of bit 31 is still rejected as overflow. Uses
-// 0x80 0x80 0x80 0x80 0x10 — value-bit 32 set but value-bit 31 clear,
-// so bits 32+ should have been 0 to be a legal i32 encoding.
-func TestReadS32OverflowAboveSignBit(t *testing.T) {
-	enc := []byte{0x80, 0x80, 0x80, 0x80, 0x10}
-	if _, err := parseBytes(buildI32ConstGlobal(t, enc)); err == nil {
-		t.Fatal("expected overflow for 5-byte SLEB128 with stray bit above i32 sign bit, got nil")
 	}
 }
 

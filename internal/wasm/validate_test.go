@@ -43,7 +43,7 @@ func TestParseInvalidDeclarations(t *testing.T) {
 		sections := maps.Clone(valid)
 		maps.Copy(sections, changed)
 		var all [][]byte
-		for _, id := range []byte{1, 2, 3, 4, 5, 13, 6, 7, 8, 9, 10, 11} {
+		for _, id := range []byte{0, 1, 2, 3, 4, 5, 13, 6, 7, 8, 9, 12, 10, 11} {
 			if sections[id] != nil {
 				all = append(all, encodeSection(id, sections[id]))
 			}
@@ -134,6 +134,7 @@ func TestParseInvalidDeclarations(t *testing.T) {
 		{"global[0]: a typed reference", map[byte][]byte{6: {1, 0x64, 0, 0, 0xd2, 0, 0x0b}}},
 		{"elements of the type 0x63", map[byte][]byte{2: importing(1, 0x63, funcref, 0, 1)}},
 		{"elements of the type 0x64", map[byte][]byte{4: {2, funcref, 0, 1, 0x64, 0, 0, 1}}},
+		{"LEB128 integer overflow", map[byte][]byte{4: {2, funcref, 0, 1, 0x63, 0xf0, 0xff, 0xff, 0xff, 0xff, 0x7f, 0, 1}}}, // func, in a byte too many
 		{"EOF", map[byte][]byte{2: importing(3, i32)}},
 		{"truncated", map[byte][]byte{1: {3, 0x60, 0, 0, 0x60, 1, i32, 1, i32, 0x60, 0, 1, 0x63}}},
 		{"opcode 0x7c at byte 4: an operand of the type i32, not i64", map[byte][]byte{6: {2, i64, 0, 0x23, 0, 0x41, 0, 0x7c, 0x0b, i32, 0, 0x41, 0, 0x0b}}},
@@ -161,6 +162,12 @@ func TestParseInvalidDeclarations(t *testing.T) {
 		{"unknown mutability 0x02", map[byte][]byte{2: importing(3, i32, 2)}},
 		{"unknown mutability 0x02", map[byte][]byte{6: {1, i32, 2, 0x41, 0, 0x0b}}},
 		{"is not UTF-8", map[byte][]byte{7: {1, 1, 0xff, 0, 0}}},
+		{"is not UTF-8", map[byte][]byte{0: {1, 0xff}}},
+		{"truncated", map[byte][]byte{0: {}}},
+		{"EOF", map[byte][]byte{0: {5, 'n', 'a', 'm', 'e'}}},
+		{"2 data segments, not 1", map[byte][]byte{12: {1}}},
+		{"0 data segments, not 2", map[byte][]byte{11: nil, 12: {2}}},
+		{"does not state how many data segments", map[byte][]byte{10: {1, 5, 0, 0xfc, 9, 0, 0x0b}}},
 		{"1 bytes are left", map[byte][]byte{8: {1, 0}}},
 		{"1 bytes are left", map[byte][]byte{10: {1, 2, 0, 0x0b, 0}}},
 	} {

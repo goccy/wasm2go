@@ -39,6 +39,7 @@ func parseBody(memory []byte, code ...byte) error {
 		encodeSection(13, []byte{1, 0, 4}),
 		encodeSection(6, []byte{2, i32, 0, 0x41, 0, 0x0b, i64, 1, 0x42, 0, 0x0b}),
 		encodeSection(9, []byte{1, 1, 0, 1, 0}),
+		encodeSection(12, []byte{1}),
 		encodeSection(10, slices.Concat([]byte{1}, encodeLEB128U32(uint32(len(body))), body)),
 		encodeSection(11, []byte{1, 1, 0}),
 	))
