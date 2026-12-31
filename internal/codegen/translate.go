@@ -793,7 +793,10 @@ func (t *translator) emitGlobalsSnapshot() ([]ast.Decl, error) {
 	save := &strings.Builder{}
 	restore := &strings.Builder{}
 	needMath := false
-	for i, g := range gs {
+	words := 0
+	for _, g := range gs {
+		i := words
+		words++
 		switch g.typ {
 		case wasm.ValI32:
 			fmt.Fprintf(save, "\tg[%d] = uint64(uint32(m.%s))\n", i, g.field)
@@ -809,6 +812,10 @@ func (t *translator) emitGlobalsSnapshot() ([]ast.Decl, error) {
 			needMath = true
 			fmt.Fprintf(save, "\tg[%d] = math.Float64bits(m.%s)\n", i, g.field)
 			fmt.Fprintf(restore, "\tm.%s = math.Float64frombits(g[%d])\n", g.field, i)
+		case wasm.ValV128:
+			words++
+			fmt.Fprintf(save, "\tg[%d], g[%d] = m.%s[0], m.%s[1]\n", i, i+1, g.field, g.field)
+			fmt.Fprintf(restore, "\tm.%s = [2]uint64{g[%d], g[%d]}\n", g.field, i, i+1)
 		default:
 			// A reference-typed global cannot be snapshotted as a scalar; it
 			// also cannot survive a process boundary. Leave it to the fresh
@@ -847,8 +854,8 @@ func %s(m *Module, g []uint64) {
 %s}
 `,
 		mathImport(needMath),
-		saveName, restoreName, saveName, len(gs), save.String(),
-		restoreName, restoreName, len(gs), restore.String())
+		saveName, restoreName, saveName, words, save.String(),
+		restoreName, restoreName, words, restore.String())
 
 	f, err := parser.ParseFile(t.fset, "globals_snapshot.go", src, parser.ParseComments)
 	if err != nil {
@@ -2254,7 +2261,7 @@ func (t *translator) emitForkModule() ast.Decl {
 	// The mutable globals saveGlobals leaves out (see emitGlobalsSnapshot).
 	for i, g := range t.mod.Globals {
 		switch g.Type.Type {
-		case wasm.ValI32, wasm.ValI64, wasm.ValF32, wasm.ValF64:
+		case wasm.ValI32, wasm.ValI64, wasm.ValF32, wasm.ValF64, wasm.ValV128:
 			continue
 		}
 		if g.Type.Mutable {
@@ -2880,8 +2887,18 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 			} else {
 				rhs = floatInitExpr(fv, false)
 			}
+		case wasm.ValV128:
+			v, err := evalConstExprV128(g.Init)
+			if err != nil {
+				body.List = append(body.List, &ast.ExprStmt{X: &ast.CallExpr{
+					Fun:  newID("panic"),
+					Args: []ast.Expr{stringLit(fmt.Sprintf("global[%d] init: %v", i, err))},
+				}})
+				continue
+			}
+			rhs = &ast.CompositeLit{Type: goTypeOf(g.Type.Type), Elts: []ast.Expr{uintLit(v[0]), uintLit(v[1])}}
 		default:
-			// v128/funcref — skip for now; zero is fine for most uses.
+			// funcref — skip for now; zero is fine for most uses.
 			continue
 		}
 		body.List = append(body.List, &ast.AssignStmt{

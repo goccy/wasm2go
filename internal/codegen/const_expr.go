@@ -66,6 +66,16 @@ func evalConstExprFloat(expr []byte) (float64, error) {
 	return 0, fmt.Errorf("unsupported float const-expr opcode 0x%02x", expr[0])
 }
 
+// evalConstExprV128 evaluates a wasm constant expression that produces a
+// vector (v128.const): the opcode 0xfd 0x0c, 16 little-endian bytes and the
+// 0x0b end byte.
+func evalConstExprV128(expr []byte) (v [2]uint64, err error) {
+	if len(expr) != 19 || expr[0] != wasm.OpPrefixFD {
+		return v, fmt.Errorf("not a v128.const")
+	}
+	return [2]uint64{binary.LittleEndian.Uint64(expr[2:]), binary.LittleEndian.Uint64(expr[10:])}, nil
+}
+
 // floatNeedsBitsEmission reports whether v cannot be reproduced by a Go
 // decimal literal: NaN and ±Inf have no literal syntax, and Go constant
 // arithmetic has no negative zero (`float64(-0)` is +0), so -0 must be
