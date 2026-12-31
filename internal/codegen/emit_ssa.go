@@ -1386,8 +1386,6 @@ func (em *ssaEmitter) emitSideEffectStmt(v *ssa.Value, emit func(*ssa.Value) (as
 			Args: []ast.Expr{newID("m"), dst, val, n},
 		}}, nil
 	case ssa.OpMemoryInit:
-		initName := em.t.memoryInit()
-		em.useHelper(initName)
 		dst, err := emit(v.Args[0])
 		if err != nil {
 			return nil, err
@@ -1400,9 +1398,25 @@ func (em *ssaEmitter) emitSideEffectStmt(v *ssa.Value, emit func(*ssa.Value) (as
 		if err != nil {
 			return nil, err
 		}
-		return &ast.ExprStmt{X: &ast.CallExpr{
-			Fun:  em.helperRef(initName),
-			Args: []ast.Expr{newID("m"), intLit(v.AuxInt), dst, src, n},
+		call := func(helper string, args ...ast.Expr) ast.Stmt {
+			em.useHelper(helper)
+			return &ast.ExprStmt{X: &ast.CallExpr{Fun: em.helperRef(helper), Args: args}}
+		}
+		if em.t.hasPassiveData() {
+			return call(em.t.memoryInit(), newID("m"), intLit(v.AuxInt), dst, src, n), nil
+		}
+		// The segment is an active one, which the constructor has dropped:
+		// there is nothing in it to copy, and dst must be in the memory.
+		fill := "memoryFill"
+		if em.mem64 {
+			fill = "memoryFill64"
+		}
+		return &ast.BlockStmt{List: []ast.Stmt{
+			&ast.IfStmt{
+				Cond: &ast.BinaryExpr{X: &ast.BinaryExpr{X: src, Op: token.OR, Y: n}, Op: token.NEQ, Y: intLit(0)},
+				Body: &ast.BlockStmt{List: []ast.Stmt{call("wasm_trap_meminit_oob")}},
+			},
+			call(fill, newID("m"), dst, intLit(0), intLit(0)),
 		}}, nil
 	case ssa.OpExcRaise:
 		// Store tag and operands, then set the flag. The block branches to

@@ -2123,14 +2123,9 @@ type blobSpan struct {
 }
 
 // hasPassiveData reports whether the module carries passive data segments
-// (LLVM's shared-memory output always does).
+// (LLVM's shared-memory output always does) and a memory to copy them to.
 func (t *translator) hasPassiveData() bool {
-	for _, ds := range t.mod.Datas {
-		if ds.Passive {
-			return true
-		}
-	}
-	return false
+	return len(t.mod.MemorySpace()) > 0 && slices.ContainsFunc(t.mod.Datas, func(ds wasm.DataSegment) bool { return ds.Passive })
 }
 
 // newMode selects which constructor emitNewFuncsMode is building.
@@ -2936,7 +2931,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 	// installCalls collects the calls of the copies for InstallDataSegments,
 	// emitted with the allocating constructors.
 	var installCalls []ast.Stmt
-	if len(t.mod.Datas) > 0 {
+	if len(t.mod.Datas) > 0 && len(t.mod.MemorySpace()) > 0 {
 		// A C++→wasm build commonly emits one data segment per symbol —
 		// modules can carry tens of thousands. Emitting one copy() per
 		// segment bloats the generated code far past what the stripped
@@ -2987,7 +2982,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 			})
 			// A memory that a segment does not fit traps. One that the caller
 			// hands in can be larger than the declared minimum.
-			if mems := t.mod.MemorySpace(); len(mems) > 0 && maxEnd > mems[0].Limits.Min*65536 {
+			if maxEnd > t.mod.MemorySpace()[0].Limits.Min*65536 {
 				trapIfShort := func(size ast.Expr) ast.Stmt {
 					return &ast.IfStmt{
 						Cond: &ast.BinaryExpr{X: size, Op: token.LSS, Y: uintLit(maxEnd)},
