@@ -123,6 +123,10 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 	// The Module struct lands in base as well, so the imports it uses
 	// (unsafe, sync, sync/atomic) are registered before the snapshot too.
 	moduleStruct := t.emitModuleStruct()
+	refFuncs, err := t.emitRefFuncs()
+	if err != nil {
+		return Result{}, err
+	}
 
 	// Step 3: snapshot t.imports as base's view BEFORE main pass adds
 	// any further dependencies (e.g. "fmt" via SafeInvokeExport).
@@ -228,6 +232,7 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 	baseFile := &ast.File{Name: newID("base")}
 	baseFile.Decls = append(baseFile.Decls, t.emitImportInterfaces()...)
 	baseFile.Decls = append(baseFile.Decls, moduleStruct)
+	baseFile.Decls = append(baseFile.Decls, refFuncs...)
 	baseFile.Decls = append(baseFile.Decls, helpers...)
 	baseFile.Decls = append(baseFile.Decls, globalsSnap...)
 	baseFile.Decls = append(baseFile.Decls, wasiDecls...)

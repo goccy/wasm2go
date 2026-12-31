@@ -501,6 +501,9 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	if err := t.findImportedGlobals(); err != nil {
 		return Result{}, err
 	}
+	if err := t.findFuncrefs(); err != nil {
+		return Result{}, err
+	}
 	t.nameImports()
 	for _, imp := range m.Imports {
 		if imp.Kind == wasm.ImportFunc && !importHandledInternally(imp) && servedByWASI(imp.Module) &&
@@ -598,6 +601,12 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 		return Result{}, err
 	}
 	out.Decls = append(out.Decls, exportDecls...)
+
+	refFuncs, err := t.emitRefFuncs()
+	if err != nil {
+		return Result{}, err
+	}
+	out.Decls = append(out.Decls, refFuncs...)
 
 	// Helpers (only those that were used).
 	helpers, err := t.emitHelpers()
@@ -1003,6 +1012,9 @@ type translator struct {
 	// importedGlobals has the imported globals that the module uses, by their
 	// indexes: the host gives only those.
 	importedGlobals map[uint32]importedGlobal
+	// funcrefsLeave and funcrefsEnter tell whether others than an instance can
+	// get a funcref from it, and whether they can give it one.
+	funcrefsLeave, funcrefsEnter bool
 
 	// imports: stdlib import paths used by generated code, mapped to alias
 	// (empty alias = none). Add via use().
@@ -1297,7 +1309,8 @@ func (t *translator) helperRef(name string) ast.Expr {
 
 // importCall returns `m.<modField>.<MethodName>(args...)`, the call of a
 // function import through its host interface, or the call of the runtime
-// helper that serves an import handled internally.
+// helper that serves an import handled internally. The funcrefs in args and in
+// the results are as others than the instance have them (see leave).
 func (t *translator) importCall(imp wasm.Import, args []ast.Expr) ast.Expr {
 	// wasi-threads: thread-spawn is not a host call at all — a wasm thread is
 	// a goroutine, so it lowers to the threadSpawn helper, which starts the
@@ -1344,28 +1357,17 @@ func (t *translator) callFunc(funcIdx uint32, args []ast.Expr) ast.Expr {
 // cross-chunk calls are emitted as bare names — the chunk-file assembler
 // later adds //go:linkname forward declarations registered by this call.
 // For an imported function it is a function literal of the import's type
-// that calls the import. One that hasFuncref may be in a table, and only a
-// call of it panics.
+// that calls the import.
 func (t *translator) funcRef(funcIdx uint32) ast.Expr {
 	if imp, ok := t.mod.FuncImport(funcIdx); ok {
 		ft := t.mod.Types[imp.TypeIdx]
 		args := []ast.Expr{newID("m")}
-		for i := range ft.Params {
-			args = append(args, newID(fmt.Sprintf("l%d", i)))
+		for i, typ := range ft.Params {
+			args = append(args, t.leave(newID(fmt.Sprintf("l%d", i)), typ))
 		}
-		call := t.importCall(imp, args)
-		var stmt ast.Stmt = &ast.ExprStmt{X: call}
-		if len(ft.Results) > 0 {
-			stmt = &ast.ReturnStmt{Results: []ast.Expr{call}}
-		}
-		if hasFuncref(ft) {
-			stmt = &ast.ExprStmt{X: &ast.CallExpr{
-				Fun: newID("panic"), Args: []ast.Expr{stringLit("wasm2go: " + funcrefImportError(imp).Error())},
-			}}
-		}
-		body := []ast.Stmt{stmt}
+		body := returnCall(t.importCall(imp, args), ft, nil, t.enter)
 		if t.tailNodes() != nil {
-			body = []ast.Stmt{t.setTailCall(0), stmt} // see tailPrologue
+			body = append([]ast.Stmt{t.setTailCall(0)}, body...) // see tailPrologue
 		}
 		return &ast.FuncLit{Type: t.funcSignature(ft, true), Body: &ast.BlockStmt{List: body}}
 	}
@@ -3612,7 +3614,9 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32) (body *ast.BlockStmt, err
 		return nil, fmt.Errorf("%w: post-opt verify: %w", lower.ErrSSAUnsupported, err)
 	}
 	for _, b := range ssaFn.Blocks {
-		if slices.ContainsFunc(b.Values, (*ssa.Value).NeedsGoBody) {
+		if slices.ContainsFunc(b.Values, func(v *ssa.Value) bool {
+			return v.NeedsGoBody() || v.Op == ssa.OpCallIndirect && t.callsOthers()
+		}) {
 			t.goBodies[funcIdx] = true
 		}
 	}
@@ -3951,42 +3955,37 @@ func (t *translator) buildSafeInvokeBody(callExpr ast.Expr, trap []ast.Stmt) []a
 // hostCall returns the statements that end a function that the host calls
 // with a call of the guest's function funcIdx, whose results it returns.
 func (t *translator) hostCall(funcIdx uint32, args []ast.Expr) []ast.Stmt {
-	call := t.callFunc(funcIdx, args)
-	trap := t.trapUncaught(funcIdx)
-	var results []ast.Expr
-	for i := range t.mod.FuncTypeOf(funcIdx).Results {
-		results = append(results, newID(fmt.Sprintf("r%d", i)))
-	}
-	switch {
-	case results == nil:
-		return append([]ast.Stmt{&ast.ExprStmt{X: call}}, trap...)
-	case trap == nil:
+	call, ft := t.callFunc(funcIdx, args), t.mod.FuncTypeOf(funcIdx)
+	if funcIdx < t.mod.NumImportedFuncs && len(ft.Results) > 0 { // a funcref is one of others already
 		return []ast.Stmt{&ast.ReturnStmt{Results: []ast.Expr{call}}}
 	}
-	stmts := append([]ast.Stmt{&ast.AssignStmt{Tok: token.DEFINE, Lhs: results, Rhs: []ast.Expr{call}}}, trap...)
-	return append(stmts, &ast.ReturnStmt{Results: results})
+	return returnCall(call, ft, t.trapUncaught(funcIdx), t.leave)
 }
 
 // trapUncaught returns the statement that follows a call of the function
-// funcIdx by the host, where an exception that leaves the function traps:
+// funcIdx by the host, where an exception that leaves the function traps
+// (trapPending). Nil for a function that no exception leaves.
+func (t *translator) trapUncaught(funcIdx uint32) []ast.Stmt {
+	if t.excSlots == 0 || !t.throwSet.MayThrow(funcIdx) {
+		return nil
+	}
+	return []ast.Stmt{t.trapPending()}
+}
+
+// trapPending returns the statement
 //
 //	if m.excPending != 0 {
 //		m.excPending = 0
 //		panic("wasm: uncaught exception")
 //	}
-//
-// Nil for a function that no exception leaves.
-func (t *translator) trapUncaught(funcIdx uint32) []ast.Stmt {
-	if t.excSlots == 0 || !t.throwSet.MayThrow(funcIdx) {
-		return nil
-	}
-	return []ast.Stmt{&ast.IfStmt{
+func (t *translator) trapPending() ast.Stmt {
+	return &ast.IfStmt{
 		Cond: &ast.BinaryExpr{X: t.fieldRef("excPending"), Op: token.NEQ, Y: intLit(0)},
 		Body: &ast.BlockStmt{List: []ast.Stmt{
 			&ast.AssignStmt{Tok: token.ASSIGN, Lhs: []ast.Expr{t.fieldRef("excPending")}, Rhs: []ast.Expr{intLit(0)}},
 			&ast.ExprStmt{X: &ast.CallExpr{Fun: newID("panic"), Args: []ast.Expr{stringLit("wasm: uncaught exception")}}},
 		}},
-	}}
+	}
 }
 
 // guardsLinearMemory reports whether the module has a linear memory, which
@@ -4175,12 +4174,17 @@ func (t *translator) emitExportWrappers() ([]exportFunc, []ast.Decl, error) {
 			continue
 		}
 		ft := t.mod.FuncTypeOf(exp.Index)
-		if exp.Index >= t.mod.NumImportedFuncs && hasFuncref(ft) {
-			return nil, nil, fmt.Errorf("wasm2go: export %q: a funcref as parameter or result is not supported", exp.Name)
+		imported := exp.Index < t.mod.NumImportedFuncs
+		if !imported && hasTypedRef(ft) {
+			return nil, nil, fmt.Errorf("wasm2go: export %q: a typed reference as parameter or result is not supported", exp.Name)
 		}
 		callArgs := []ast.Expr{newID("m")}
-		for i := range ft.Params {
-			callArgs = append(callArgs, newID(fmt.Sprintf("l%d", i)))
+		for i, typ := range ft.Params {
+			arg := ast.Expr(newID(fmt.Sprintf("l%d", i)))
+			if !imported { // else see hostCall
+				arg = t.enter(arg, typ)
+			}
+			callArgs = append(callArgs, arg)
 		}
 
 		params := &ast.FieldList{}
@@ -4338,9 +4342,6 @@ func (t *translator) emitGlobalExportAccessor(exp wasm.Export) (*ast.FuncDecl, e
 		return nil, fmt.Errorf("wasm2go: entry export %q is an imported global, which is not supported", exp.Name)
 	}
 	global := t.mod.Globals[exp.Index-t.mod.NumImportedGlobals]
-	if global.Type.Type == wasm.ValFuncref { // see hasFuncref
-		return nil, fmt.Errorf("wasm2go: entry export %q is a global with a funcref, which is not supported", exp.Name)
-	}
 	params := &ast.FieldList{}
 	var recv *ast.FieldList
 	receiver := &ast.Field{Names: []*ast.Ident{newID("m")}, Type: t.moduleType()}
@@ -4357,7 +4358,7 @@ func (t *translator) emitGlobalExportAccessor(exp wasm.Export) (*ast.FuncDecl, e
 			Results: &ast.FieldList{List: []*ast.Field{{Type: goTypeOf(global.Type.Type)}}},
 		},
 		Body: &ast.BlockStmt{List: []ast.Stmt{&ast.ReturnStmt{Results: []ast.Expr{
-			&ast.SelectorExpr{X: newID("m"), Sel: newID(t.fieldName(fmt.Sprintf("g%d", exp.Index)))},
+			t.leave(t.fieldRef(fmt.Sprintf("g%d", exp.Index)), global.Type.Type),
 		}}}},
 	}, nil
 }

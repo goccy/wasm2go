@@ -40,8 +40,8 @@ func (t *translator) findImportedGlobals() error {
 		if servedByWASI(imp.Module) {
 			return fmt.Errorf("import %s.%s: the wasi runtime has no globals", imp.Module, imp.Name)
 		}
-		if imp.Global.Type == wasm.ValFuncref { // see hasFuncref
-			return fmt.Errorf("import %q %q: a global with a funcref is not supported", imp.Module, imp.Name)
+		if imp.Global.Type.IsTypedRef() { // see hasTypedRef
+			return fmt.Errorf("import %q %q: a global with a typed reference is not supported", imp.Module, imp.Name)
 		}
 		if imp.Global.Mutable && slices.ContainsFunc(t.mod.Imports, importHandledInternally) {
 			// Each thread has variables of its own, and the host gives one.
@@ -77,7 +77,8 @@ func (t *translator) eachImportedGlobal(f func(field string, imp wasm.Import)) {
 }
 
 // initImportedGlobals returns the statements of a constructor that ask the
-// host for the imported globals.
+// host for the imported globals. A funcref is no function of the new instance:
+// none has left it yet.
 func (t *translator) initImportedGlobals() []ast.Stmt {
 	var out []ast.Stmt
 	t.eachImportedGlobal(func(field string, imp wasm.Import) {
@@ -97,7 +98,9 @@ func (t *translator) forkImportedGlobals() []ast.Stmt {
 	t.eachImportedGlobal(func(field string, imp wasm.Import) {
 		val := t.fieldRef(field)
 		if imp.Global.Mutable {
-			out = append(out, &ast.AssignStmt{Tok: token.DEFINE, Lhs: []ast.Expr{newID(field)}, Rhs: []ast.Expr{&ast.StarExpr{X: val}}})
+			// A funcref of m is one of c in the copy.
+			copied := t.enter(&ast.StarExpr{X: val}, imp.Global.Type)
+			out = append(out, &ast.AssignStmt{Tok: token.DEFINE, Lhs: []ast.Expr{newID(field)}, Rhs: []ast.Expr{copied}})
 			val = &ast.UnaryExpr{Op: token.AND, X: newID(field)}
 		}
 		out = append(out, &ast.AssignStmt{
@@ -120,6 +123,14 @@ func (t *translator) globalRef(idx uint32) ast.Expr {
 		return &ast.ParenExpr{X: &ast.StarExpr{X: field}}
 	}
 	return field
+}
+
+// isOthersFuncref reports whether the global at the given global index is an
+// imported variable with a funcref. It holds what others than the instance have
+// (see enter).
+func (t *translator) isOthersFuncref(idx uint32) bool {
+	g, ok := t.importedGlobals[idx]
+	return ok && g.Global.Mutable && g.Global.Type == wasm.ValFuncref
 }
 
 // mutableGlobals returns the global indexes of the variables of the module:

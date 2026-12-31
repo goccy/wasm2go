@@ -226,10 +226,7 @@ func (t *translator) emitTailLoops() []ast.Decl {
 			body = append(body, t.setTailCall(0), &ast.AssignStmt{
 				Tok: token.DEFINE,
 				Lhs: []ast.Expr{callee},
-				Rhs: []ast.Expr{&ast.TypeAssertExpr{
-					X:    &ast.IndexExpr{X: t.tableRef(indirect.Table), Index: index},
-					Type: t.funcSignatureUnnamed(t.mod.Types[indirect.Type], true),
-				}},
+				Rhs: []ast.Expr{t.callee(&ast.IndexExpr{X: t.tableRef(indirect.Table), Index: index}, indirect.Type)},
 			}, t.setTailCall(node+1))
 		}
 		call := &ast.CallExpr{Fun: callee, Args: append([]ast.Expr{newID("m")}, slots...)}
