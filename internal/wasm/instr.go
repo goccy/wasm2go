@@ -286,7 +286,7 @@ func (r *InstrReader) SkipImmediates(op byte) error {
 				return err
 			}
 			return nil
-		case 14: // table.copy: src tableIdx + dst tableIdx
+		case 14: // table.copy: dst tableIdx + src tableIdx
 			if _, err := r.ReadU32(); err != nil {
 				return err
 			}
@@ -306,7 +306,7 @@ func (r *InstrReader) SkipImmediates(op byte) error {
 	}
 	switch op {
 	case OpBr, OpBrIf, OpLocalGet, OpLocalSet, OpLocalTee,
-		OpGlobalGet, OpGlobalSet, OpCall, OpReturnCall,
+		OpGlobalGet, OpGlobalSet, OpTableGet, OpTableSet, OpCall, OpReturnCall,
 		// EH: catch/throw take a tag index; rethrow/delegate a label index.
 		OpCatch, OpThrow, OpRethrow, OpDelegate:
 		if _, err := r.ReadU32(); err != nil {

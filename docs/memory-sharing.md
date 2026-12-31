@@ -28,6 +28,11 @@ becomes private.
 | Start-up work per instance | initialization | none |
 | Caveat | the image carries nothing above the data segments | `build()` must leave the instance at rest; whatever it did is done for all |
 
+A snapshot holds no function references: what the guest wrote into its
+tables, and into globals of type `funcref` or `externref`, is not
+carried over, and a new instance has both as the module declares them.
+The same holds for `ForkMemory`; the guest's own `fork` copies them.
+
 Measured on one large embedding (instances created in a 4 GiB container
 until the kernel kills the process): about a hundred instances without
 an image, several times that with the data-segment image, and an order

@@ -176,6 +176,46 @@ func wasm_trap_memory_oob() { panic(memoryOutOfBounds{}) }
 // wasm_trap_memory_oob is only called from generated code and asm.
 var _ = wasm_trap_memory_oob
 
+// ----- Tables ---------------------------------------------------------------
+
+// tableGrow makes the table t longer by n elements, which are v, and returns
+// how long it was, or -1 if it would be longer than limit.
+func tableGrow(t *[]any, limit uint32, v any, n uint32) int32 {
+	old := uint32(len(*t))
+	if n > limit || old > limit-n {
+		return -1
+	}
+	*t = append(*t, make([]any, n)...)
+	tableFill(*t, old, v, n)
+	return int32(old)
+}
+
+// tableFill sets n elements of the table t to v, from i on.
+func tableFill(t []any, i uint32, v any, n uint32) {
+	elems := tableRange(t, i, n)
+	for i := range elems {
+		elems[i] = v
+	}
+}
+
+// tableCopy copies n elements of the table src, from s on, to the table dst,
+// from d on.
+func tableCopy(dst []any, d uint32, src []any, s, n uint32) {
+	from := tableRange(src, s, n)
+	copy(tableRange(dst, d, n), from)
+}
+
+// tableRange returns n elements of the table t, from i on.
+func tableRange(t []any, i, n uint32) []any {
+	if size := uint32(len(t)); n > size || i > size-n {
+		panic("wasm: table access out of bounds")
+	}
+	return t[i : i+n]
+}
+
+// They are only called from generated code.
+var _, _ = tableGrow, tableCopy
+
 // ----- Exception handling (EH proposal / setjmp-longjmp) --------------------
 //
 // A wasm `throw` becomes a Go panic carrying a wasmExc; a try/catch landing pad

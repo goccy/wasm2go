@@ -2220,7 +2220,8 @@ const (
 	// initialized. Nothing is re-run — not the data segments, not the start
 	// section — because everything they would do is already in the snapshot,
 	// and re-running the start section over it would trap on its own
-	// already-ran flag.
+	// already-ran flag. What the module's code wrote into tables and into
+	// globals that hold references is not: both are as declared.
 	newFromSnapshot
 )
 
@@ -2327,12 +2328,17 @@ func (t *translator) emitForkModule() ast.Decl {
 			body = append(body, carry(fmt.Sprintf("g%d", int(t.mod.NumImportedGlobals)+i)))
 		}
 	}
+	tables := ""
+	if stmts := t.copyTables("c", "m"); len(stmts) > 0 {
+		body = append(body, stmts...)
+		tables = "its tables, "
+	}
 	body = append(body, &ast.ReturnStmt{Results: []ast.Expr{newID("c")}})
 	return &ast.FuncDecl{
 		Doc: &ast.CommentGroup{List: []*ast.Comment{{
 			Text: "// forkModule builds an instance from memory, a copy of m's memory of\n" +
 				"// memSize bytes, and the rest of m's state (NewFromSnapshot): its\n" +
-				"// globals, the memory's ceiling, its dropped data segments and dataEnd.\n" +
+				"// globals, " + tables + "the memory's ceiling, its dropped data segments and dataEnd.\n" +
 				"// Its wasi import is wasi and its other imports are m's. A shared\n" +
 				"// memory is as long as m's: the memory's ceiling.",
 		}}},
@@ -3701,9 +3707,8 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32, fn wasm.Function) (*ast.B
 	if err := ssa.Verify(ssaFn); err != nil {
 		return nil, fmt.Errorf("%w: post-opt verify: %w", lower.ErrSSAUnsupported, err)
 	}
-	// Assembly has neither a call with several results nor references.
 	for _, b := range ssaFn.Blocks {
-		if slices.ContainsFunc(b.Values, func(v *ssa.Value) bool { return v.Type == ssa.TypeTuple || v.Type == ssa.TypeRef }) {
+		if slices.ContainsFunc(b.Values, (*ssa.Value).NeedsGoBody) {
 			t.goBodies[funcIdx] = true
 		}
 	}
@@ -4539,6 +4544,7 @@ func (t *translator) emitHelpers() ([]ast.Decl, error) {
 		if !t.helpers[fn.Name.Name] {
 			continue
 		}
+		startsThread := fn.Name.Name == "threadLaunch"
 		// Resolve which stdlib packages this helper references.
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
 			sel, ok := n.(*ast.SelectorExpr)
@@ -4603,6 +4609,9 @@ func (t *translator) emitHelpers() ([]ast.Decl, error) {
 			}
 			renamed.Body = rewriteHelperBody(fn.Body, rewriteNames)
 			fn = &renamed
+		}
+		if startsThread {
+			fn = t.withThreadTables(fn)
 		}
 		out = append(out, fn)
 	}

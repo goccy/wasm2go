@@ -108,12 +108,18 @@ func ComputeThrowSet(mod *wasm.Module, callees map[uint32][]uint32) (*ThrowSet, 
 	}
 
 	// Indirect edges: any may-throw function that appears in an element
-	// segment makes its signature (and every caller doing call_indirect of
-	// that signature) may-throw. Iterate until stable, since a newly
-	// may-throw caller can itself be an indirect target.
+	// segment, or that code may put into a table, makes its signature (and
+	// every caller doing call_indirect of that signature) may-throw. Iterate
+	// until stable, since a newly may-throw caller can itself be an indirect
+	// target.
 	elemTargets := map[uint32]bool{}
 	for _, seg := range mod.Elements {
 		for _, fi := range seg.FuncIdxs {
+			elemTargets[fi] = true
+		}
+	}
+	if a := analyzeModuleForInline(mod); a.changesTables {
+		for _, fi := range a.refs {
 			elemTargets[fi] = true
 		}
 	}

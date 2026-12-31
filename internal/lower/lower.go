@@ -610,6 +610,10 @@ func (ls *lowerState) handleOp(op byte, r *wasm.InstrReader) error {
 		}
 		ls.push(ls.b.NewValue(ssa.OpRefIsNull, ssa.TypeBool, ref))
 		return nil
+	case op == wasm.OpTableGet:
+		return ls.tableOp(ssa.OpTableGet, r, 1, ssa.TypeRef)
+	case op == wasm.OpTableSet:
+		return ls.tableOp(ssa.OpTableSet, r, 2, ssa.TypeMem)
 	case op == wasm.OpNop:
 		return nil
 	case op == wasm.OpDrop:
@@ -977,6 +981,14 @@ func (ls *lowerState) handleFCOp(r *wasm.InstrReader) error {
 		}
 		ls.b.NewValue(ssa.OpMemoryFill, ssa.TypeMem, dst, val, n)
 		return nil
+	case 14: // table.copy
+		return ls.tableOp(ssa.OpTableCopy, r, 3, ssa.TypeMem)
+	case 15: // table.grow
+		return ls.tableOp(ssa.OpTableGrow, r, 2, ssa.TypeI32)
+	case 16: // table.size
+		return ls.tableOp(ssa.OpTableSize, r, 0, ssa.TypeI32)
+	case 17: // table.fill
+		return ls.tableOp(ssa.OpTableFill, r, 3, ssa.TypeMem)
 	case 19: // i64.add128
 		return ls.wideOp(4, ssa.OpAdd64, "i64_add128_hi")
 	case 20: // i64.sub128

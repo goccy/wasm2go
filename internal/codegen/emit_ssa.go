@@ -1136,6 +1136,8 @@ func (em *ssaEmitter) emitOp(v *ssa.Value, emit func(*ssa.Value) (ast.Expr, erro
 			return nil, err
 		}
 		return em.boolToI32(cond), nil
+	case ssa.OpTableGet, ssa.OpTableSize, ssa.OpTableGrow:
+		return em.emitTableOp(v, emit)
 	case ssa.OpGlobalGet:
 		return em.fieldRef(fmt.Sprintf("g%d", v.AuxInt)), nil
 	case ssa.OpCallDirect:
@@ -1321,6 +1323,23 @@ func (em *ssaEmitter) emitSideEffectStmt(v *ssa.Value, emit func(*ssa.Value) (as
 		}, nil
 	case ssa.OpGlobalSet:
 		return em.emitGlobalSetStmt(v, emit)
+	case ssa.OpTableSet:
+		idx, err := emit(v.Args[0])
+		if err != nil {
+			return nil, err
+		}
+		ref, err := emit(v.Args[1])
+		if err != nil {
+			return nil, err
+		}
+		elem := em.tableElem(uint32(v.AuxInt), v.Args[0], idx)
+		return &ast.AssignStmt{Tok: token.ASSIGN, Lhs: []ast.Expr{elem}, Rhs: []ast.Expr{ref}}, nil
+	case ssa.OpTableFill, ssa.OpTableCopy:
+		call, err := em.emitTableOp(v, emit)
+		if err != nil {
+			return nil, err
+		}
+		return &ast.ExprStmt{X: call}, nil
 	case ssa.OpCallDirect, ssa.OpCallImport, ssa.OpCallIndirect:
 		expr, err := em.emitOp(v, emit)
 		if err != nil {
@@ -1619,8 +1638,7 @@ func (em *ssaEmitter) emitCallIndirect(v *ssa.Value, emit func(*ssa.Value) (ast.
 	ft := em.t.Module().Types[typeIdx]
 	// Construct typed function type for the assertion.
 	fnType := em.t.funcSignatureUnnamed(ft, true)
-	indexed := &ast.IndexExpr{X: em.t.tableRef(table), Index: tableIdx}
-	asserted := &ast.TypeAssertExpr{X: indexed, Type: fnType}
+	asserted := &ast.TypeAssertExpr{X: em.tableElem(table, v.Args[0], tableIdx), Type: fnType}
 	args := []ast.Expr{newID("m")}
 	for _, a := range v.Args[1:] {
 		ae, err := emit(a)
