@@ -213,8 +213,12 @@ func tableRange(t []any, i, n uint32) []any {
 	return t[i : i+n]
 }
 
+// tableIndex returns i, an index or a number of elements of a 64-bit table, as
+// an operand of the functions above: one past the end of every table if i is.
+func tableIndex(i int64) uint32 { return uint32(min(uint64(i), 1<<32-1)) }
+
 // They are only called from generated code.
-var _, _ = tableGrow, tableCopy
+var _, _, _ = tableGrow, tableCopy, tableIndex
 
 // ----- Exception handling (EH proposal / setjmp-longjmp) --------------------
 //

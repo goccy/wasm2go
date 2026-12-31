@@ -1,7 +1,6 @@
 package codegen
 
 import (
-	"errors"
 	"fmt"
 	"go/ast"
 	"go/token"
@@ -13,8 +12,13 @@ import (
 // useLateSegmentHelpers registers the helpers of placeLateSegments, which runs
 // when those of a multi-package output are fixed.
 func (t *translator) useLateSegmentHelpers() {
-	if slices.ContainsFunc(t.mod.Elements, wasm.ElementSegment.Late) {
-		t.useHelper("tableCopy")
+	for _, seg := range t.mod.Elements {
+		if seg.Late() {
+			t.useHelper("tableCopy")
+			if t.mod.TableSpace()[seg.TableIdx].Limits.Is64 {
+				t.useHelper("tableIndex")
+			}
+		}
 	}
 	if slices.ContainsFunc(t.mod.Datas, wasm.DataSegment.Late) {
 		t.useHelper(t.memoryInit())
@@ -44,12 +48,16 @@ func (t *translator) placeLateSegments(mode newMode) ([]ast.Stmt, error) {
 		if !seg.Late() {
 			continue
 		}
-		off, err := t.segmentOffset(seg.Offset, "uint32")
-		if t.mod.Tables[seg.TableIdx-t.mod.NumImportedTables].Limits.Is64 {
-			err = errors.New("elements of a 64-bit table at the value of an imported global, past the end of the table, or after such elements, are not supported")
+		typ, is64 := "uint32", t.mod.TableSpace()[seg.TableIdx].Limits.Is64
+		if is64 {
+			typ = "int64"
 		}
+		off, err := t.segmentOffset(seg.Offset, typ)
 		if err != nil {
 			return nil, fmt.Errorf("wasm2go: element segment %d: %w", i, err)
+		}
+		if is64 {
+			off = &ast.CallExpr{Fun: t.helperRef("tableIndex"), Args: []ast.Expr{off}}
 		}
 		elems := t.passiveElementsRef(uint32(i))
 		place("tableCopy", t.tableRef(seg.TableIdx), off, elems, intLit(0), intLit(int64(len(seg.FuncIdxs))))

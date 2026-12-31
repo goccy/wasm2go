@@ -27,10 +27,15 @@ func (em *ssaEmitter) emitTableOp(v *ssa.Value, emit func(*ssa.Value) (ast.Expr,
 		}
 		args = append(args, e)
 	}
-	u32 := func(i int) ast.Expr { return em.unsignedInt(v.Args[i], args[i]) }
 	call := func(helper string, args ...ast.Expr) ast.Expr {
 		em.useHelper(helper)
 		return &ast.CallExpr{Fun: em.helperRef(helper), Args: args}
+	}
+	u32 := func(i int) ast.Expr {
+		if v.Args[i].Type == ssa.TypeI64 { // of a 64-bit table
+			return call("tableIndex", args[i])
+		}
+		return em.unsignedInt(v.Args[i], args[i])
 	}
 	idx := uint32(v.AuxInt)
 	table := em.t.tableRef(idx)
@@ -38,13 +43,17 @@ func (em *ssaEmitter) emitTableOp(v *ssa.Value, emit func(*ssa.Value) (ast.Expr,
 	case ssa.OpTableGet:
 		return em.tableElem(idx, v.Args[0], args[0]), nil
 	case ssa.OpTableSize:
-		return &ast.CallExpr{Fun: newID("int32"), Args: []ast.Expr{&ast.CallExpr{Fun: newID("len"), Args: []ast.Expr{table}}}}, nil
+		return &ast.CallExpr{Fun: goTypeForSSAType(v.Type), Args: []ast.Expr{&ast.CallExpr{Fun: newID("len"), Args: []ast.Expr{table}}}}, nil
 	case ssa.OpTableGrow:
 		limit := uint64(maxTableLen)
-		if l := em.t.mod.Tables[idx-em.t.mod.NumImportedTables].Limits; l.HasMax {
+		if l := em.t.mod.TableSpace()[idx].Limits; l.HasMax {
 			limit = min(limit, l.Max)
 		}
-		return call("tableGrow", &ast.UnaryExpr{Op: token.AND, X: table}, uintLit(limit), args[0], u32(1)), nil
+		old := call("tableGrow", &ast.UnaryExpr{Op: token.AND, X: table}, uintLit(limit), args[0], u32(1))
+		if v.Type == ssa.TypeI64 {
+			old = &ast.CallExpr{Fun: newID("int64"), Args: []ast.Expr{old}}
+		}
+		return old, nil
 	case ssa.OpTableFill:
 		return call("tableFill", table, u32(0), args[1], u32(2)), nil
 	case ssa.OpTableCopy, ssa.OpTableInit:

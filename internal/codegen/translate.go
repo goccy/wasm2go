@@ -340,6 +340,11 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	if err := validateMemory64Limit(m, opts); err != nil {
 		return Result{}, err
 	}
+	for i, tab := range m.Tables {
+		if tab.Limits.Is64 && tab.Limits.Min >= math.MaxUint32 { // see the helper tableIndex
+			return Result{}, fmt.Errorf("wasm2go: table %d: a minimum of %d elements is not supported", m.NumImportedTables+uint32(i), tab.Limits.Min)
+		}
+	}
 	for i, elem := range m.Elements {
 		if err := m.UsableTable(elem.TableIdx); err != nil && elem.Offset != nil && (elem.Passive || len(elem.FuncIdxs) > 0) {
 			return Result{}, fmt.Errorf("wasm2go: element[%d]: %w", i, err)

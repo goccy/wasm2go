@@ -113,6 +113,18 @@ type TableType struct {
 	Limits   Limits
 }
 
+// TableSpace returns the module's table index space: the imported tables, then
+// the defined ones.
+func (m *Module) TableSpace() []TableType {
+	var out []TableType
+	for _, imp := range m.Imports {
+		if imp.Kind == ImportTable {
+			out = append(out, imp.Table)
+		}
+	}
+	return append(out, m.Tables...)
+}
+
 // Memory64 reports whether the module's memory (defined or imported)
 // uses the memory64 proposal's 64-bit index space.
 func (m *Module) Memory64() bool {

@@ -11,7 +11,7 @@ import (
 // tableOp lowers an instruction on the table that its immediate names to op.
 // table.copy names two, and table.init an element segment before the table. It
 // takes n operands and leaves a value of the type result, or none if that is
-// TypeMem.
+// TypeMem. TypeI32 is that of a number of elements: TypeI64 for a 64-bit table.
 func (ls *lowerState) tableOp(op ssa.Op, r *wasm.InstrReader, n int, result ssa.Type) error {
 	var src uint32
 	var err error
@@ -37,6 +37,9 @@ func (ls *lowerState) tableOp(op ssa.Op, r *wasm.InstrReader, n int, result ssa.
 	at := len(ls.stack) - n
 	if at < 0 {
 		return fmt.Errorf("%v: stack underflow", op)
+	}
+	if result == ssa.TypeI32 && ls.mod.TableSpace()[table].Limits.Is64 {
+		result = ssa.TypeI64
 	}
 	v := ls.b.NewValueAuxInt(op, result, aux, slices.Clone(ls.stack[at:])...)
 	ls.stack = ls.stack[:at]
