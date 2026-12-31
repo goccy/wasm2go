@@ -88,8 +88,9 @@ func (t *translator) placeLateSegments(mode newMode) ([]ast.Stmt, error) {
 // segmentOffset returns the offset of a segment as a value of the Go type typ,
 // which has the size that the offset has.
 func (t *translator) segmentOffset(expr []byte, typ string) (ast.Expr, error) {
-	if idx, ok := wasm.ConstGlobal(expr); ok {
-		return &ast.CallExpr{Fun: newID(typ), Args: []ast.Expr{t.globalRef(idx)}}, nil
+	if wasm.ReadsGlobal(expr) {
+		off, err := t.constExpr(expr)
+		return &ast.CallExpr{Fun: newID(typ), Args: []ast.Expr{off}}, err
 	}
 	v, err := evalConstExprI64(expr, t.mod)
 	if typ == "uint32" {

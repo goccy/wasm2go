@@ -14,9 +14,9 @@ import (
 
 // evalConstExprI64 evaluates a wasm constant expression that must produce an
 // integer value (i32 or i64). Used for data/element segment offsets and
-// integer global initializers. The value of an imported global is not known
-// here (see wasm.ConstGlobal). The expression bytes include the trailing 0x0b
-// end byte.
+// integer global initializers. An expression that reads a global has no known
+// value (see constExpr). The expression bytes include the trailing 0x0b end
+// byte.
 func evalConstExprI64(expr []byte, m *wasm.Module) (int64, error) {
 	if len(expr) == 0 {
 		return 0, fmt.Errorf("empty const expr")
@@ -37,6 +37,44 @@ func evalConstExprI64(expr []byte, m *wasm.Module) (int64, error) {
 		return v, nil
 	}
 	return 0, fmt.Errorf("unsupported const-expr opcode 0x%02x", op)
+}
+
+var constExprOps = map[byte]token.Token{
+	wasm.OpI32Add: token.ADD, wasm.OpI32Sub: token.SUB, wasm.OpI32Mul: token.MUL,
+	wasm.OpI64Add: token.ADD, wasm.OpI64Sub: token.SUB, wasm.OpI64Mul: token.MUL,
+}
+
+// constExpr returns the value of a constant expression that reads globals (see
+// wasm.ReadsGlobal). Each operator that is left in it has an operand that reads
+// one, so Go computes with the type of the globals, and wraps.
+func (t *translator) constExpr(expr []byte) (ast.Expr, error) {
+	var stack []ast.Expr
+	r := wasm.NewInstrReader(expr)
+	for {
+		op, err := r.ReadByte()
+		if err != nil {
+			return nil, err
+		}
+		switch op {
+		case wasm.OpEnd:
+			return stack[0], nil
+		case wasm.OpGlobalGet:
+			idx, err := r.ReadU32()
+			if err != nil {
+				return nil, err
+			}
+			stack = append(stack, t.globalRef(idx))
+		case wasm.OpI32Const, wasm.OpI64Const:
+			v, err := r.ReadS64()
+			if err != nil {
+				return nil, err
+			}
+			stack = append(stack, intLitSigned(v))
+		default:
+			n := len(stack) - 2
+			stack = append(stack[:n], &ast.BinaryExpr{X: stack[n], Op: constExprOps[op], Y: stack[n+1]})
+		}
+	}
 }
 
 // evalConstExprFloat evaluates a wasm constant expression that produces a

@@ -1160,7 +1160,8 @@ func TestParseElementExpressions(t *testing.T) {
 		want string
 	}{
 		{"imported global", segment(true, 5, 0x70, 1, 0x23, 0, 0x0b), "a reference of an imported global is not supported"},
-		{"number", segment(false, 5, 0x70, 1, 0x41, 0, 0x0b), "a value of the type i32, not funcref"},
+		{"number", segment(false, 5, 0x70, 1, 0x41, 0, 0x0b), "opcode 0x41 does not give a reference"},
+		{"number from an imported global", segment(true, 5, 0x70, 1, 0x41, 1, 0x23, 0, 0x6a, 0x0b), "a reference of an imported global is not supported"},
 		{"type of the elements", segment(false, 5, 0x7f, 0), "unsupported kind of elements 0x7f"},
 		{"kind of the elements", segment(false, 1, 0x70, 0), "unsupported kind of elements 0x70"},
 		{"flags", segment(false, 8), "unsupported flags 0x08"},

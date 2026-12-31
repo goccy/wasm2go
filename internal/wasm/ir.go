@@ -239,19 +239,14 @@ func constFunc(expr []byte) (uint32, bool) {
 	return idx, err == nil
 }
 
-// InitGlobal returns the index of the imported global whose value g has
-// initially, if it has the value of one.
-func (g Global) InitGlobal() (uint32, bool) { return ConstGlobal(g.Init) }
-
-// ConstGlobal returns the index of the imported global whose value the constant
-// expression expr has, if it has the value of one.
-func ConstGlobal(expr []byte) (uint32, bool) {
+// ReadsGlobal reports whether the constant expression expr of a module, or none,
+// reads a global: one that is imported, or that is defined with an expression
+// that reads one. Its value is not known then, and otherwise it is a single
+// instruction (see readConstExpr).
+func ReadsGlobal(expr []byte) bool {
 	r := NewInstrReader(expr)
-	if op, err := r.ReadByte(); err != nil || op != OpGlobalGet {
-		return 0, false
-	}
-	idx, err := r.ReadU32()
-	return idx, err == nil
+	op, err := r.ReadByte()
+	return err == nil && (op == OpGlobalGet || r.SkipImmediates(op) != nil || r.Pos() < len(expr)-1)
 }
 
 // Function is a defined wasm function. Body is the raw bytes of the function's

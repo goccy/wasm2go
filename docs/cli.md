@@ -73,8 +73,8 @@ copies of the variables, whatever the host returns for it. An `Inv_*` function
 that ends with a trap sets the variables back to what they were, like the
 module's own.
 
-Data and element segments can take their offsets from an imported global, as
-position-independent modules do. Every constructor copies such a data segment,
+The offsets of data and element segments can be computed from imported globals,
+as in position-independent modules. Every constructor copies such a data segment,
 and the active ones after it, into the memory, also `NewWithMemory`;
 `NewFromSnapshot` has them in its memory. `InstallDataSegments` leaves them out.
 
