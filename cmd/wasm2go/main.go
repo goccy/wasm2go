@@ -50,7 +50,6 @@ func main() {
 	asmOverrides := flag.String("asm-overrides", "", "path of an assembly-override manifest: asm bodies the wasm's own project supplies for exported leaf functions (see docs/asm-overrides.md)")
 	fuseDebug := flag.Bool("fuse-debug", false, "print SIMD fusion diagnostics (failed window trials and loop-upgrade rejections) to stderr")
 	stepBudget := flag.Bool("step-budget", false, "have the generated code count its steps, so that the host can limit them, read them and interrupt the code (Module.SetStepLimit, Steps, Interrupt)")
-	directAsm := flag.String("direct-asm", "", "comma-separated function names (FnN / outlined FnNlH) to emit via the direct-asm backend instead of the gc-listing transform; unsupported functions fall back per function")
 	flag.Parse()
 
 	var r io.Reader
@@ -117,7 +116,6 @@ func main() {
 		FastMath:              *fastMath,
 		AsmOverrides:          *asmOverrides,
 		FuseDebug:             *fuseDebug,
-		DirectAsmFuncs:        splitCommaList(*directAsm),
 		StepBudget:            *stepBudget,
 	}
 
@@ -206,22 +204,6 @@ func main() {
 			}
 		}
 	}
-}
-
-// splitCommaList splits a comma-separated flag value into trimmed,
-// non-empty entries; "" yields nil.
-func splitCommaList(v string) []string {
-	if v == "" {
-		return nil
-	}
-	parts := strings.Split(v, ",")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		if p = strings.TrimSpace(p); p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
 }
 
 // parseEntryExports parses the -entry-exports flag into the

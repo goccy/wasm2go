@@ -62,10 +62,10 @@ var cpufeatAmd64AsmSrc string
 // package references; the internal utilities (simdToU8, simdConst*, ...)
 // stay package-private either way.
 //
-// The CPU feature detection also goes with assembly overrides and
-// direct-asm bodies, which are dispatched on it.
+// The CPU feature detection also goes with assembly overrides, which are
+// dispatched on it.
 func (t *translator) appendSimdHelperFiles(files map[string][]byte) error {
-	dispatched := !t.opts.PureOnly && (t.opts.AsmOverrides != "" || len(t.directAsmSet) > 0)
+	dispatched := !t.opts.PureOnly && t.opts.AsmOverrides != ""
 	if !t.usesSimd && !dispatched {
 		return nil
 	}

@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strconv"
 
-	"github.com/goccy/wasm2go/internal/asmgen"
 	"github.com/goccy/wasm2go/internal/asmhost"
 	"github.com/goccy/wasm2go/internal/wasm"
 )
@@ -353,12 +352,7 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 	if err := t.appendLinearMemoryFiles(files); err != nil {
 		return Result{}, err
 	}
-	t.appendDirectAsmLayoutFile(files)
-	res := Result{Files: files, Sidecars: sidecars, FusedSimd: t.FusedTrees(), FusedLoops: t.FusedLoops(), Outlined: t.outlinedByChunk, OutlinedSigs: t.outlinedSigs, GoBodies: t.goBodies, Lines: t.lines, DirectAsmSSA: t.directAsmSSA}
-	if len(t.directAsmSSA) > 0 {
-		res.DirectAsmGlobals = t.moduleGlobalOffsets()
-		res.DirectAsmExc = t.moduleExcOffsets()
-	}
+	res := Result{Files: files, Sidecars: sidecars, FusedSimd: t.FusedTrees(), FusedLoops: t.FusedLoops(), Outlined: t.outlinedByChunk, OutlinedSigs: t.outlinedSigs, GoBodies: t.goBodies, Lines: t.lines}
 	if err := t.warnUnverifiedF16Tables(); err != nil {
 		return Result{}, err
 	}
@@ -463,7 +457,7 @@ func (t *translator) emitChunkAliasFiles(pkgName string, callerChunk int, dir st
 	// wrapper-pair shape forces the Go compiler to emit the local
 	// ABI0 wrapper that asm `CALL ·FnN(SB)` resolves through.
 	asmKind := linknameForwardWrapperPair
-	if asmgen.Plan9AsmPathSafe(t.opts.OutputImportPath) {
+	if asmhost.Plan9AsmPathSafe(t.opts.OutputImportPath) {
 		asmKind = linknameForwardDeclOnly
 	}
 	asmFile, err := t.formatAliasFile(pkgName, asmhost.AsmConstraint(t.mod, "amd64")+" || "+asmhost.AsmConstraint(t.mod, "arm64"), t.emitWasmFnForwards(callerChunk, asmKind))

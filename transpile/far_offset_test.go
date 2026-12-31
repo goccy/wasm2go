@@ -9,18 +9,14 @@ import (
 )
 
 // Constant offsets and addresses of 2^31 and more reach the memory they name
-// or trap, in vector code as in scalar code of either assembly path.
+// or trap, in vector code as in scalar code.
 func TestFarOffsets(t *testing.T) {
-	const want = `1082130432 false
+	runOOBPrograms(t, "cg_far_offset.wasm", farOffsetMain, []int{0, 1, 2, 3, 4, 5}, `1082130432 false
 1082130432 false
 1090519040 false
 0 true
 7 false
-0 true`
-	runOOBPrograms(t, "cg_far_offset.wasm", farOffsetMain, []int{0, 1, 2, 3, 4, 5}, false, want)
-	t.Run("direct", func(t *testing.T) {
-		runOOBPrograms(t, "cg_far_offset.wasm", farOffsetMain, []int{4, 5}, true, want)
-	})
+0 true`)
 }
 
 const farOffsetMain = `package main
