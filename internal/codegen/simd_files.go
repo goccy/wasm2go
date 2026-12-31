@@ -2,6 +2,7 @@ package codegen
 
 import (
 	_ "embed"
+	"fmt"
 	"strings"
 
 	"github.com/goccy/wasm2go/internal/asmhost"
@@ -63,21 +64,28 @@ var cpufeatAmd64AsmSrc string
 //
 // The CPU feature detection also goes with assembly overrides and
 // direct-asm bodies, which are dispatched on it.
-func (t *translator) appendSimdHelperFiles(files map[string][]byte) {
+func (t *translator) appendSimdHelperFiles(files map[string][]byte) error {
 	dispatched := !t.opts.PureOnly && (t.opts.AsmOverrides != "" || len(t.directAsmSet) > 0)
 	if !t.usesSimd && !dispatched {
-		return
+		return nil
 	}
 	dir, pkg := "", t.opts.Package
 	if t.multiPackage {
 		dir, pkg = "base/", "base"
 	}
-	goFile := func(src string) []byte {
-		src = strings.Replace(src, "package helpers", "package "+pkg, 1)
-		if t.multiPackage {
-			src = strings.ReplaceAll(src, "simd_", "Simd_")
+	goFiles := func(srcs map[string]string) error {
+		for name, src := range srcs {
+			src = strings.Replace(src, "package helpers", "package "+pkg, 1)
+			if t.multiPackage {
+				src = strings.ReplaceAll(src, "simd_", "Simd_")
+			}
+			content, err := runtimeSource([]byte(src))
+			if err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+			files[dir+name] = content
 		}
-		return []byte(src)
+		return nil
 	}
 	// asmFile writes the assembly file name of the helpers' source src.
 	asmFile := func(name, src string) {
@@ -88,20 +96,23 @@ func (t *translator) appendSimdHelperFiles(files map[string][]byte) {
 		files[dir+name] = []byte(asmhost.Stub(name, head))
 		files[dir+asmhost.BodyFile(name)] = []byte(body)
 	}
-	files[dir+"cpufeat_arm64_darwin.go"] = goFile(cpufeatArm64DarwinSrc)
-	files[dir+"cpufeat_arm64_linux.go"] = goFile(cpufeatArm64LinuxSrc)
-	files[dir+"cpufeat_arm64_other.go"] = goFile(cpufeatArm64OtherSrc)
-	files[dir+"cpufeat_amd64.go"] = goFile(cpufeatAmd64Src)
 	asmFile("cpufeat_amd64.s", cpufeatAmd64AsmSrc)
-	if !t.usesSimd {
-		return
+	if err := goFiles(map[string]string{
+		"cpufeat_arm64_darwin.go": cpufeatArm64DarwinSrc,
+		"cpufeat_arm64_linux.go":  cpufeatArm64LinuxSrc,
+		"cpufeat_arm64_other.go":  cpufeatArm64OtherSrc,
+		"cpufeat_amd64.go":        cpufeatAmd64Src,
+	}); err != nil || !t.usesSimd {
+		return err
 	}
-	files[dir+"simd_scalar.go"] = goFile(simdScalarSrc)
-	files[dir+"simd_pair.go"] = goFile(simdPairSrc)
-	files[dir+"simd_fallback.go"] = goFile(simdFallbackSrc)
-	files[dir+"simd_asm_decls_arm64.go"] = goFile(simdAsmDeclsArm64Src)
-	files[dir+"simd_asm_decls_amd64.go"] = goFile(simdAsmDeclsAmd64Src)
-	files[dir+"simd_scalar_rest_arm64.go"] = goFile(simdScalarRestArm64Src)
 	asmFile("simd_asm_arm64.s", simdAsmArm64Src)
 	asmFile("simd_asm_amd64.s", simdAsmAmd64Src)
+	return goFiles(map[string]string{
+		"simd_scalar.go":            simdScalarSrc,
+		"simd_pair.go":              simdPairSrc,
+		"simd_fallback.go":          simdFallbackSrc,
+		"simd_asm_decls_arm64.go":   simdAsmDeclsArm64Src,
+		"simd_asm_decls_amd64.go":   simdAsmDeclsAmd64Src,
+		"simd_scalar_rest_arm64.go": simdScalarRestArm64Src,
+	})
 }

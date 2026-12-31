@@ -5,7 +5,6 @@ import (
 	_ "embed"
 	"fmt"
 	"go/ast"
-	"go/format"
 	"go/token"
 	"text/template"
 
@@ -61,7 +60,7 @@ func (t *translator) stepsRuntime(pkg string) (map[string][]byte, error) {
 	if err := tmpl.Execute(&buf, n); err != nil {
 		return nil, fmt.Errorf("wasm2go: step runtime: %w", err)
 	}
-	src, err := format.Source(buf.Bytes())
+	src, err := runtimeSource(buf.Bytes())
 	if err != nil {
 		return nil, fmt.Errorf("wasm2go: step runtime: %w", err)
 	}

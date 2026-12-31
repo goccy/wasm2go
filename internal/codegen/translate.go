@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"fmt"
 	"go/ast"
-	"go/format"
 	"go/parser"
 	"go/token"
 	"io"
@@ -708,7 +707,7 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	// and a fallback `<pkg>_pure.go` file (in Result.Files, under
 	// pureFallbackTag).
 	var goBuf bytes.Buffer
-	if err := format.Node(&goBuf, t.fset, out); err != nil {
+	if err := writeOutputFile(&goBuf, t.fset, out); err != nil {
 		return Result{}, err
 	}
 	t.reportMemMetrics()
@@ -736,8 +735,12 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	if err != nil {
 		return res, err
 	}
-	t.appendSimdHelperFiles(res.Files)
-	t.appendLinearMemoryFiles(res.Files)
+	if err := t.appendSimdHelperFiles(res.Files); err != nil {
+		return Result{}, err
+	}
+	if err := t.appendLinearMemoryFiles(res.Files); err != nil {
+		return Result{}, err
+	}
 	t.appendDirectAsmLayoutFile(res.Files)
 	res.FusedSimd = t.FusedTrees()
 	res.FusedLoops = t.FusedLoops()
@@ -921,7 +924,7 @@ func (t *translator) emitSharedImage(pkg string) (map[string][]byte, error) {
 	if t.wasmImportsWasi() {
 		runtimeFile = "runtimeFile"
 	}
-	return sharedimage.Files(sharedimage.Names{
+	files, err := sharedimage.Files(sharedimage.Names{
 		Pkg:         pkg,
 		RuntimeFile: runtimeFile,
 		Module:      "Module",
@@ -932,6 +935,15 @@ func (t *translator) emitSharedImage(pkg string) (map[string][]byte, error) {
 		DataEnd:     t.fieldName("dataEnd"),
 		SaveGlobals: saveGlobals,
 	})
+	if err != nil {
+		return nil, err
+	}
+	for name, src := range files {
+		if files[name], err = runtimeSource(src); err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+	}
+	return files, nil
 }
 
 // finalizeSinglePkgWithAsm is the asm-always-on tail of single-package

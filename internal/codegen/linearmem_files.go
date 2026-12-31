@@ -43,9 +43,9 @@ var linearMemOtherSrc string
 // appendLinearMemoryFiles adds the allocation runtime to the output tree of
 // a module with linear memory, next to the Module struct (base/ in
 // multi-package output).
-func (t *translator) appendLinearMemoryFiles(files map[string][]byte) {
+func (t *translator) appendLinearMemoryFiles(files map[string][]byte) error {
 	if len(t.mod.MemorySpace()) == 0 {
-		return
+		return nil
 	}
 	dir, pkg := "", t.opts.Package
 	if t.multiPackage {
@@ -60,10 +60,15 @@ func (t *translator) appendLinearMemoryFiles(files map[string][]byte) {
 		"linearmem_heap.go":    linearMemHeapSrc,
 		"linearmem_mmap.go":    linearMemMmapSrc,
 		"linearmem_other.go":   linearMemOtherSrc,
+		"linearmem_limit.go":   t.linearMemoryLimitFile(pkg),
 	} {
-		files[dir+name] = []byte(strings.Replace(src, "package helpers", "package "+pkg, 1))
+		content, err := runtimeSource([]byte(strings.Replace(src, "package helpers", "package "+pkg, 1)))
+		if err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+		files[dir+name] = content
 	}
-	files[dir+"linearmem_limit.go"] = []byte(t.linearMemoryLimitFile(pkg))
+	return nil
 }
 
 // linearMemoryLimitFile is the source of the generated package's
