@@ -142,7 +142,8 @@ type Options struct {
 	// returns its value.
 	EntryExports []string
 	// Memory64Max is the most bytes a memory64 linear memory that declares
-	// no maximum may grow to; 0 is 4 GiB. Rounded up to whole wasm pages.
+	// no maximum, or one above 2^47 bytes, may grow to; 0 is 4 GiB. Rounded
+	// up to whole wasm pages.
 	// A memory64 memory lives at the head of a reservation of address
 	// space as long as its limit (this, or its declared maximum) plus a
 	// guard region, and the generated code compares its addresses with
@@ -2494,9 +2495,14 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 	// Memory init.
 	if len(t.mod.MemorySpace()) > 0 {
 		mem := t.mod.MemorySpace()[0]
-		// The limits are at most 65536 pages of 64 KiB (see wasm.Parse), or
-		// memReserveMax64 for a memory64 (see validateMemory64Limit).
+		// The minimum is at most the memory's limit (see
+		// validateMemory64Limit); the maximum, in bytes, may be more than a
+		// uint64 holds.
 		minBytesU := mem.Limits.Min * 65536
+		maxBytes := t.linearMemoryLimit()
+		if mem.Limits.HasMax {
+			maxBytes = min(mem.Limits.Max, maxBytes>>16) << 16
+		}
 		defaultReserveCap = minBytesU + minBytesU/4
 		// Choose the make() capacity arg. NewWithWASIReserve uses the caller's
 		// reserveBytes clamped up to minBytes (make panics if cap < len);
@@ -2545,10 +2551,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 			lenArg = nil
 			capArg = nil
 		} else if mem.Limits.Shared {
-			ceiling := ast.Expr(uintLit(defaultReserveCap))
-			if mem.Limits.HasMax {
-				ceiling = uintLit(mem.Limits.Max * 65536)
-			}
+			ceiling := uintLit(maxBytes)
 			if emitReserve {
 				// __memcap is reserveBytes clamped up to minBytes; for a
 				// shared memory it IS the ceiling, so a caller passing 0
@@ -2683,34 +2686,18 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 			)
 			instanceLimit = newID("__memlimit")
 		}
-		if mem.Limits.HasMax {
-			maxRhs := ast.Expr(uintLit(mem.Limits.Max * 65536))
-			if memFromArg {
-				maxRhs = handedMaxExpr
-			}
-			if instanceLimit != nil {
-				maxRhs = instanceLimit
-			}
-			body.List = append(body.List, &ast.AssignStmt{
-				Tok: token.ASSIGN,
-				Lhs: []ast.Expr{t.fieldRef("maxMem")},
-				Rhs: []ast.Expr{maxRhs},
-			})
-		} else {
-			// No declared maximum: cap at the limit of the module's memory.
-			maxRhs := ast.Expr(uintLit(t.linearMemoryLimit()))
-			if memFromArg {
-				maxRhs = handedMaxExpr
-			}
-			if instanceLimit != nil {
-				maxRhs = instanceLimit
-			}
-			body.List = append(body.List, &ast.AssignStmt{
-				Tok: token.ASSIGN,
-				Lhs: []ast.Expr{t.fieldRef("maxMem")},
-				Rhs: []ast.Expr{maxRhs},
-			})
+		maxRhs := ast.Expr(uintLit(maxBytes))
+		if memFromArg {
+			maxRhs = handedMaxExpr
 		}
+		if instanceLimit != nil {
+			maxRhs = instanceLimit
+		}
+		body.List = append(body.List, &ast.AssignStmt{
+			Tok: token.ASSIGN,
+			Lhs: []ast.Expr{t.fieldRef("maxMem")},
+			Rhs: []ast.Expr{maxRhs},
+		})
 		// After the shared state: initLinearMemory ties the reservation's
 		// release to memSize, which every agent copy shares.
 		body.List = append(body.List, &ast.AssignStmt{
