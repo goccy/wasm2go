@@ -49,7 +49,7 @@ func (t *translator) detectRuntimeTables() {
 	}
 	t.runtimeTables = []initStoreRegion{}
 	for i := range t.mod.Functions {
-		idx := uint32(len(t.mod.Imports)) + uint32(i)
+		idx := t.mod.NumImportedFuncs + uint32(i)
 		fn, err := lower.LowerFunction(t.mod, idx, t.funcName(idx), t.throwSet)
 		if err != nil || fn == nil {
 			continue

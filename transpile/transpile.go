@@ -28,6 +28,7 @@ import (
 	"sort"
 
 	"github.com/goccy/wasm2go/internal/codegen"
+	"github.com/goccy/wasm2go/internal/defect"
 	"github.com/goccy/wasm2go/internal/gcasm"
 	"github.com/goccy/wasm2go/internal/lower"
 	"github.com/goccy/wasm2go/internal/wasm"
@@ -56,13 +57,15 @@ type Options = codegen.Options
 type Result = codegen.Result
 
 // Parse decodes a WebAssembly binary module from r.
-func Parse(r io.Reader) (*Module, error) {
+func Parse(r io.Reader) (m *Module, err error) {
+	defer defect.Recover(&err)
 	return wasm.Parse(r)
 }
 
 // ParseDWARF is Parse for a module that is translated with
 // Options.DWARFLines: it keeps the debugging information of the module.
-func ParseDWARF(r io.Reader) (*Module, error) {
+func ParseDWARF(r io.Reader) (m *Module, err error) {
+	defer defect.Recover(&err)
 	return wasm.ParseDWARF(r)
 }
 
@@ -79,13 +82,22 @@ func ParseDWARF(r io.Reader) (*Module, error) {
 // keep their pure bodies per-function. Every non-amd64 GOARCH builds
 // the pure code.
 func Translate(w io.Writer, m *Module, opts Options) (Result, error) {
-	opts.PureOnly = opts.PureOnly || opts.DWARFLines
 	var mainBuf bytes.Buffer
+	res, err := translate(&mainBuf, m, opts)
+	if err != nil {
+		return res, err
+	}
+	_, err = w.Write(mainBuf.Bytes())
+	return res, err
+}
+
+func translate(mainBuf *bytes.Buffer, m *Module, opts Options) (res Result, err error) {
+	defer defect.Recover(&err)
+	opts.PureOnly = opts.PureOnly || opts.DWARFLines
 	// Assembly overrides: validate the project's manifest against the
 	// module up front, and pin its exports out of line before lowering.
 	var ovr *gcasm.AsmOverrides
 	if opts.AsmOverrides != "" {
-		var err error
 		if ovr, err = gcasm.LoadAsmOverrides(opts.AsmOverrides, m); err != nil {
 			return Result{}, err
 		}
@@ -96,8 +108,7 @@ func Translate(w io.Writer, m *Module, opts Options) (Result, error) {
 		sort.Strings(names)
 		opts.NoInlineExports = append(append([]string(nil), opts.NoInlineExports...), names...)
 	}
-	res, err := codegen.Translate(&mainBuf, m, opts)
-	if err != nil {
+	if res, err = codegen.Translate(mainBuf, m, opts); err != nil {
 		return res, err
 	}
 
@@ -105,9 +116,6 @@ func Translate(w io.Writer, m *Module, opts Options) (Result, error) {
 	// on every GOARCH and no asm bundle is wanted. This is the
 	// ABIInternal reference backend for benchmarking.
 	if opts.PureOnly {
-		if _, err := w.Write(mainBuf.Bytes()); err != nil {
-			return res, err
-		}
 		return res, addSourceLines(res.Files, opts.OutputImportPath, res.Lines)
 	}
 
@@ -161,9 +169,6 @@ func Translate(w io.Writer, m *Module, opts Options) (Result, error) {
 			continue
 		}
 		res.Files[name] = data
-	}
-	if _, err := w.Write(mainBuf.Bytes()); err != nil {
-		return res, err
 	}
 	return res, nil
 }

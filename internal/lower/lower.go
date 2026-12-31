@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/goccy/wasm2go/internal/defect"
 	"github.com/goccy/wasm2go/internal/ssa"
 	"github.com/goccy/wasm2go/internal/wasm"
 )
@@ -33,17 +34,8 @@ var ErrSSAUnsupported = errors.New("ssa lowering: unsupported wasm feature")
 // the function index and the offending opcode; Translate fails the
 // build with that message so the gap can be addressed in the SSA
 // pipeline rather than worked around silently.
-func LowerFunction(mod *wasm.Module, funcIdx uint32, name string, throwSet *ThrowSet) (resFn *ssa.Func, resErr error) {
-	// Recover from lowering bugs and surface them as ErrSSAUnsupported
-	// with a clear function reference. Without this, a single edge case
-	// anywhere in the lowering would crash the whole codegen run.
-	defer func() {
-		if r := recover(); r != nil {
-			resFn = nil
-			resErr = fmt.Errorf("%w: lower panic in fn%d (%s): %v", ErrSSAUnsupported, funcIdx, name, r)
-		}
-	}()
-
+func LowerFunction(mod *wasm.Module, funcIdx uint32, name string, throwSet *ThrowSet) (_ *ssa.Func, err error) {
+	defer defect.Recover(&err) // here, too: a scan of all functions goes on without this one
 	localIdx := funcIdx - mod.NumImportedFuncs
 	fn := mod.Functions[localIdx]
 	ft := mod.Types[fn.TypeIdx]
