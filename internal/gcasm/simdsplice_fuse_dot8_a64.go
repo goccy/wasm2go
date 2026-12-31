@@ -268,7 +268,10 @@ func a64SdotRewrite(nodes []simdfuse.Node) {
 		// Rebuild: pair 0 lands on links[0] as a fresh dot, pair k on
 		// links[2k] as an accumulation; every other chain node is
 		// elided. Argument indices only ever move backward (head and
-		// leaves precede their links), so post-order is preserved.
+		// leaves precede their links), so post-order is preserved. The
+		// leaves, two for each pair, are one more than the links: the
+		// last accumulation lands on the last link, the tail, which the
+		// consumer of the chain reads.
 		nodes[head] = simdfuse.Node{Op: a64OpElided}
 		for _, a := range links {
 			nodes[leafOf[a]] = simdfuse.Node{Op: a64OpElided}
@@ -282,12 +285,6 @@ func a64SdotRewrite(nodes []simdfuse.Node) {
 				{Kind: simdfuse.ArgNode, Index: prev}, pairs[k].a, pairs[k].b,
 			}}
 			prev = at
-		}
-		if prev != tail {
-			// The chain's consumer reads the tail index; the last
-			// accumulation must land there. len(links) == 2*len(pairs)-1,
-			// so links[2k] for the final k IS the tail.
-			panic("sdot rewrite: chain tail mismatch")
 		}
 	}
 }

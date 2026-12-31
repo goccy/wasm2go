@@ -25,6 +25,8 @@ var (
 	a64JtLeaqRe = regexp.MustCompile(`^MOVD\t\$([^\s(]+\.jump\d+)\(SB\), (R[0-9]+)$`)
 	a64JtLdrRe  = regexp.MustCompile(`^MOVD\t\((R[0-9]+)\)\((R[0-9]+)<<3\), (R[0-9]+)$`)
 	a64JtJmpRe  = regexp.MustCompile(`^JMP\t\((R[0-9]+)\)$`)
+	// Load of a type descriptor's address.
+	a64TypeRe = regexp.MustCompile(`^MOVD\t\$?type:(.+)\(SB\), (R[0-9]+)$`)
 	// Float const rodata: `FMOVS\t$f32.<bits>(SB), Fn` / FMOVD f64.
 	a64FconstRe = regexp.MustCompile(`\$f(32|64)\.([0-9a-f]+)\(SB\)`)
 	// Named frame slot: `pkg.name<+->N(SP)` or `pkg.name(SP)`. gc's
@@ -145,7 +147,10 @@ func TransformARM64(fn *Fn, opts TransformOptions) (string, error) {
 		ownPool = true
 	}
 	pkgPrefix := fn.Name[:strings.LastIndex(fn.Name, ".")+1]
-	pkgSymRe := regexp.MustCompile(regexp.QuoteMeta(pkgPrefix) + `([A-Za-z_][A-Za-z0-9_]*)((?:[+\-]\d+)?\(SB\))`)
+	pkgSymRe, err := regexp.Compile(regexp.QuoteMeta(pkgPrefix) + `([A-Za-z_][A-Za-z0-9_]*)((?:[+\-]\d+)?\(SB\))`)
+	if err != nil {
+		return "", err
+	}
 
 	// Branch targets.
 	targets := map[int]bool{}
@@ -480,7 +485,7 @@ func TransformARM64(fn *Fn, opts TransformOptions) (string, error) {
 		}
 		// Type descriptor loads.
 		if strings.Contains(txt, "type:") {
-			m := regexp.MustCompile(`^MOVD\t\$?type:(.+)\(SB\), (R[0-9]+)$`).FindStringSubmatch(txt)
+			m := a64TypeRe.FindStringSubmatch(txt)
 			if m == nil {
 				return "", fmt.Errorf("unhandled type-descriptor operand %q at +%d", txt, in.Off)
 			}

@@ -211,7 +211,7 @@ func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importP
 		}
 		// A v128 is passed and returned on the stack.
 		params, _, hasRes, res := fnKinds(idx)
-		if res == ArgV128 {
+		if res == ArgV128 || res == ArgRef || slices.Contains(params, ArgRef) {
 			return true
 		}
 		args, _, err := AssignABIInternal(params, hasRes, res)
@@ -322,7 +322,6 @@ func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importP
 	// fills every itab slot with runtime.unreachableMethod. Method
 	// EXPRESSIONS pin the names. Emitted next to each file that
 	// declares a *Imports interface.
-	ifaceRe := regexp.MustCompile(`(?ms)^type (\S+Imports) (interface \{\n.*?^\})`)
 	keepByDir := map[string][]string{}
 	for name, data := range pure {
 		if !strings.HasSuffix(name, ".go") {
@@ -426,15 +425,9 @@ func pkgOrRoot(rel string) string {
 }
 
 // goTypeOf returns the Go type that values of type v have in the output.
-func goTypeOf(v wasm.ValType) string {
-	if v.IsRef() {
-		return "any"
-	}
-	return goTypeName(wasmKind(v))
-}
+func goTypeOf(v wasm.ValType) string { return goTypeName(wasmKind(v)) }
 
-// wasmKind returns the kind of an argument of type v in the assembly. No
-// assembly has a reference: a function with one keeps its Go body.
+// wasmKind returns the kind of an argument of type v.
 func wasmKind(v wasm.ValType) ArgKind {
 	switch v {
 	case wasm.ValI32:
@@ -448,7 +441,7 @@ func wasmKind(v wasm.ValType) ArgKind {
 	case wasm.ValV128:
 		return ArgV128
 	}
-	panic(fmt.Sprintf("gcasm: an argument of the type %v", v))
+	return ArgRef
 }
 
 // abi0ArgBytes is the ABI0 stack-argument byte count of a wasm
@@ -595,8 +588,8 @@ func exprKind(e ast.Expr) (ArgKind, bool) {
 
 // fnBodyRe extracts one top-level function (gofmt-formatted output:
 // the body's closing brace sits in column 0).
-func fnBodyRe(name string) *regexp.Regexp {
-	return regexp.MustCompile(`(?ms)^func ` + regexp.QuoteMeta(name) + `\(.*?^\}$`)
+func fnBodyRe(name string) (*regexp.Regexp, error) {
+	return regexp.Compile(`(?ms)^func ` + regexp.QuoteMeta(name) + `\(.*?^\}$`)
 }
 
 // stdlibWrapperTable: stdlib callees reachable from inlined helper
@@ -671,8 +664,15 @@ func SetArchs(archs ...string) (restore func()) {
 	return func() { archSpecs = prev }
 }
 
-// textArgBytesRe captures the argument area size of a body's TEXT line.
-var textArgBytesRe = regexp.MustCompile(`(?m)^TEXT [^,]+, (?:[^$,]+, )?\$-?\d+-(\d+)`)
+var (
+	// textArgBytesRe captures the argument area size of a body's TEXT line.
+	textArgBytesRe = regexp.MustCompile(`(?m)^TEXT [^,]+, (?:[^$,]+, )?\$-?\d+-(\d+)`)
+	// ifaceRe captures the name and the type of an interface for the imports
+	// of a module.
+	ifaceRe = regexp.MustCompile(`(?ms)^type (\S+Imports) (interface \{\n.*?^\})`)
+	// fnTokRe matches the name of a function.
+	fnTokRe = regexp.MustCompile(`\b[Ff]n\d+\b`)
+)
 
 // declSig renders the Go declaration signature shared by the plain
 // decl and the gated stub decls. Packed boundaries carry only the
@@ -847,10 +847,10 @@ func buildPkg(
 			if err != nil {
 				return nil, false, 0, "", false
 			}
-			if len(mod.FuncTypeOf(uint32(idx)).Results) > 1 {
+			params, _, hasRes, res := fnKinds(uint32(idx))
+			if len(mod.FuncTypeOf(uint32(idx)).Results) > 1 || res == ArgRef || slices.Contains(params, ArgRef) {
 				return nil, false, 0, "", false // cfg.GoBodies has its callers
 			}
-			params, _, hasRes, res := fnKinds(uint32(idx))
 			if cpkg == selfPath {
 				return params, hasRes, res, "·" + cname, true
 			}
@@ -1209,7 +1209,6 @@ func buildPkg(
 	// Fallback bodies (extracted early: their Go-level FnN references
 	// feed the trampoline/linkname sets below).
 	var fallbackBodies []declPart
-	fnTokRe := regexp.MustCompile(`\b[Ff]n\d+\b`)
 	remoteFallbackLN := map[string]string{} // local FnN name → remote qualified (unspellable owner paths)
 	remoteTramp := map[string]string{}      // local FnN name → owner import path (spellable)
 	if len(fallbackNames) > 0 {
@@ -1237,9 +1236,13 @@ func buildPkg(
 		for _, n := range names {
 			var m, file []byte
 			decl := []byte("func " + n + "(")
+			bodyRe, err := fnBodyRe(n)
+			if err != nil {
+				return nil, nil, fmt.Errorf("fallback body %s: %w", n, err)
+			}
 			for _, src := range pureSrcs {
 				if bytes.Contains(src, decl) {
-					m, file = fnBodyRe(n).Find(src), src
+					m, file = bodyRe.Find(src), src
 					break
 				}
 			}
@@ -1690,6 +1693,8 @@ func moduleTypeName(rel string) string {
 
 func goTypeName(k ArgKind) string {
 	switch k {
+	case ArgRef:
+		return "any"
 	case ArgV128:
 		return "[2]uint64"
 	case ArgI64:

@@ -761,7 +761,10 @@ func Transform(fn *Fn, opts TransformOptions) (string, error) {
 		ownPool = true
 	}
 	pkgPrefix := fn.Name[:strings.LastIndex(fn.Name, ".")+1]
-	pkgSymRe := regexp.MustCompile(regexp.QuoteMeta(pkgPrefix) + `([A-Za-z_][A-Za-z0-9_]*)((?:\+-?\d+)?\(SB\))`)
+	pkgSymRe, err := regexp.Compile(regexp.QuoteMeta(pkgPrefix) + `([A-Za-z_][A-Za-z0-9_]*)((?:\+-?\d+)?\(SB\))`)
+	if err != nil {
+		return "", err
+	}
 
 	// Branch targets.
 	targets := map[int]bool{}

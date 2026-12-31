@@ -1,11 +1,11 @@
 package codegen
 
 import (
-	"fmt"
 	"go/ast"
 	"go/token"
 	"sort"
 	"strconv"
+	"strings"
 )
 
 // parseFnDeclName extracts the funcIdx from `Fn<N>` or `fn<N>`.
@@ -44,18 +44,9 @@ func chunkUsedDeps(decls []ast.Decl) []int {
 			if !ok {
 				return true
 			}
-			if !isChunkPkgName(pkg.Name) {
-				return true
+			if depIdx, ok := chunkPkgIndex(pkg.Name); ok {
+				used[depIdx] = true
 			}
-			// isChunkPkgName has already verified pkg.Name == "p" +
-			// digits; Atoi failing here would mean isChunkPkgName let a
-			// non-numeric suffix through — an invariant violation in
-			// this file's chunker, not a runtime input condition.
-			depIdx, err := strconv.Atoi(pkg.Name[1:])
-			if err != nil {
-				panic(fmt.Sprintf("isChunkPkgName(%q) accepted a non-numeric chunk suffix: %v", pkg.Name, err))
-			}
-			used[depIdx] = true
 			return true
 		})
 	}
@@ -112,16 +103,17 @@ func scanStdlibRefs(decls []ast.Decl) []string {
 	return out
 }
 
-func isChunkPkgName(name string) bool {
-	if len(name) < 2 || name[0] != 'p' {
-		return false
+// chunkPkgIndex returns the K of the name pK of a chunk's package.
+func chunkPkgIndex(name string) (int, bool) {
+	digits, ok := strings.CutPrefix(name, "p")
+	if !ok {
+		return 0, false
 	}
-	for i := 1; i < len(name); i++ {
-		if name[i] < '0' || name[i] > '9' {
-			return false
-		}
+	idx, err := strconv.ParseUint(digits, 10, 31)
+	if err != nil {
+		return 0, false
 	}
-	return true
+	return int(idx), true
 }
 
 func importsAsSpecs(imports []*ast.ImportSpec) []ast.Spec {

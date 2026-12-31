@@ -30,23 +30,26 @@ import (
 // argument i (0 = m).
 func a64FusedArgReg(i int) string { return fmt.Sprintf("R%d", i) }
 
-// a64VregMovEnc encodes `mov v<dst>.16b, v<src>.16b` (ORR). The
-// register fields are five bits wide; numbers outside 0..31 cannot
-// encode and indicate a caller bug, so the guard panics rather than
-// silently truncating into a different register.
-func a64VregMovEnc(dst, src int) uint32 {
+// a64VregMovEnc encodes `mov v<dst>.16b, v<src>.16b` (ORR), if both
+// registers exist: the register fields are five bits wide.
+func a64VregMovEnc(dst, src int) (uint32, bool) {
 	if dst < 0 || dst > 31 || src < 0 || src > 31 {
-		panic(fmt.Sprintf("a64VregMovEnc: register out of range (dst=%d src=%d)", dst, src))
+		return 0, false
 	}
-	return 0x4EA01C00 | uint32(src)<<16 | uint32(src)<<5 | uint32(dst)
+	return 0x4EA01C00 | uint32(src)<<16 | uint32(src)<<5 | uint32(dst), true
 }
 
 // a64VecCopy emits `mov v<dst>.16b, v<src>.16b` (ORR).
-func a64VecCopy(b *strings.Builder, dst, src int) {
+func a64VecCopy(b *strings.Builder, dst, src int) error {
 	if dst == src {
-		return
+		return nil
 	}
-	fmt.Fprintf(b, "\tWORD $0x%08x // mov v%d.16b, v%d.16b (fuse)\n", a64VregMovEnc(dst, src), dst, src)
+	enc, ok := a64VregMovEnc(dst, src)
+	if !ok {
+		return fmt.Errorf("%w: a copy of v%d to v%d", errFusedCapacity, src, dst)
+	}
+	fmt.Fprintf(b, "\tWORD $0x%08x // mov v%d.16b, v%d.16b (fuse)\n", enc, dst, src)
+	return nil
 }
 
 // errFusedCapacity marks a fused splice that exceeded this
@@ -156,7 +159,9 @@ func a64FusedProlog(b *strings.Builder, tree *simdfuse.Tree, offs *ModuleOffsets
 		fmt.Fprintf(b, "\tMOVD %d(R23), R20\n", offs.M)
 	}
 	for i := 0; i < tree.NumFloats; i++ {
-		a64VecCopy(b, 15-i, i) // v15 downward: float homes
+		if err := a64VecCopy(b, 15-i, i); err != nil { // v15 downward: float homes
+			return err
+		}
 	}
 	return nil
 }
@@ -237,14 +242,19 @@ func a64SpliceFusedCorePtr(b *strings.Builder, tree *simdfuse.Tree, pool *ConstP
 	// producer enforces this at the intern point; re-check here so a
 	// miscounted signature degrades to the helper call instead of
 	// emitting a garbage-reading body.
-	pairErr := error(nil)
+	regErr := error(nil)
 	pairRegs := func(a simdfuse.Arg) (string, string) {
 		base := 1 + tree.NumScalars + extraIntArgs + 2*a.Index
-		if base+1 > 15 && pairErr == nil {
-			pairErr = fmt.Errorf("fused splice %s: %w: pair argument past R15 (scalars=%d pairs=%d extra=%d pair#%d)",
+		if base+1 > 15 && regErr == nil {
+			regErr = fmt.Errorf("fused splice %s: %w: pair argument past R15 (scalars=%d pairs=%d extra=%d pair#%d)",
 				tree.Name, errFusedCapacity, tree.NumScalars, tree.NumPairs, extraIntArgs, a.Index)
 		}
 		return a64FusedArgReg(base), a64FusedArgReg(base + 1)
+	}
+	vecCopy := func(dst, src int) {
+		if err := a64VecCopy(b, dst, src); err != nil && regErr == nil {
+			regErr = fmt.Errorf("fused splice %s: %w", tree.Name, err)
+		}
 	}
 
 	loc := make([]fusedLoc, len(tree.Nodes))
@@ -346,7 +356,7 @@ func a64SpliceFusedCorePtr(b *strings.Builder, tree *simdfuse.Tree, pool *ConstP
 				fmt.Fprintf(b, "\tFMOVD %s, F%d\n", lo, dst)
 				fmt.Fprintf(b, "\tVMOV %s, V%d.D[1]\n", hi, dst)
 			} else {
-				a64VecCopy(b, dst, src)
+				vecCopy(dst, src)
 			}
 			if n.Args[2].Kind != simdfuse.ArgConst {
 				return nil, false, fmt.Errorf("fused splice %s: non-constant lane", tree.Name)
@@ -532,7 +542,7 @@ func a64SpliceFusedCorePtr(b *strings.Builder, tree *simdfuse.Tree, pool *ConstP
 				loc[i] = fusedLoc{chained: false, pool: acc}
 			} else {
 				// Accumulator was rebuilt into scratch (v0-v2): park it.
-				a64VecCopy(b, dst, acc)
+				vecCopy(dst, acc)
 				loc[i] = fusedLoc{chained: willChain, pool: dst}
 			}
 			continue
@@ -570,7 +580,7 @@ func a64SpliceFusedCorePtr(b *strings.Builder, tree *simdfuse.Tree, pool *ConstP
 			}
 			enc := 0x4E606800 | uint32(srcs[1])<<5 | uint32(srcs[0])
 			fmt.Fprintf(b, "\tWORD $0x%08x // sadalp v%d.4s, v%d.8h\n", enc, srcs[0], srcs[1])
-			a64VecCopy(b, dst, srcs[0])
+			vecCopy(dst, srcs[0])
 			loc[i] = fusedLoc{chained: willChain, pool: dst}
 			continue
 		} else if n.Op == "f16x4_cvt" {
@@ -623,13 +633,13 @@ func a64SpliceFusedCorePtr(b *strings.Builder, tree *simdfuse.Tree, pool *ConstP
 						if k != 0 {
 							return nil, false, fmt.Errorf("fused splice %s: chained value consumed at operand %d", tree.Name, k)
 						}
-						a64VecCopy(b, tbl, 0)
+						vecCopy(tbl, 0)
 					} else {
-						a64VecCopy(b, tbl, loc[a.Index].pool)
+						vecCopy(tbl, loc[a.Index].pool)
 					}
 				case simdfuse.ArgPairIn:
 					if cr, isCarried := carried[a.Index]; isCarried {
-						a64VecCopy(b, tbl, cr)
+						vecCopy(tbl, cr)
 					} else {
 						lo, hi := pairRegs(a)
 						fmt.Fprintf(b, "\tFMOVD %s, F%d\n", lo, tbl)
@@ -748,7 +758,7 @@ func a64SpliceFusedCorePtr(b *strings.Builder, tree *simdfuse.Tree, pool *ConstP
 			}
 			enc := 0x4E809400 | uint32(dotM)<<16 | uint32(dotN)<<5 | uint32(acc)
 			fmt.Fprintf(b, "\tWORD $0x%08x // sdot v%d.4s, v%d.16b, v%d.16b\n", enc, acc, dotN, dotM)
-			a64VecCopy(b, dst, acc)
+			vecCopy(dst, acc)
 			loc[i] = fusedLoc{chained: willChain, pool: dst}
 			continue
 		} else if n.Op == a64OpDot8Low || n.Op == a64OpDot8High ||
@@ -885,7 +895,7 @@ func a64SpliceFusedCorePtr(b *strings.Builder, tree *simdfuse.Tree, pool *ConstP
 			for k, a := range vArgs {
 				if a.Kind == simdfuse.ArgPairIn {
 					if cr, isCarried := carried[a.Index]; isCarried {
-						a64VecCopy(b, opTargets[k], cr)
+						vecCopy(opTargets[k], cr)
 					}
 					continue // non-carried pair inputs already built in place
 				}
@@ -896,7 +906,7 @@ func a64SpliceFusedCorePtr(b *strings.Builder, tree *simdfuse.Tree, pool *ConstP
 				if src.chained {
 					continue // already in v0
 				}
-				a64VecCopy(b, opTargets[k], src.pool)
+				vecCopy(opTargets[k], src.pool)
 			}
 			for _, l := range core {
 				fmt.Fprintf(b, "\t%s\n", strings.TrimSpace(l))
@@ -906,12 +916,12 @@ func a64SpliceFusedCorePtr(b *strings.Builder, tree *simdfuse.Tree, pool *ConstP
 		// park it when the placement chose a pool register. (The
 		// renumbered path continues before reaching here.)
 		if !willChain {
-			a64VecCopy(b, dst, 0)
+			vecCopy(dst, 0)
 		}
 		loc[i] = fusedLoc{chained: willChain, pool: dst}
 	}
-	if pairErr != nil {
-		return nil, false, pairErr
+	if regErr != nil {
+		return nil, false, regErr
 	}
 	return loc, needsTrap, nil
 }
@@ -1087,7 +1097,9 @@ func a64FusedStore(b *strings.Builder, n simdfuse.Node, scalarReg func(simdfuse.
 		// v1 conv, v2 non-NaN mask, v3 forced arm, v0 constants —
 		// v0 is written only after its (possible) source reads.
 		if src >= 1 && src <= 3 {
-			a64VecCopy(b, 0, src)
+			if err := a64VecCopy(b, 0, src); err != nil {
+				return err
+			}
 			src = 0
 		}
 		word := func(enc uint32, dis string) {
@@ -1311,7 +1323,9 @@ func a64SpliceLoop(b *strings.Builder, loop *simdfuse.Loop, pool *ConstPool, off
 			if !loc[cp[1]].chained {
 				src = loc[cp[1]].pool
 			}
-			a64VecCopy(b, 30-j, src)
+			if err := a64VecCopy(b, 30-j, src); err != nil {
+				return err
+			}
 		}
 		// Bumps wrap mod 2^32 on wasm32 (W-form adds); an Addr64
 		// loop's pointer scalars advance at full width instead. The

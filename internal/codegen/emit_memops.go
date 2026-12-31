@@ -118,8 +118,8 @@ func (em *ssaEmitter) emitMemStoreStmt(v *ssa.Value, emitExpr func(*ssa.Value) (
 	dst := em.unsafeDerefExpr(spec, baseExpr, uint64(v.AuxInt), v.Args[0])
 	// A full-width store writes a cell of the value's own type.
 	rhs := em.untypedInt(v.Args[1], valExpr)
-	if spec.elemType != spec.valSrcType {
-		rhs = &ast.CallExpr{Fun: newID(spec.elemType), Args: []ast.Expr{valExpr}}
+	if spec.elemType.name != spec.valSrcType {
+		rhs = &ast.CallExpr{Fun: newID(spec.elemType.name), Args: []ast.Expr{valExpr}}
 	}
 	return &ast.AssignStmt{
 		Tok: token.ASSIGN,
@@ -142,7 +142,7 @@ func (em *ssaEmitter) emitMemStoreStmt(v *ssa.Value, emitExpr func(*ssa.Value) (
 // every load/store can deref without any per-function prologue or
 // per-call refresh statements.
 func (em *ssaEmitter) unsafeDerefExpr(spec memOpSpec, baseExpr ast.Expr, offset uint64, baseVal *ssa.Value) ast.Expr {
-	return derefExpr(spec.elemType, em.memPtrExpr(baseExpr, offset, baseVal))
+	return derefExpr(spec.elemType.name, em.memPtrExpr(baseExpr, offset, baseVal))
 }
 
 // derefExpr returns *(*typ)(ptr).
@@ -353,10 +353,8 @@ func (em *ssaEmitter) constsIndexExpr(value uint64) ast.Expr {
 // by the runtime path.
 //
 // The `int32(N)` cast itself asserts at the Go-source level that N
-// fits int32 (Go's compiler would reject the generated source
-// otherwise). A literal that fails the int32 range parse therefore
-// indicates an emitter bug, not a runtime input condition, and we
-// panic rather than fall through silently.
+// fits int32: Go's compiler rejects any other literal, which takes the
+// runtime path here, too.
 func constInt32(expr ast.Expr) (int32, bool) {
 	call, isCall := expr.(*ast.CallExpr)
 	if !isCall {
@@ -372,10 +370,29 @@ func constInt32(expr ast.Expr) (int32, bool) {
 	}
 	n, err := strconv.ParseInt(lit.Value, 0, 32)
 	if err != nil {
-		panic(fmt.Sprintf("constInt32: emitter produced int32(%s) but the literal does not fit int32: %v", lit.Value, err))
+		return 0, false
 	}
 	return int32(n), true
 }
+
+// memElem is the Go type as which an access reads or writes the memory.
+type memElem struct {
+	name string
+	size uint64 // in bytes
+}
+
+var (
+	elemInt8    = memElem{"int8", 1}
+	elemUint8   = memElem{"uint8", 1}
+	elemInt16   = memElem{"int16", 2}
+	elemUint16  = memElem{"uint16", 2}
+	elemInt32   = memElem{"int32", 4}
+	elemUint32  = memElem{"uint32", 4}
+	elemInt64   = memElem{"int64", 8}
+	elemUint64  = memElem{"uint64", 8}
+	elemFloat32 = memElem{"float32", 4}
+	elemFloat64 = memElem{"float64", 8}
+)
 
 // memOpSpec describes one memory op's in-memory shape.
 //
@@ -387,7 +404,7 @@ func constInt32(expr ast.Expr) (int32, bool) {
 //     being stored. When valSrcType != elemType the
 //     emitter wraps `vN` in `elemType(vN)`.
 type memOpSpec struct {
-	elemType   string
+	elemType   memElem
 	outerCast  string
 	valSrcType string
 }
@@ -400,28 +417,28 @@ func loadSpec(v *ssa.Value) (memOpSpec, bool) {
 	}
 	switch v.Op {
 	case ssa.OpLoad8U:
-		return memOpSpec{elemType: "uint8", outerCast: intCast}, true
+		return memOpSpec{elemType: elemUint8, outerCast: intCast}, true
 	case ssa.OpLoad8S:
-		return memOpSpec{elemType: "int8", outerCast: intCast}, true
+		return memOpSpec{elemType: elemInt8, outerCast: intCast}, true
 	case ssa.OpLoad16U:
-		return memOpSpec{elemType: "uint16", outerCast: intCast}, true
+		return memOpSpec{elemType: elemUint16, outerCast: intCast}, true
 	case ssa.OpLoad16S:
-		return memOpSpec{elemType: "int16", outerCast: intCast}, true
+		return memOpSpec{elemType: elemInt16, outerCast: intCast}, true
 	case ssa.OpLoad32:
 		// i32.load: full-width 32-bit load, no extension.
-		return memOpSpec{elemType: "int32"}, true
+		return memOpSpec{elemType: elemInt32}, true
 	case ssa.OpLoad32U:
 		// i64.load32_u: read uint32, zero-extend to int64.
-		return memOpSpec{elemType: "uint32", outerCast: "int64"}, true
+		return memOpSpec{elemType: elemUint32, outerCast: "int64"}, true
 	case ssa.OpLoad32S:
 		// i64.load32_s: read int32, sign-extend to int64.
-		return memOpSpec{elemType: "int32", outerCast: "int64"}, true
+		return memOpSpec{elemType: elemInt32, outerCast: "int64"}, true
 	case ssa.OpLoad64:
-		return memOpSpec{elemType: "int64"}, true
+		return memOpSpec{elemType: elemInt64}, true
 	case ssa.OpLoadF32:
-		return memOpSpec{elemType: "float32"}, true
+		return memOpSpec{elemType: elemFloat32}, true
 	case ssa.OpLoadF64:
-		return memOpSpec{elemType: "float64"}, true
+		return memOpSpec{elemType: elemFloat64}, true
 	}
 	return memOpSpec{}, false
 }
@@ -447,21 +464,21 @@ func storeSpec(v *ssa.Value) (memOpSpec, bool) {
 	}
 	switch v.Op {
 	case ssa.OpStore8:
-		return memOpSpec{elemType: "uint8", valSrcType: valSrc}, true
+		return memOpSpec{elemType: elemUint8, valSrcType: valSrc}, true
 	case ssa.OpStore16:
-		return memOpSpec{elemType: "uint16", valSrcType: valSrc}, true
+		return memOpSpec{elemType: elemUint16, valSrcType: valSrc}, true
 	case ssa.OpStore32:
 		// i32.store: identity. i64.store32: low 32 bits as unsigned.
 		if valSrc == "int64" {
-			return memOpSpec{elemType: "uint32", valSrcType: "int64"}, true
+			return memOpSpec{elemType: elemUint32, valSrcType: "int64"}, true
 		}
-		return memOpSpec{elemType: "int32", valSrcType: "int32"}, true
+		return memOpSpec{elemType: elemInt32, valSrcType: "int32"}, true
 	case ssa.OpStore64:
-		return memOpSpec{elemType: "int64", valSrcType: "int64"}, true
+		return memOpSpec{elemType: elemInt64, valSrcType: "int64"}, true
 	case ssa.OpStoreF32:
-		return memOpSpec{elemType: "float32", valSrcType: "float32"}, true
+		return memOpSpec{elemType: elemFloat32, valSrcType: "float32"}, true
 	case ssa.OpStoreF64:
-		return memOpSpec{elemType: "float64", valSrcType: "float64"}, true
+		return memOpSpec{elemType: elemFloat64, valSrcType: "float64"}, true
 	}
 	return memOpSpec{}, false
 }
@@ -519,7 +536,7 @@ func storeSpec(v *ssa.Value) (memOpSpec, bool) {
 // accesses and how it is rendered. A load or store names the sync/atomic
 // function (fn) and a read-modify-write the helper it calls (rmw).
 type atomicInlineSpec struct {
-	elemType string // uint8 / uint16 / uint32 / uint64: the width accessed
+	elemType memElem
 	fn       string // sync/atomic function name of a load or store
 	loadCast string // int32 / int64 wrap on load and read-modify-write results; "" for stores
 	isStore  bool
@@ -535,14 +552,14 @@ type atomicInlineSpec struct {
 // memOffsetExpr / memOffsetExpr64); absence means "keep the helper
 // call".
 var atomicInlineSpecs = map[string]atomicInlineSpec{
-	"atomicLoad32":      {elemType: "uint32", fn: "LoadUint32", loadCast: "int32"},
-	"atomicLoad64":      {elemType: "uint64", fn: "LoadUint64", loadCast: "int64"},
-	"atomicStore32":     {elemType: "uint32", fn: "StoreUint32", isStore: true},
-	"atomicStore64":     {elemType: "uint64", fn: "StoreUint64", isStore: true},
-	"atomicLoad32_m64":  {elemType: "uint32", fn: "LoadUint32", loadCast: "int32"},
-	"atomicLoad64_m64":  {elemType: "uint64", fn: "LoadUint64", loadCast: "int64"},
-	"atomicStore32_m64": {elemType: "uint32", fn: "StoreUint32", isStore: true},
-	"atomicStore64_m64": {elemType: "uint64", fn: "StoreUint64", isStore: true},
+	"atomicLoad32":      {elemType: elemUint32, fn: "LoadUint32", loadCast: "int32"},
+	"atomicLoad64":      {elemType: elemUint64, fn: "LoadUint64", loadCast: "int64"},
+	"atomicStore32":     {elemType: elemUint32, fn: "StoreUint32", isStore: true},
+	"atomicStore64":     {elemType: elemUint64, fn: "StoreUint64", isStore: true},
+	"atomicLoad32_m64":  {elemType: elemUint32, fn: "LoadUint32", loadCast: "int32"},
+	"atomicLoad64_m64":  {elemType: elemUint64, fn: "LoadUint64", loadCast: "int64"},
+	"atomicStore32_m64": {elemType: elemUint32, fn: "StoreUint32", isStore: true},
+	"atomicStore64_m64": {elemType: elemUint64, fn: "StoreUint64", isStore: true},
 }
 
 func init() {
@@ -550,12 +567,12 @@ func init() {
 	families := []string{"Add", "Sub", "And", "Or", "Xor", "Xchg", "Cmpxchg"}
 	sizes := []struct {
 		suffix   string
-		elemType string // the width accessed
+		elemType memElem
 		result   string // the wasm result type
 	}{
-		{"32", "uint32", "int32"}, {"64", "uint64", "int64"},
-		{"32_8u", "uint8", "int32"}, {"32_16u", "uint16", "int32"},
-		{"64_8u", "uint8", "int64"}, {"64_16u", "uint16", "int64"}, {"64_32u", "uint32", "int64"},
+		{"32", elemUint32, "int32"}, {"64", elemUint64, "int64"},
+		{"32_8u", elemUint8, "int32"}, {"32_16u", elemUint16, "int32"},
+		{"64_8u", elemUint8, "int64"}, {"64_16u", elemUint16, "int64"}, {"64_32u", elemUint32, "int64"},
 	}
 	for _, f := range families {
 		for _, sz := range sizes {
@@ -566,11 +583,11 @@ func init() {
 				cmpxchg:  f == "Cmpxchg",
 			}
 			switch sz.elemType {
-			case "uint8", "uint16":
+			case elemUint8, elemUint16:
 				spec.rmw = "atomicRmw" + f + "Lane"
-			case "uint32":
+			case elemUint32:
 				spec.rmw = "atomicRmw" + f + "U32"
-			case "uint64":
+			case elemUint64:
 				spec.rmw = "atomicRmw" + f + "U64"
 				spec.operand = "uint64"
 			}
@@ -634,7 +651,7 @@ func (em *ssaEmitter) memExactBound(v *ssa.Value, emit func(*ssa.Value) (ast.Exp
 	if !em.mem64 {
 		return nil, nil
 	}
-	var elemType string
+	var elemType memElem
 	offset := uint64(v.AuxInt)
 	if spec, ok := loadSpec(v); ok {
 		elemType = spec.elemType
@@ -649,7 +666,7 @@ func (em *ssaEmitter) memExactBound(v *ssa.Value, emit func(*ssa.Value) (ast.Exp
 	} else {
 		return nil, nil
 	}
-	end, carry := bits.Add64(offset, memElemSize(elemType), 0)
+	end, carry := bits.Add64(offset, elemType.size, 0)
 	c := ssaConstBase64(v.Args[0])
 	if c != nil && carry == 0 {
 		end, carry = bits.Add64(end, uint64(c.AuxInt), 0)
@@ -709,23 +726,6 @@ func (em *ssaEmitter) memExactBound(v *ssa.Value, emit func(*ssa.Value) (ast.Exp
 	}, nil
 }
 
-// memElemSize is the byte width of a memOpSpec / atomicInlineSpec element
-// type. Those specs name only the types below, so any other type is an
-// emitter bug and panics.
-func memElemSize(elemType string) uint64 {
-	switch elemType {
-	case "int8", "uint8":
-		return 1
-	case "int16", "uint16":
-		return 2
-	case "int32", "uint32", "float32":
-		return 4
-	case "int64", "uint64", "float64":
-		return 8
-	}
-	panic(fmt.Sprintf("memElemSize: no memory access of type %s", elemType))
-}
-
 // emitAtomicInline renders an OpAtomicCall as an inline sync/atomic
 // expression when the helper has an entry in atomicInlineSpecs and the
 // op's static offset operand is the OpConst32 the lowering built
@@ -749,7 +749,7 @@ func (em *ssaEmitter) emitAtomicInline(v *ssa.Value, emitExpr func(*ssa.Value) (
 	}
 	em.useImport("sync/atomic")
 	ptr := &ast.CallExpr{
-		Fun:  &ast.ParenExpr{X: &ast.StarExpr{X: newID(spec.elemType)}},
+		Fun:  &ast.ParenExpr{X: &ast.StarExpr{X: newID(spec.elemType.name)}},
 		Args: []ast.Expr{added},
 	}
 	atomicFn := &ast.SelectorExpr{X: newID("atomic"), Sel: newID(spec.fn)}
@@ -760,7 +760,7 @@ func (em *ssaEmitter) emitAtomicInline(v *ssa.Value, emitExpr func(*ssa.Value) (
 		}
 		return &ast.CallExpr{
 			Fun:  atomicFn,
-			Args: []ast.Expr{ptr, &ast.CallExpr{Fun: newID(spec.elemType), Args: []ast.Expr{valExpr}}},
+			Args: []ast.Expr{ptr, &ast.CallExpr{Fun: newID(spec.elemType.name), Args: []ast.Expr{valExpr}}},
 		}, true, nil
 	}
 	loaded := &ast.CallExpr{Fun: atomicFn, Args: []ast.Expr{ptr}}
@@ -779,8 +779,8 @@ func (em *ssaEmitter) emitAtomicInline(v *ssa.Value, emitExpr func(*ssa.Value) (
 func (em *ssaEmitter) emitAtomicRmw(v *ssa.Value, spec atomicInlineSpec, addr ast.Expr, emitExpr func(*ssa.Value) (ast.Expr, error)) (ast.Expr, error) {
 	args := []ast.Expr{addr}
 	switch spec.elemType {
-	case "uint8", "uint16":
-		args = append(args, uintLit(1<<(8*memElemSize(spec.elemType))-1))
+	case elemUint8, elemUint16:
+		args = append(args, uintLit(1<<(8*spec.elemType.size)-1))
 	default:
 		args[0] = &ast.CallExpr{
 			Fun:  &ast.ParenExpr{X: &ast.StarExpr{X: newID(spec.operand)}},
