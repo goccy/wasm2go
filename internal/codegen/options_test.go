@@ -10,24 +10,15 @@ import (
 )
 
 // TestTranslateRequiresPackage exercises the explicit validation that
-// Options.Package and Options.OutputImportPath must both be set on
-// every Translate call — the old "default to wasm2go" fallback is gone.
+// Options.Package must be set on every Translate call.
 func TestTranslateRequiresPackage(t *testing.T) {
 	mod := readFixture(t, "arith.wasm")
-	t.Run("missing-package", func(t *testing.T) {
-		_, err := codegen.Translate(io.Discard, mod, codegen.Options{
-			OutputImportPath: "example.com/x",
-		})
-		if err == nil || !strings.Contains(err.Error(), "Package") {
-			t.Errorf("expected Package-required error, got %v", err)
-		}
+	_, err := codegen.Translate(io.Discard, mod, codegen.Options{
+		OutputImportPath: "example.com/x",
 	})
-	t.Run("missing-output-import-path", func(t *testing.T) {
-		_, err := codegen.Translate(io.Discard, mod, codegen.Options{Package: "x"})
-		if err == nil || !strings.Contains(err.Error(), "OutputImportPath") {
-			t.Errorf("expected OutputImportPath-required error, got %v", err)
-		}
-	})
+	if err == nil || !strings.Contains(err.Error(), "Options.Package") {
+		t.Errorf("expected Package-required error, got %v", err)
+	}
 }
 
 // TestEntryExportsRoots covers the nil / empty-slice / non-empty

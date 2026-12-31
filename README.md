@@ -104,10 +104,10 @@ Prebuilt binaries are on the
 
 ```sh
 # small module: one file
-wasm2go -i module.wasm -o mymodule/module.go -pkg mymodule -import example.com/proj/mymodule
+wasm2go -i module.wasm -o mymodule/module.go -pkg mymodule
 
 # large module (over 1 MiB of code): a directory of packages
-wasm2go -i module.wasm -out-dir mymodule -pkg mymodule -import example.com/proj/mymodule
+wasm2go -i module.wasm -out-dir mymodule -pkg mymodule
 ```
 
 **2. Call it from Go**

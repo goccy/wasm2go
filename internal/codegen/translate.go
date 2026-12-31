@@ -110,11 +110,11 @@ type Options struct {
 	// Package is the Go package name to emit. Required.
 	Package string
 	// OutputImportPath is the Go import path the generated package
-	// lives at — e.g. "example.com/myproj/internal/wasm". Required
-	// for every Translate call. In single-file mode the path is the
-	// package's own import path; in the auto-multi-package layout it
-	// is used as the base import for the chained sub-packages
-	// (<path>/base, <path>/p0, <path>/p1, ...).
+	// lives at — e.g. "example.com/myproj/internal/wasm". Required in
+	// the auto-multi-package layout, whose sub-packages (<path>/base,
+	// <path>/p0, <path>/p1, ...) import each other, and with DWARFLines,
+	// whose output has the names of its own files. Otherwise nothing in
+	// the output depends on it.
 	OutputImportPath string
 	// BulkExportPrefix opts a subset of exports into a compact
 	// dispatch shape. Exports whose names match `<prefix><svc>_<mt>`
@@ -299,9 +299,10 @@ type Result struct {
 // the caller must write to disk under the directory that maps to
 // opts.OutputImportPath.
 //
-// Required options: opts.Package and opts.OutputImportPath. Any other
-// configuration (SSA, sidecar layout, native wasip1, multi-package,
-// linkname-split, per-export dispatch) is auto-derived.
+// Required options: opts.Package, and opts.OutputImportPath as its
+// comment says. Any other configuration (SSA, sidecar layout, native
+// wasip1, multi-package, linkname-split, per-export dispatch) is
+// auto-derived.
 //
 // EntryExports narrows the whole-function DCE root set; see the
 // Options.EntryExports doc comment for the empty-slice vs nil
@@ -312,9 +313,6 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	}
 	fuseDebugEnabled.Store(opts.FuseDebug)
 	lower.SetNoInlineExports(m, opts.NoInlineExports)
-	if opts.OutputImportPath == "" {
-		return Result{}, fmt.Errorf("wasm2go: Options.OutputImportPath is required")
-	}
 	// Auto-derive the multi-package decision from the total wasm
 	// function-body byte size. Anything strictly above the threshold
 	// goes through the multi-package + linkname-split layout; anything
@@ -327,6 +325,9 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	}
 	threshold := currentMultiPackageThreshold()
 	autoMultiPackage := totalBodyBytes > threshold
+	if opts.OutputImportPath == "" && (autoMultiPackage || opts.DWARFLines) {
+		return Result{}, fmt.Errorf("wasm2go: Options.OutputImportPath is required for an output of several packages and with DWARFLines")
+	}
 
 	t := &translator{
 		mod:          m,

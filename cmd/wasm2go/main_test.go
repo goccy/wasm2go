@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"flag"
 	"go/parser"
@@ -342,11 +343,57 @@ func TestNativeWASIDefault(t *testing.T) {
 	}
 }
 
-// TestMissingImport tests that omitting -import is a fatal error.
-func TestMissingImport(t *testing.T) {
-	cmd := buildAndRun(t, "-i", arithWasm(t))
-	if cmd.ProcessState.ExitCode() == 0 {
-		t.Errorf("expected non-zero exit when -import is missing")
+// moduleDir returns the directory of a new Go module.
+func moduleDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/some-mod/v2\n\ngo 1.25.0\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestImportPathOf(t *testing.T) {
+	mod := moduleDir(t)
+	for dir, want := range map[string]string{
+		"":          "example.com/some-mod/v2",
+		"gen":       "example.com/some-mod/v2/gen",
+		"new/a/gen": "example.com/some-mod/v2/new/a/gen",
+	} {
+		if got, err := importPathOf(filepath.Join(mod, dir)); err != nil || got != want {
+			t.Errorf("%q: got %q, %v, want %q", dir, got, err, want)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(mod, "go.mod"), []byte("modul"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for dir, want := range map[string]string{
+		string(filepath.Separator): "is not in a Go module",
+		mod:                        "unknown directive: modul",
+	} {
+		if got, err := importPathOf(dir); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: got %q, %v, want the error %q", dir, got, err, want)
+		}
+	}
+}
+
+// The output of several packages builds where the command found out what they
+// are imported as.
+func TestSeveralPackagesWithoutImport(t *testing.T) {
+	code := append([]byte{0}, bytes.Repeat([]byte{0x01}, multiFileThreshold)...) // no locals, nops
+	code = append(code, 0x0b)
+	code = append(binary.AppendUvarint([]byte{1}, uint64(len(code))), code...)
+	bin := []byte("\x00asm\x01\x00\x00\x00\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x07\x05\x01\x01f\x00\x00\x0a")
+	bin = append(binary.AppendUvarint(bin, uint64(len(code))), code...)
+	in, mod := filepath.Join(t.TempDir(), "large.wasm"), moduleDir(t)
+	if err := os.WriteFile(in, bin, 0644); err != nil {
+		t.Fatal(err)
+	}
+	runMain(t, "-i", in, "-out-dir", filepath.Join(mod, "gen"), "-pkg", "gen", "-pure")
+	build := exec.Command("go", "build", "./...")
+	build.Dir = mod
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Errorf("%v\n%s", err, out)
 	}
 }
 

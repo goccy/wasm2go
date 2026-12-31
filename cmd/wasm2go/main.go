@@ -2,8 +2,8 @@
 //
 // Usage:
 //
-//	wasm2go -i input.wasm -o out.go -pkg mypkg -import example.com/myproj/wmod
-//	wasm2go -i large.wasm -out-dir ./wmod -pkg wmod -import example.com/myproj/wmod
+//	wasm2go -i input.wasm -o out.go -pkg mypkg
+//	wasm2go -i large.wasm -out-dir ./wmod -pkg wmod
 //
 // Single-file output (the default) is selected automatically for any
 // wasm whose total function-body size fits in the internal multi-file
@@ -14,10 +14,15 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -31,7 +36,7 @@ func main() {
 	in := flag.String("i", "", "input wasm file (default: stdin)")
 	out := flag.String("o", "", "output Go file (default: module.go in -out-dir, or stdout without -out-dir); single-file mode only")
 	pkg := flag.String("pkg", "wasm2go", "Go package name to emit")
-	importPath := flag.String("import", "", "Go import path the generated package will live at (required)")
+	importPath := flag.String("import", "", "Go import path the generated package will live at (default: that of the output directory in its module)")
 	outDir := flag.String("out-dir", "", "output directory; required when the wasm exceeds the internal multi-file threshold")
 	bulkExportPrefix := flag.String("bulk-export-prefix", "", "treat exports matching `<prefix><svc>_<mt>` as bulk-dispatch entries (one standalone Inv_<svc>_<mt> per match)")
 	keepDeadFuncs := flag.Bool("keep-dead-funcs", false, "disable whole-function dead-code elimination (useful for diffing)")
@@ -84,10 +89,6 @@ func main() {
 		return
 	}
 
-	if *importPath == "" {
-		fail("-import is required (Go import path of the generated package)")
-	}
-
 	// Decide single-file vs multi-package based on the same threshold
 	// codegen.Translate uses internally — so we can require -out-dir
 	// up front when the user is about to land in multi-package mode.
@@ -122,6 +123,11 @@ func main() {
 	if wantsMulti && *outDir == "" {
 		fail("input wasm requires multi-package output (total %d bytes of function bodies > %d threshold); pass -out-dir", total, multiFileThreshold)
 	}
+	if *importPath == "" && (wantsMulti || *dwarfLines) {
+		if opts.OutputImportPath, err = importPathOf(outputDir(*out, *outDir, wantsMulti)); err != nil {
+			fail("-import is required: %v", err)
+		}
+	}
 	var code bytes.Buffer
 	res, err := transpile.Translate(&code, mod, opts)
 	if err != nil {
@@ -132,16 +138,63 @@ func main() {
 	}
 }
 
+// outputDir returns the directory of the output that writeOutput writes with
+// these arguments, "" for standard output.
+func outputDir(out, outDir string, multi bool) string {
+	if !multi && out != "" {
+		return filepath.Dir(out)
+	}
+	return outDir
+}
+
+// importPathOf returns the import path that a package in dir has in the module
+// that dir is in. dir need not exist yet.
+func importPathOf(dir string) (string, error) {
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	existing, parent := dir, filepath.Dir(dir)
+	for existing != parent { // up to the root, which need not exist on Windows
+		if _, err := os.Stat(existing); !errors.Is(err, fs.ErrNotExist) {
+			break
+		}
+		existing, parent = parent, filepath.Dir(parent)
+	}
+	cmd := exec.Command("go", "list", "-m", "-json")
+	cmd.Dir = existing
+	cmd.Env = append(cmd.Environ(), "GOWORK=off") // in a workspace it lists every module
+	out, err := cmd.Output()
+	if exit := (*exec.ExitError)(nil); errors.As(err, &exit) {
+		err = errors.New(strings.TrimSpace(string(exit.Stderr)))
+	}
+	if err != nil {
+		return "", fmt.Errorf("go list -m in %s: %w", existing, err)
+	}
+	var mod struct{ Path, Dir string }
+	if err := json.Unmarshal(out, &mod); err != nil {
+		return "", err
+	}
+	if mod.Dir == "" {
+		return "", fmt.Errorf("%s is not in a Go module", dir)
+	}
+	rel, err := filepath.Rel(mod.Dir, dir)
+	if err != nil {
+		return "", err
+	}
+	return path.Join(mod.Path, filepath.ToSlash(rel)), nil
+}
+
 // writeOutput writes the result of a translation: code to the file out, or to
 // one in outDir, and the files of res beside it. The code of several packages
 // (multi) is all in res. Without out and outDir, code goes to standard output
 // and the files of res are left out.
 func writeOutput(out, outDir string, multi bool, code []byte, res transpile.Result) error {
-	dir, main := outDir, ""
+	dir, main := outputDir(out, outDir, multi), ""
 	switch {
 	case multi:
 	case out != "":
-		dir, main = filepath.Dir(out), out
+		main = out
 	case outDir != "":
 		if err := os.MkdirAll(outDir, 0755); err != nil {
 			return err
