@@ -2,6 +2,7 @@ package emit_test
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 
 	"github.com/goccy/wasm2go/internal/emit"
@@ -11,6 +12,55 @@ import (
 	"github.com/goccy/wasm2go/internal/testfixture"
 	"github.com/goccy/wasm2go/internal/wasm"
 )
+
+// However many operations a module has one within the other, an expression of
+// the output has a limited depth.
+func TestComputeHoist_Depth(t *testing.T) {
+	deep := func(x string) string { return strings.Repeat("(i32.clz ", 1000) + x + strings.Repeat(")", 1000) }
+	for _, c := range []struct {
+		name, body string
+		hoisted    int
+	}{
+		{"in one block", deep("(local.get 0)"), 5},
+		{"as the second operand", strings.Repeat("(i32.sub (local.get 0) ", 1000) + "(local.get 0)" + strings.Repeat(")", 1000), 5},
+		{"in several blocks", "(local.set 0 " + deep("(local.get 0)") + ") (if (local.get 1) (then (return " + deep("(local.get 0)") + "))) (i32.const 1)", 10},
+		{"around a loop", "(loop $l (local.set 1 (local.get 0)) (local.set 0 " + deep("(local.get 0)") + ") (br_if $l (local.get 1))) (i32.const 1)", 6}, // and the phi, which comes before its operand
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			mod, err := wasm.Parse(bytes.NewReader(testfixture.WasmOf(t, "(module (func (param i32 i32) (result i32) "+c.body+"))")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			f, err := lower.LowerFunction(mod, 0, "f", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for pass.Simplify(f) || pass.DCE(f) { // drops the phis that no loop needs
+			}
+			hoist := emit.ComputeHoist(f, emit.ComputeValueUsage(f))
+			var depth func(v *ssa.Value) int
+			depth = func(v *ssa.Value) int {
+				d := 0
+				for _, a := range v.Args {
+					if !hoist[a.ID] {
+						d = max(d, depth(a))
+					}
+				}
+				return d + 1
+			}
+			for _, blk := range f.Blocks {
+				for _, v := range blk.Values {
+					if d := depth(v); d > 200 {
+						t.Errorf("an expression with a depth of %d", d)
+					}
+				}
+			}
+			if len(hoist) != c.hoisted {
+				t.Errorf("%d values are hoisted, want %d", len(hoist), c.hoisted)
+			}
+		})
+	}
+}
 
 // The memory's size is read into a local only if the memory may grow between
 // the place of the read and that of its use.

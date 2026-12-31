@@ -48,7 +48,8 @@ func ComputeValueUsage(f *ssa.Func) map[ssa.ValueID]int {
 //     past an intervening store;
 //   - it is the size of the memory, and the memory may grow before a place
 //     where the size would be written inline;
-//   - it is referenced two or more times.
+//   - it is referenced two or more times;
+//   - the expression would get too deep (maxExprDepth).
 //
 // Params are never hoisted (they are bound to the parameter names /
 // argument slots provided by the calling convention).
@@ -100,8 +101,49 @@ func ComputeHoist(f *ssa.Func, usage map[ssa.ValueID]int) map[ssa.ValueID]bool {
 			}
 		}
 	}
+	hoistDeep(f, hoist)
 	hoistMemSizes(f, hoist)
 	return hoist
+}
+
+// maxExprDepth is the most values that an expression has one within the other.
+// What writes, prints or compiles an expression recurses over it, so without a
+// limit a module could exhaust the stack, whose overflow no recover catches.
+// The time of go/printer grows with the square of the depth, which is why the
+// limit is no larger. The deepest expression of the programs that this was
+// tried with (perl, llama.cpp, SpiderMonkey, googlesql) has 66 values.
+const maxExprDepth = 200
+
+// hoistDeep adds to hoist the values at which an expression reaches
+// maxExprDepth. hoist has the phis already, so no value is its own operand.
+func hoistDeep(f *ssa.Func, hoist map[ssa.ValueID]bool) {
+	depth := make([]int, len(f.Values)) // 0 for a value not reached yet
+	var stack []*ssa.Value
+	for _, blk := range f.Blocks {
+		for _, v := range blk.Values {
+			for stack = append(stack, v); len(stack) > 0; {
+				v := stack[len(stack)-1]
+				d, operands := 1, len(stack)
+				for _, a := range v.Args {
+					switch {
+					case a == nil || hoist[a.ID]:
+					case depth[a.ID] == 0:
+						stack = append(stack, a)
+					default:
+						d = max(d, depth[a.ID]+1)
+					}
+				}
+				if len(stack) > operands {
+					continue // v again after its operands
+				}
+				stack = stack[:len(stack)-1]
+				depth[v.ID] = d
+				if d >= maxExprDepth && IsScalarType(v.Type) {
+					hoist[v.ID] = true
+				}
+			}
+		}
+	}
 }
 
 // hoistMemSizes adds to hoist, which has all other values to hoist, each read
