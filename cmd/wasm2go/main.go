@@ -13,6 +13,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"flag"
 	"fmt"
 	"io"
@@ -28,10 +29,10 @@ const multiFileThreshold = 1 << 20 // mirrors codegen.defaultMultiPackageThresho
 func main() {
 	dump := flag.Bool("dump", false, "print a summary of the parsed module to stderr instead of generating Go")
 	in := flag.String("i", "", "input wasm file (default: stdin)")
-	out := flag.String("o", "", "output Go file (default: stdout); single-file mode only")
+	out := flag.String("o", "", "output Go file (default: module.go in -out-dir, or stdout without -out-dir); single-file mode only")
 	pkg := flag.String("pkg", "wasm2go", "Go package name to emit")
 	importPath := flag.String("import", "", "Go import path the generated package will live at (required)")
-	outDir := flag.String("out-dir", "", "output directory for multi-package mode; required when the wasm exceeds the internal multi-file threshold")
+	outDir := flag.String("out-dir", "", "output directory; required when the wasm exceeds the internal multi-file threshold")
 	bulkExportPrefix := flag.String("bulk-export-prefix", "", "treat exports matching `<prefix><svc>_<mt>` as bulk-dispatch entries (one standalone Inv_<svc>_<mt> per match)")
 	keepDeadFuncs := flag.Bool("keep-dead-funcs", false, "disable whole-function dead-code elimination (useful for diffing)")
 	entryExports := flag.String("entry-exports", "", "comma-separated list of export names that are DCE roots; the literal value \"NONE\" means no export is a root; the fork child export __wasip1_posix_extension_fork_child is always a root")
@@ -118,91 +119,59 @@ func main() {
 		StepBudget:            *stepBudget,
 	}
 
-	if wantsMulti {
-		if *outDir == "" {
-			fail("input wasm requires multi-package output (total %d bytes of function bodies > %d threshold); pass -out-dir", total, multiFileThreshold)
-		}
-		res, err := transpile.Translate(io.Discard, mod, opts)
-		if err != nil {
-			fail("translate: %v", err)
-		}
-		for relPath, data := range res.Files {
-			outPath := filepath.Join(*outDir, relPath)
-			if err := os.MkdirAll(filepath.Dir(outPath), 0755); err != nil {
-				fail("mkdir %s: %v", outPath, err)
-			}
-			if err := os.WriteFile(outPath, data, 0644); err != nil {
-				fail("write %s: %v", outPath, err)
-			}
-		}
-		for name, data := range res.Sidecars {
-			outPath := filepath.Join(*outDir, name)
-			if err := os.WriteFile(outPath, data, 0644); err != nil {
-				fail("write sidecar %s: %v", outPath, err)
-			}
-		}
-		return
+	if wantsMulti && *outDir == "" {
+		fail("input wasm requires multi-package output (total %d bytes of function bodies > %d threshold); pass -out-dir", total, multiFileThreshold)
 	}
-
-	var w io.Writer
-	var outDirForSidecars string
-	if *out == "" {
-		bw := bufio.NewWriter(os.Stdout)
-		defer func() {
-			if err := bw.Flush(); err != nil {
-				fail("flush stdout: %v", err)
-			}
-		}()
-		w = bw
-	} else {
-		f, err := os.Create(*out)
-		if err != nil {
-			fail("create output: %v", err)
-		}
-		defer func() {
-			if err := f.Close(); err != nil {
-				fail("close output: %v", err)
-			}
-		}()
-		bw := bufio.NewWriter(f)
-		defer func() {
-			if err := bw.Flush(); err != nil {
-				fail("flush output: %v", err)
-			}
-		}()
-		w = bw
-		outDirForSidecars = filepath.Dir(*out)
-	}
-
-	res, err := transpile.Translate(w, mod, opts)
+	var code bytes.Buffer
+	res, err := transpile.Translate(&code, mod, opts)
 	if err != nil {
 		fail("translate: %v", err)
 	}
-	if outDirForSidecars != "" {
-		// Single-file mode still carries companion files (the pure
-		// fallback + gcasm bundle) in res.Files.
-		for name, data := range res.Files {
-			p := filepath.Join(outDirForSidecars, name)
+	if err := writeOutput(*out, *outDir, wantsMulti, code.Bytes(), res); err != nil {
+		fail("write output: %v", err)
+	}
+}
+
+// writeOutput writes the result of a translation: code to the file out, or to
+// one in outDir, and the files of res beside it. The code of several packages
+// (multi) is all in res. Without out and outDir, code goes to standard output
+// and the files of res are left out.
+func writeOutput(out, outDir string, multi bool, code []byte, res transpile.Result) error {
+	dir, main := outDir, ""
+	switch {
+	case multi:
+	case out != "":
+		dir, main = filepath.Dir(out), out
+	case outDir != "":
+		if err := os.MkdirAll(outDir, 0755); err != nil {
+			return err
+		}
+		// Not named after the package: Go gives some endings of a file's name
+		// a meaning (x_wasm.go, x_test.go).
+		main = filepath.Join(outDir, "module.go")
+	default:
+		_, err := os.Stdout.Write(code)
+		return err
+	}
+	if main != "" {
+		if err := os.WriteFile(main, code, 0666); err != nil {
+			return err
+		}
+	}
+	// The code of one package has companions, too: the pure fallback, the
+	// assembly, the files of a platform.
+	for _, files := range []map[string][]byte{res.Files, res.Sidecars, res.AuxFiles} {
+		for name, data := range files {
+			p := filepath.Join(dir, name)
 			if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
-				fail("mkdir for %s: %v", p, err)
+				return err
 			}
 			if err := os.WriteFile(p, data, 0644); err != nil {
-				fail("write %s: %v", p, err)
-			}
-		}
-		for name, data := range res.Sidecars {
-			p := filepath.Join(outDirForSidecars, name)
-			if err := os.WriteFile(p, data, 0644); err != nil {
-				fail("write sidecar %s: %v", p, err)
-			}
-		}
-		for name, data := range res.AuxFiles {
-			p := filepath.Join(outDirForSidecars, name)
-			if err := os.WriteFile(p, data, 0644); err != nil {
-				fail("write aux file %s: %v", p, err)
+				return err
 			}
 		}
 	}
+	return nil
 }
 
 // parseEntryExports parses the -entry-exports flag into the
@@ -275,7 +244,7 @@ func printSummary(w io.Writer, m *transpile.Module) error {
 	ew.Fprintf("globals:  %d (defined)\n", len(m.Globals))
 	ew.Fprintf("exports:  %d\n", len(m.Exports))
 	for _, e := range m.Exports {
-		kind := []string{"func", "table", "memory", "global"}[e.Kind]
+		kind := []string{"func", "table", "memory", "global", "tag"}[e.Kind]
 		ew.Fprintf("  %s %q -> %d\n", kind, e.Name, e.Index)
 	}
 	ew.Fprintf("elements: %d segments\n", len(m.Elements))
