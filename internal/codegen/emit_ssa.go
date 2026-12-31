@@ -256,6 +256,7 @@ func (em *ssaEmitter) emitFuncBody(f *ssa.Func) (*ast.BlockStmt, error) {
 		em.packedPrologue = nil
 	}
 	em.scalarizeSimd(body, paramsV128)
+	shareVars(body)
 	compactVarDecls(body)
 	flattenElse(body)
 	simplifyJumps(body)
