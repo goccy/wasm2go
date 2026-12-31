@@ -6,19 +6,22 @@ import (
 	"strconv"
 )
 
-// The names of a package of function bodies (multi-package output). An access
-// of memory spells two types, unsafe.Add and often the constant table; in a
-// large module that was a fifth of the source. So such a package declares
-// short names for them, and its bodies use those:
+// The names of the function bodies. An access of memory spells two types,
+// unsafe.Add and often the constant table; in a large module that was a fifth
+// of the source. So the package declares short names for them, and its bodies
+// use those:
 //
 //	*(*int32)(unsafe.Add(a, uint32(b)+4))    *I(p.Add(a, u(b)+4))
 //
 // They denote the same types, so gc compiles the same code (it may order
 // independent instructions of a very long line differently, as it breaks ties
-// by the column). The names are free: the emitters give no other thing a name
-// of one letter except m, the parameter, and shortenNames, which does, comes
-// after them. A single-package output keeps the long names: its package is also
-// the user's.
+// by the column).
+//
+// In a package of function bodies (multi-package output) the names are free:
+// the emitters give no other thing a name of one letter except m, the
+// parameter, and shortenNames, which does, comes after them. The package of a
+// single-package output is also the user's: there each name begins with an
+// underscore (*_I(_p.Add(a, _u(b)+4))), which shortenNames gives no local.
 
 // bodyTypes are the types with a short name, one for the type and one for the
 // pointer to it.
@@ -53,31 +56,86 @@ func (t *translator) nameLocals(fd *ast.FuncDecl) {
 		shortenNames(fd)
 		return
 	}
-	useBodyNames(fd.Body)
-	// An import counts as used by its name alone (computeUsedIdents), so no
-	// local may get it, not even where the function does not use the import.
-	shortenNames(fd, bodyUnsafe)
-}
-
-// useBodyNames puts the short names into body.
-func useBodyNames(body *ast.BlockStmt) {
 	short := map[string]string{"unsafe": bodyUnsafe, "_consts": bodyConsts}
 	pointer := map[string]string{}
 	for _, t := range bodyTypes {
 		short[t.typ] = t.short
 		pointer[t.typ] = t.pointer
 	}
+	useBodyNames(fd.Body, short, pointer)
+	// An import counts as used by its name alone (computeUsedIdents), so no
+	// local may get it, not even where the function does not use the import.
+	shortenNames(fd, bodyUnsafe)
+}
+
+// nameInBodies puts the short names into the bodies of a single-package
+// output, those of them whose uses save more than their declaration takes, and
+// returns the declarations.
+func nameInBodies(decls []ast.Decl) []ast.Decl {
+	uses, pointerUses := map[string]int{}, map[string]int{}
+	var bodies []*ast.BlockStmt
+	for _, d := range decls {
+		if fd, ok := d.(*ast.FuncDecl); ok && fd.Body != nil {
+			bodies = append(bodies, fd.Body)
+			inspectPointerConversions(fd.Body, func(_ *ast.CallExpr, typ string) { pointerUses[typ]++ })
+			inspectVarIdents(fd.Body, func(id *ast.Ident) { uses[id.Name]++ })
+		}
+	}
+	short := map[string]string{}
+	pointer := map[string]string{}
+	// The file of the bodies imports unsafe under the short name instead. The
+	// declarations of the assembly, one file for all architectures and one for
+	// each, import it besides, if they hold a body that stays Go.
+	unsafeName := "_" + bodyUnsafe
+	if uses["unsafe"]*(len("unsafe")-len(unsafeName)) > len(unsafeName+" ")+3*len("\t"+unsafeName+" \"unsafe\"\n") {
+		short["unsafe"] = unsafeName
+	}
+	var out []ast.Decl
+	declare := func(to map[string]string, typ, name, spelled string, uses int) {
+		name = "_" + name
+		if uses*(len(spelled)-len(name)) <= len("\ntype  = \n")+len(name)+len(spelled) {
+			return
+		}
+		to[typ] = name
+		var denoted ast.Expr = newID(typ)
+		if spelled != typ {
+			denoted = &ast.StarExpr{X: denoted}
+		}
+		out = append(out, &ast.GenDecl{Tok: token.TYPE, Specs: []ast.Spec{&ast.TypeSpec{Name: newID(name), Assign: 1, Type: denoted}}})
+	}
+	for _, t := range bodyTypes {
+		declare(pointer, t.typ, t.pointer, "(*"+t.typ+")", pointerUses[t.typ])
+		declare(short, t.typ, t.short, t.typ, uses[t.typ]-pointerUses[t.typ])
+	}
+	for _, b := range bodies {
+		useBodyNames(b, short, pointer)
+	}
+	return out
+}
+
+// inspectPointerConversions calls f for each conversion (*typ)(x) in body.
+func inspectPointerConversions(body *ast.BlockStmt, f func(conversion *ast.CallExpr, typ string)) {
 	ast.Inspect(body, func(n ast.Node) bool {
 		if call, ok := n.(*ast.CallExpr); ok {
 			if paren, ok := call.Fun.(*ast.ParenExpr); ok {
 				if star, ok := paren.X.(*ast.StarExpr); ok {
-					if id, ok := star.X.(*ast.Ident); ok && pointer[id.Name] != "" {
-						call.Fun = newID(pointer[id.Name])
+					if id, ok := star.X.(*ast.Ident); ok {
+						f(call, id.Name)
 					}
 				}
 			}
 		}
 		return true
+	})
+}
+
+// useBodyNames puts names into body: short has them by the name they stand
+// for, pointer by the type to a pointer of which they convert.
+func useBodyNames(body *ast.BlockStmt, short, pointer map[string]string) {
+	inspectPointerConversions(body, func(conversion *ast.CallExpr, typ string) {
+		if s := pointer[typ]; s != "" {
+			conversion.Fun = newID(s)
+		}
 	})
 	inspectVarIdents(body, func(id *ast.Ident) {
 		if s := short[id.Name]; s != "" {
@@ -97,10 +155,10 @@ func bodyNameDecls() ast.Decl {
 	return d
 }
 
-// bodyUnsafeImport imports unsafe under its short name.
-func bodyUnsafeImport() *ast.ImportSpec {
+// bodyUnsafeImport imports unsafe under its short name, name.
+func bodyUnsafeImport(name string) *ast.ImportSpec {
 	return &ast.ImportSpec{
-		Name: newID(bodyUnsafe),
+		Name: newID(name),
 		Path: &ast.BasicLit{Kind: token.STRING, Value: strconv.Quote("unsafe")},
 	}
 }

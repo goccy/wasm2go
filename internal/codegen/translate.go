@@ -576,6 +576,7 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
+	out.Decls = append(out.Decls, nameInBodies(bodyDecls)...)
 	out.Decls = append(out.Decls, bodyDecls...)
 	out.Decls = append(out.Decls, t.emitTailLoops()...)
 
@@ -631,6 +632,8 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 			}
 			gd.Specs = append(gd.Specs, spec)
 		}
+		// Kept only where it is used (renderFile).
+		gd.Specs = append(gd.Specs, bodyUnsafeImport("_"+bodyUnsafe))
 		out.Decls = append([]ast.Decl{gd}, out.Decls...)
 	}
 

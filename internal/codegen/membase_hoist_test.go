@@ -46,12 +46,13 @@ func TestMemBaseHoistEmitted(t *testing.T) {
 	if hoist == nil {
 		t.Fatalf("no hoisted mBase declaration in output")
 	}
-	if !strings.Contains(src, "unsafe.Add("+hoist[1]+",") {
+	// Bodies with many accesses import unsafe as _p.
+	if !regexp.MustCompile(`(unsafe|_p)\.Add\(` + hoist[1] + ",").MatchString(src) {
 		t.Errorf("no memop goes through the hoisted base %s", hoist[1])
 	}
 	// Every unsafe.Add memop must go through the hoisted local; the
 	// only remaining `m.M` reads are the hoist/refresh assignments.
-	if re := regexp.MustCompile(`unsafe\.Add\(m\.M`); re.MatchString(src) {
+	if re := regexp.MustCompile(`(unsafe|_p)\.Add\(m\.M`); re.MatchString(src) {
 		t.Errorf("found unsafe.Add(m.M, ...) — memop bypassed the hoisted base")
 	}
 	// The grow-refresh interaction is pinned separately by

@@ -182,7 +182,7 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 			})
 		}
 		// Kept only where it is used (renderFile).
-		imports = append(imports, bodyUnsafeImport())
+		imports = append(imports, bodyUnsafeImport(bodyUnsafe))
 		pkgFile.Decls = append(pkgFile.Decls, &ast.GenDecl{
 			Tok:   token.IMPORT,
 			Specs: importsAsSpecs(imports),
