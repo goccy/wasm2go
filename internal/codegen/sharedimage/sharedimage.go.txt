@@ -58,7 +58,7 @@ import (
 type SharedImage struct {
 	img     *memImage // an unlinked file that holds the image, held for good
 	size    uint64    // the guest's memory.size for the image
-	dataEnd uint32    // where the data segments stop and BSS begins
+	dataEnd uint64    // where the data segments stop and BSS begins
 	globals []uint64  // non-nil for a snapshot: the instance's wasm globals
 	err     error     // non-nil if the image could not be built
 }
@@ -333,7 +333,7 @@ func buildSharedImageInPlace(ceiling int, build InPlaceImageBuilder, snapshot bo
 	}
 	size := m.{{.MemSize}}.Load()
 	dataEnd := m.{{.DataEnd}}
-	if dataEnd == 0 || uint64(dataEnd) > size {
+	if dataEnd == 0 || dataEnd > size {
 		return fail(fmt.Errorf(
 			"wasm2go: shared memory image: no data segments were installed (dataEnd=%d, size=%d)",
 			dataEnd, size))
@@ -379,7 +379,7 @@ func buildSharedImage(build ImageBuilder, snapshot bool) *SharedImage {
 	}
 	size := m.{{.MemSize}}.Load()
 	dataEnd := m.{{.DataEnd}}
-	if dataEnd == 0 || uint64(dataEnd) > size {
+	if dataEnd == 0 || dataEnd > size {
 		return &SharedImage{err: fmt.Errorf(
 			"wasm2go: shared memory image: no data segments were installed (dataEnd=%d, size=%d)",
 			dataEnd, size)}
@@ -397,7 +397,7 @@ func buildSharedImage(build ImageBuilder, snapshot bool) *SharedImage {
 	// inheriting statics that point into a heap this image does not carry
 	// breaks the first thing that follows one of those pointers. A fresh
 	// make() zeroes it for us.
-	keep := uint64(dataEnd)
+	keep := dataEnd
 	if snapshot {
 		keep = size
 	}
@@ -448,11 +448,10 @@ func (s *SharedImage) Err() error { return s.err }
 // on it must be told its memory already holds.
 func (s *SharedImage) Size() uint64 { return s.size }
 
-// DataEnd is where the image's data segments stop and its BSS begins. For an
-// image from NewSharedImage that is also where the image stops carrying data;
-// a snapshot carries everything. Zero for a NewSharedMemoryImage image, which
-// is of no instance.
-func (s *SharedImage) DataEnd() uint32 { return s.dataEnd }
+// DataEnd is where the image's data segments stop and its BSS begins, at most
+// 1<<32-1. An image from NewSharedImage carries nothing past them, a snapshot
+// everything. Zero for a NewSharedMemoryImage image, which is of no instance.
+func (s *SharedImage) DataEnd() uint32 { return uint32(min(s.dataEnd, 1<<32-1)) }
 
 // Globals are the snapshotted instance's wasm globals, to be handed to
 // NewFromSnapshot along with the memory. Nil for a NewSharedImage image, which

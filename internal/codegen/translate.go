@@ -2034,7 +2034,7 @@ func (t *translator) emitModuleStruct() ast.Decl {
 		// everything below this line and must zero everything above it.
 		fields = append(fields, &ast.Field{
 			Names: []*ast.Ident{newID(t.fieldName("dataEnd"))},
-			Type:  newID("uint32"),
+			Type:  newID("uint64"),
 		})
 		// memShared records whether the memory was declared shared, which
 		// is what makes the reslice-free grow above legal.
@@ -3028,7 +3028,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 		// not embed megabytes of zeros.
 		const dataCoalesceGap = 1024
 		type rawSeg struct {
-			memOff int64
+			memOff uint64
 			bytes  []byte
 		}
 		raws := make([]rawSeg, 0, len(t.mod.Datas))
@@ -3044,9 +3044,15 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 				}})
 				continue
 			}
-			raws = append(raws, rawSeg{memOff: off, bytes: ds.Bytes})
+			memOff := uint64(off)
+			if !t.mod.Memory64() {
+				memOff = uint64(uint32(off))
+			}
+			// An offset past every memory stays one as the least of them,
+			// which is an index on a 64-bit host and does not wrap with the
+			// length.
+			raws = append(raws, rawSeg{memOff: min(memOff, 1<<48+1), bytes: ds.Bytes})
 		}
-		sort.Slice(raws, func(i, j int) bool { return raws[i].memOff < raws[j].memOff })
 		// Seed dataEnd with the active segments' extent. Passive segments are
 		// added by memoryInit when the start section installs them; an active
 		// one is copied right here, so its end is known now. Emitted even when
@@ -3054,32 +3060,48 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 		// skipped: the bytes are in that memory already, and dataEnd describes
 		// the memory, not the copying.
 		if len(raws) > 0 {
-			var maxEnd int64
+			var maxEnd uint64
 			for _, r := range raws {
-				if end := r.memOff + int64(len(r.bytes)); end > maxEnd {
-					maxEnd = end
-				}
+				maxEnd = max(maxEnd, r.memOff+uint64(len(r.bytes)))
 			}
 			body.List = append(body.List, &ast.AssignStmt{
 				Lhs: []ast.Expr{t.fieldRef("dataEnd")},
 				Tok: token.ASSIGN,
-				Rhs: []ast.Expr{uintLit(uint64(maxEnd))},
+				Rhs: []ast.Expr{uintLit(maxEnd)},
 			})
+			// A memory that a segment does not fit traps. One that the caller
+			// hands in can be larger than the declared minimum.
+			if mems := t.mod.MemorySpace(); len(mems) > 0 && maxEnd > mems[0].Limits.Min*65536 {
+				t.useHelper("wasm_trap_meminit_oob")
+				trapIfShort := func(size ast.Expr) ast.Stmt {
+					return &ast.IfStmt{
+						Cond: &ast.BinaryExpr{X: size, Op: token.LSS, Y: uintLit(maxEnd)},
+						Body: &ast.BlockStmt{List: []ast.Stmt{&ast.ExprStmt{X: &ast.CallExpr{Fun: t.helperRef("wasm_trap_meminit_oob")}}}},
+					}
+				}
+				body.List = append(body.List, trapIfShort(&ast.CallExpr{Fun: &ast.SelectorExpr{X: t.fieldRef("memSize"), Sel: newID("Load")}}))
+				installCalls = append(installCalls, trapIfShort(memLenExpr()))
+			}
 		}
 		// Coalescing reorders writes by offset, which is only safe when
 		// no two segments overlap (overlapping active segments must be
 		// applied in data-section order). Real C++→wasm output never
 		// overlaps; if it does, fall back to one copy per segment.
+		sorted := slices.Clone(raws)
+		sort.Slice(sorted, func(i, j int) bool { return sorted[i].memOff < sorted[j].memOff })
 		overlap := false
-		for i := 1; i < len(raws); i++ {
-			if raws[i].memOff < raws[i-1].memOff+int64(len(raws[i-1].bytes)) {
+		for i := 1; i < len(sorted); i++ {
+			if sorted[i].memOff < sorted[i-1].memOff+uint64(len(sorted[i-1].bytes)) {
 				overlap = true
 				break
 			}
 		}
+		if !overlap {
+			raws = sorted
+		}
 		var concat []byte
 		type segLoc struct {
-			memOff int64
+			memOff uint64
 			start  int
 			length int
 		}
@@ -3088,17 +3110,17 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 			spanMemOff := raws[i].memOff
 			spanStart := len(concat)
 			concat = append(concat, raws[i].bytes...)
-			spanEnd := raws[i].memOff + int64(len(raws[i].bytes))
+			spanEnd := raws[i].memOff + uint64(len(raws[i].bytes))
 			j := i + 1
 			if !overlap {
 				for j < len(raws) {
 					gap := raws[j].memOff - spanEnd
-					if gap < 0 || gap >= dataCoalesceGap {
+					if gap >= dataCoalesceGap {
 						break
 					}
 					concat = append(concat, make([]byte, gap)...)
 					concat = append(concat, raws[j].bytes...)
-					spanEnd = raws[j].memOff + int64(len(raws[j].bytes))
+					spanEnd = raws[j].memOff + uint64(len(raws[j].bytes))
 					j++
 				}
 			}

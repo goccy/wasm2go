@@ -26,7 +26,7 @@ func RunFork(m *Module, w *WasiStubs) (*Module, int32) {
 
 func HasFork(m *Module) bool { return m.%[5]s != nil && m.%[4]s != nil }
 
-func DataEnd(m *Module) uint32 { return m.%[6]s }
+func DataEnd(m *Module) uint64 { return m.%[6]s }
 `
 
 // forkRefAux is a file of the package that holds the Module of
