@@ -99,21 +99,21 @@ func parse(r io.Reader, m *Module) (*Module, error) {
 	return m, nil
 }
 
-// markLateSegments makes a segment passive whose place is the value of an
-// imported global, and the active ones that follow it: it may overlap them, and
-// the last one counts. So it does with elements that do not fit their table:
-// the constructor traps when it copies them.
+// markLateSegments makes a segment passive whose place depends on an imported
+// global, and the active ones that follow it: it may overlap them, and the last
+// one counts. So it does with elements that do not fit their table: the
+// constructor traps when it copies them.
 func (m *Module) markLateSegments() {
 	late := false
 	for i := range m.Elements {
 		seg := &m.Elements[i]
-		late = late || isGlobal(seg.Offset) || !m.fitsTable(*seg)
+		late = late || ReadsGlobal(seg.Offset) || !m.fitsTable(*seg)
 		seg.Passive = seg.Passive || late
 	}
 	late = false
 	for i := range m.Datas {
 		seg := &m.Datas[i]
-		late = late || isGlobal(seg.Offset)
+		late = late || ReadsGlobal(seg.Offset)
 		seg.Passive = seg.Passive || late
 	}
 }
@@ -132,11 +132,6 @@ func (m *Module) fitsTable(s ElementSegment) bool {
 		at = uint64(uint32(off))
 	}
 	return err == nil && at <= table.Min && n <= table.Min-at
-}
-
-func isGlobal(expr []byte) bool {
-	_, ok := ConstGlobal(expr)
-	return ok
 }
 
 func readHeader(r byteReader) error {
@@ -658,16 +653,25 @@ func readElement(m *Module, r byteReader, t ValType, isExpr bool) (uint32, error
 	if err != nil {
 		return 0, err
 	}
-	if expr[0] == OpGlobalGet { // of an imported global: readConstExpr replaces the others
+	if ReadsGlobal(expr) {
 		return 0, fmt.Errorf("a reference of an imported global is not supported")
 	}
-	if err := m.validateConstExpr(expr, t, nil); err != nil {
-		return 0, err
+	got, elem := ValFuncref, uint32(NullElem)
+	switch expr[0] {
+	case OpRefFunc:
+		elem, _ = constFunc(expr)
+		if err := has("function", elem, int(m.NumImportedFuncs)+len(m.Functions)); err != nil {
+			return 0, err
+		}
+	case OpRefNull:
+		got = ValType(expr[1])
+	default:
+		return 0, fmt.Errorf("opcode 0x%02x does not give a reference", expr[0])
 	}
-	if fn, ok := constFunc(expr); ok {
-		return fn, nil
+	if !got.isSubtypeOf(t) {
+		return 0, fmt.Errorf("a reference of the type %v, not %v", got, t)
 	}
-	return NullElem, nil
+	return elem, nil
 }
 
 func parseCodeSection(m *Module, r *bytes.Reader) error {
@@ -751,34 +755,41 @@ func parseDataSection(m *Module, r byteReader) error {
 	return nil
 }
 
-// readConstExpr reads a constant expression of m and folds it into the one
-// instruction that gives its value: the globals it reads are immutable and
-// were read before it. Returns the raw bytes of the instruction and the 0x0b
-// end.
+// readConstExpr reads a constant expression of m. It returns the raw bytes, with
+// the 0x0b end, of one that has the same value, and is the one instruction that
+// gives it if the value is known: if it does not depend on an imported global.
+// The globals it reads are immutable and were read before it.
 func readConstExpr(m *Module, r byteReader) ([]byte, error) {
-	var stack [][]byte // the instruction that gives each operand
+	var buf bytes.Buffer
+	var stack []int // where the code of each operand begins
+	unknown := -1   // where the last instruction whose value is not known begins
 	for {
 		op, err := r.ReadByte()
 		if err != nil {
 			return nil, err
 		}
-		var buf bytes.Buffer
+		at := buf.Len()
 		buf.WriteByte(op)
 		switch op {
 		case OpEnd:
 			if len(stack) != 1 {
 				return nil, fmt.Errorf("const expr: %d results", len(stack))
 			}
-			return append(stack[0], OpEnd), nil
+			return buf.Bytes(), nil
 		case OpI32Add, OpI32Sub, OpI32Mul, OpI64Add, OpI64Sub, OpI64Mul:
 			if len(stack) < 2 {
 				return nil, fmt.Errorf("const expr: opcode 0x%02x with %d operands", op, len(stack))
 			}
-			code, err := foldConst(op, stack[len(stack)-2], stack[len(stack)-1])
-			if err != nil {
-				return nil, err
+			x, y := stack[len(stack)-2], stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if unknown < x {
+				code, err := foldConst(op, buf.Bytes()[x:y], buf.Bytes()[y:at])
+				if err != nil {
+					return nil, err
+				}
+				buf.Truncate(x)
+				buf.Write(code)
 			}
-			stack = append(stack[:len(stack)-2], code)
 			continue
 		case 0x41: // i32.const
 			v, err := readS32(r)
@@ -828,10 +839,13 @@ func readConstExpr(m *Module, r byteReader) ([]byte, error) {
 				if i >= uint32(len(m.Globals)) || m.Globals[i].Type.Mutable {
 					return nil, fmt.Errorf("const expr: global %d is not an immutable one defined before", v)
 				}
-				init := m.Globals[i].Init
-				stack = append(stack, bytes.Clone(init[:len(init)-1]))
-				continue
+				if init := m.Globals[i].Init; !ReadsGlobal(init) {
+					buf.Truncate(at)
+					buf.Write(init[:len(init)-1])
+					break
+				}
 			}
+			unknown = at
 			writeULEB(&buf, uint64(v))
 		case 0xd0: // ref.null t
 			t, err := m.readHeapType(r)
@@ -848,7 +862,7 @@ func readConstExpr(m *Module, r byteReader) ([]byte, error) {
 		default:
 			return nil, fmt.Errorf("const expr: unsupported opcode 0x%02x", op)
 		}
-		stack = append(stack, buf.Bytes())
+		stack = append(stack, at)
 	}
 }
 

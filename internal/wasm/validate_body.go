@@ -32,9 +32,9 @@ type localRun struct {
 	typ ValType
 }
 
-// frame is an open block of the code, or the function.
+// frame is an open block of the code, the function, or a constant expression.
 type frame struct {
-	op          byte // that opened it, or the clause of it; OpCall for the function
+	op          byte // that opened it, or the clause of it; OpCall for the function, OpGlobalGet for a constant expression
 	block       FuncType
 	height      int  // of the stack below its operands
 	unreachable bool // the code after a branch, whose operands may be any
@@ -65,6 +65,10 @@ func (v *bodyValidator) validate(fn Function) error {
 	v.locals, v.stack, v.frames = v.locals[:0], v.stack[:0], v.frames[:0]
 	v.readLocals(ft.Params)
 	v.open(OpCall, FuncType{Results: ft.Results})
+	return v.run()
+}
+
+func (v *bodyValidator) run() error {
 	for v.err == nil && len(v.frames) > 0 {
 		at := v.r.Pos()
 		op := v.byte()
@@ -413,7 +417,11 @@ func (v *bodyValidator) instr(op byte) {
 		v.popType(t)
 		v.push(t)
 	case OpGlobalGet:
-		v.push(at(v, "global", v.u32(), v.m.globals).Type)
+		g := at(v, "global", v.u32(), v.m.globals)
+		if g.Mutable && v.frames[0].op == OpGlobalGet {
+			v.failf("the global is mutable")
+		}
+		v.push(g.Type)
 	case OpGlobalSet:
 		g := at(v, "global", v.u32(), v.m.globals)
 		if !g.Mutable {

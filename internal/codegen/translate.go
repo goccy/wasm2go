@@ -2257,8 +2257,7 @@ func (t *translator) emitForkModule() ast.Decl {
 	// what the host gives, which can be something else each time.
 	body = append(body, t.forkImportedGlobals()...)
 	for i, g := range t.mod.Globals {
-		_, imported := g.InitGlobal()
-		if g.Type.Mutable && g.Type.Type.IsRef() || !g.Type.Mutable && imported {
+		if g.Type.Mutable && g.Type.Type.IsRef() || !g.Type.Mutable && wasm.ReadsGlobal(g.Init) {
 			body = append(body, carry(fmt.Sprintf("g%d", int(t.mod.NumImportedGlobals)+i)))
 		}
 	}
@@ -2812,11 +2811,15 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 	// evaluators, chosen by the declared type of the global.
 	for i, g := range t.mod.Globals {
 		gIdx := int(t.mod.NumImportedGlobals) + i
-		if idx, ok := g.InitGlobal(); ok {
+		if wasm.ReadsGlobal(g.Init) {
+			v, err := t.constExpr(g.Init)
+			if err != nil {
+				return nil, fmt.Errorf("wasm2go: global %d: %w", gIdx, err)
+			}
 			body.List = append(body.List, &ast.AssignStmt{
 				Tok: token.ASSIGN,
 				Lhs: []ast.Expr{t.fieldRef(fmt.Sprintf("g%d", gIdx))},
-				Rhs: []ast.Expr{t.globalRef(idx)},
+				Rhs: []ast.Expr{v},
 			})
 			continue
 		}

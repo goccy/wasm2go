@@ -3,31 +3,22 @@ package lower
 import "github.com/goccy/wasm2go/internal/wasm"
 
 // UsedImportedGlobals returns the imported globals, by their indexes, that
-// the live functions of mod read or write, that its own globals take their
-// initial values from, or its segments their places.
+// the live functions of mod read or write, or that the initial values of its own
+// globals or the places of its segments depend on.
 func UsedImportedGlobals(mod *wasm.Module, live func(funcIdx uint32) bool) (map[uint32]wasm.Import, error) {
 	used := map[uint32]wasm.Import{}
 	if mod.NumImportedGlobals == 0 {
 		return used, nil
 	}
-	use := func(idx uint32) {
-		if imp, ok := mod.GlobalImport(idx); ok {
-			used[idx] = imp
-		}
-	}
-	useConst := func(expr []byte) {
-		if idx, ok := wasm.ConstGlobal(expr); ok {
-			use(idx)
-		}
-	}
+	var code []*wasm.InstrReader
 	for _, g := range mod.Globals {
-		useConst(g.Init)
+		code = append(code, wasm.NewInstrReader(g.Init))
 	}
 	for _, seg := range mod.Elements {
-		useConst(seg.Offset)
+		code = append(code, wasm.NewInstrReader(seg.Offset))
 	}
 	for _, seg := range mod.Datas {
-		useConst(seg.Offset)
+		code = append(code, wasm.NewInstrReader(seg.Offset))
 	}
 	for i := range mod.Functions {
 		if !live(mod.NumImportedFuncs + uint32(i)) {
@@ -37,6 +28,9 @@ func UsedImportedGlobals(mod *wasm.Module, live func(funcIdx uint32) bool) (map[
 		if err := skipLocalDecls(r); err != nil {
 			return nil, err
 		}
+		code = append(code, r)
+	}
+	for _, r := range code {
 		for !r.EOF() {
 			op, err := r.ReadByte()
 			if err != nil {
@@ -47,7 +41,9 @@ func UsedImportedGlobals(mod *wasm.Module, live func(funcIdx uint32) bool) (map[
 				if err != nil {
 					return nil, err
 				}
-				use(idx)
+				if imp, ok := mod.GlobalImport(idx); ok {
+					used[idx] = imp
+				}
 				continue
 			}
 			if err := r.SkipImmediates(op); err != nil {

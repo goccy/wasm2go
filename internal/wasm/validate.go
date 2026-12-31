@@ -79,7 +79,7 @@ func (v *validator) validate() error {
 		}
 	}
 	for i, g := range v.Globals {
-		if err := v.validateConstExpr(g.Init, g.Type.Type, v.globals); err != nil {
+		if err := v.validateConstExpr(g.Init, g.Type.Type); err != nil {
 			return fmt.Errorf("global %d: %w", int(v.NumImportedGlobals)+i, err)
 		}
 	}
@@ -150,7 +150,7 @@ func (v *validator) validateElements(seg ElementSegment) error {
 	if !seg.ElemType.isSubtypeOf(tab.ElemType) {
 		return fmt.Errorf("elements of the type %v in a table of %v", seg.ElemType, tab.ElemType)
 	}
-	return v.validateConstExpr(seg.Offset, tab.Limits.addrType(), v.globals)
+	return v.validateConstExpr(seg.Offset, tab.Limits.addrType())
 }
 
 func (v *validator) validateData(seg DataSegment) error {
@@ -160,57 +160,16 @@ func (v *validator) validateData(seg DataSegment) error {
 	if err := has("memory", seg.MemIdx, len(v.mems)); err != nil {
 		return err
 	}
-	return v.validateConstExpr(seg.Offset, v.mems[seg.MemIdx].Limits.addrType(), v.globals)
+	return v.validateConstExpr(seg.Offset, v.mems[seg.MemIdx].Limits.addrType())
 }
 
 // validateConstExpr returns an error if the constant expression expr, which
-// readConstExpr returned, does not give a value of the type want. The types of
-// the imported globals are the first ones of globals.
-func (m *Module) validateConstExpr(expr []byte, want ValType, globals []GlobalType) error {
-	r := NewInstrReader(expr)
-	op, err := r.ReadByte()
-	if err != nil {
-		return err
-	}
-	var got ValType
-	switch op {
-	case OpI32Const:
-		got = ValI32
-	case OpI64Const:
-		got = ValI64
-	case OpF32Const:
-		got = ValF32
-	case OpF64Const:
-		got = ValF64
-	case OpPrefixFD:
-		got = ValV128
-	case OpRefNull:
-		t, err := r.ReadByte()
-		if err != nil {
-			return err
-		}
-		got = ValType(t) // see readConstExpr
-	case OpRefFunc:
-		got = ValFuncref
-		idx, err := r.ReadU32()
-		if err != nil {
-			return err
-		}
-		if err := has("function", idx, int(m.NumImportedFuncs)+len(m.Functions)); err != nil {
-			return err
-		}
-	case OpGlobalGet: // of an imported global: readConstExpr replaces the others
-		idx, err := r.ReadU32()
-		if err != nil {
-			return err
-		}
-		if globals[idx].Mutable {
-			return fmt.Errorf("const expr: global %d is mutable", idx)
-		}
-		got = globals[idx].Type
-	}
-	if !got.isSubtypeOf(want) {
-		return fmt.Errorf("const expr: a value of the type %v, not %v", got, want)
+// readConstExpr returned, does not give a value of the type want.
+func (v *validator) validateConstExpr(expr []byte, want ValType) error {
+	b := bodyValidator{m: v, r: NewInstrReader(expr)}
+	b.open(OpGlobalGet, FuncType{Results: []ValType{want}})
+	if err := b.run(); err != nil {
+		return fmt.Errorf("const expr: %w", err)
 	}
 	return nil
 }
