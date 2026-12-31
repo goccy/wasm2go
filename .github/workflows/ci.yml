@@ -167,6 +167,26 @@ jobs:
       - name: Test the out-of-bounds traps
         run: go test -count=1 -run '^(TestOutOfBoundsAccessTraps|TestOutOfBoundsStartSectionTraps|TestAddressPlusOffsetPast4GiBTraps|TestMemory64OutOfBoundsAccessTraps|TestMem64ExactBounds|TestMem64LoopEntryBounds|TestMem64BeyondFourGiB)$' ./transpile/
 
+  # Which modules of the WebAssembly specification test suite are translated and
+  # which are refused. The wrong outcomes are listed in internal/spectest.
+  test-spec:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      # wabt also has wast2json, which converts some of the scripts.
+      - name: Install wat2wasm
+        run: make install/wat2wasm
+
+      - name: Translate the modules of the suite
+        run: make test-spec
+
   lint:
     runs-on: ubuntu-latest
     steps:

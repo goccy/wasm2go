@@ -18,7 +18,7 @@ TOOL     := GOTOOLCHAIN=go$(TOOLS_GO)+auto go tool -n -modfile=tools/go.mod
 # coverage of the live codegen.
 COVERAGE_THRESHOLD ?= 83
 
-.PHONY: build test test-race test-cover lint vet release release/check install/wat2wasm clean
+.PHONY: build test test-race test-cover test-spec lint vet release release/check install/wat2wasm clean
 
 # build compiles the wasm2go CLI into ./bin.
 build: | $(BIN)
@@ -63,6 +63,11 @@ test-cover:
 	awk -v t="$$total" -v th="$(COVERAGE_THRESHOLD)" 'BEGIN { \
 		if (t + 0 < th + 0) { printf "coverage %s%% is below the %s%% threshold\n", t, th; exit 1 } \
 		printf "coverage %s%% meets the %s%% threshold\n", t, th }'
+
+# test-spec translates the modules of the WebAssembly specification test suite,
+# which the test downloads into bin/spec-suite if it is not there.
+test-spec:
+	WASM2GO_SPEC_SUITE=$(BIN)/spec-suite go test -count=1 ./internal/spectest
 
 vet:
 	go vet ./...
