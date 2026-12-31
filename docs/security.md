@@ -108,9 +108,10 @@ m.Run() // panics with ErrInterrupted after ctx is done
   memory and globals are as the stop left them, possibly in the middle
   of the guest's `malloc`. Use a new instance unless the guest is made
   for this.
-- **Not with threads**: an interrupt stops only one thread of a guest. If
-  that is one the guest spawned, its panic ends the process, as it does
-  when such a thread reaches the step limit.
+- **For good with threads**: while a thread that the guest started runs, an
+  interrupt or the step limit ends the instance. Each thread stops within as
+  many steps, or at once in a `memory.atomic.wait`, possibly after the call
+  of the host has ended, and so do later calls.
 
 Not available together with `-fuse-loops`; a function replaced by an
 [assembly override](asm-overrides.md) takes no steps.

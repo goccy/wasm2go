@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
+	"slices"
 	"text/template"
 
 	"github.com/goccy/wasm2go/internal/ssa"
@@ -37,6 +38,10 @@ type stepsNames struct {
 	Pkg, Module         string
 	Left, Slice, Shared string // Module's fields
 	Budget, Out         string // the shared state's type, the slice-out function
+
+	Threads bool   // the code can start threads
+	Pool    string // Module's field of the threads
+	Thread  string // the function called before a thread starts
 }
 
 // stepsRuntime renders the step runtime for the package pkg.
@@ -48,9 +53,10 @@ func (t *translator) stepsRuntime(pkg string) (map[string][]byte, error) {
 		Pkg: pkg, Module: "Module",
 		Left: t.fieldName("stepsLeft"), Slice: t.fieldName("stepsSlice"), Shared: t.fieldName("stepsShared"),
 		Budget: "stepBudget", Out: "stepsOut",
+		Threads: t.startsThreads(), Pool: t.fieldName("threads"), Thread: "stepsThread",
 	}
 	if t.multiPackage {
-		n.Budget, n.Out = "StepBudget", "StepsOut"
+		n.Budget, n.Out, n.Thread = "StepBudget", "StepsOut", "StepsThread"
 	}
 	tmpl, err := template.New("steps.go").Parse(stepsTmpl)
 	if err != nil {
@@ -65,6 +71,13 @@ func (t *translator) stepsRuntime(pkg string) (map[string][]byte, error) {
 		return nil, fmt.Errorf("wasm2go: step runtime: %w", err)
 	}
 	return map[string][]byte{"steps.go": src}, nil
+}
+
+// startsThreads reports whether the code can start threads: it can ask for one,
+// and has what one runs.
+func (t *translator) startsThreads() bool {
+	_, ok := t.funcExport("wasi_thread_start")
+	return ok && slices.ContainsFunc(t.mod.Imports, importHandledInternally)
 }
 
 // stepBudgetType is the step runtime's shared-state type, as the

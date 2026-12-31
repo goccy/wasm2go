@@ -1318,6 +1318,10 @@ func (t *translator) importCall(imp wasm.Import, args []ast.Expr) ast.Expr {
 	if importHandledInternally(imp) {
 		helper := t.internalImportHelper(imp)
 		t.useHelper(helper)
+		if t.opts.StepBudget && t.startsThreads() {
+			m := &ast.CallExpr{Fun: t.helperRef("stepsThread"), Args: args[:1:1]}
+			args = append([]ast.Expr{m}, args[1:]...)
+		}
 		return &ast.CallExpr{Fun: t.helperRef(helper), Args: args}
 	}
 	return &ast.CallExpr{
@@ -3165,6 +3169,11 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 				Lhs: []ast.Expr{t.fieldRef("stepsLeft"), t.fieldRef("stepsSlice")},
 				Rhs: []ast.Expr{intLit(0), intLit(0)},
 			}}, call...)
+			if t.startsThreads() {
+				call = append([]ast.Stmt{&ast.DeferStmt{
+					Call: &ast.CallExpr{Fun: t.helperRef("stepsThreadEnd"), Args: []ast.Expr{newID("m")}},
+				}}, call...)
+			}
 		}
 		if len(call) > 1 {
 			argType := "int32"

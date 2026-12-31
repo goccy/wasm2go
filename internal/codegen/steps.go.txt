@@ -3,7 +3,9 @@
 package {{.Pkg}}
 
 import (
+{{- if not .Threads}}
 	"errors"
+{{- end}}
 	"sync/atomic"
 )
 
@@ -27,7 +29,8 @@ import (
 //
 // The count goes through the instance at every call and return, so a
 // host function, a callee, and the caller of code that throws see it. A
-// trap other than the budget's own (an access out of bounds, say) ends
+// trap other than the budget's own (an access out of bounds, say{{if .Threads}}, or
+// an end of the instance during a memory.atomic.wait{{end}}) ends
 // the trapping functions without storing it: their steps since their
 // last call are not counted.
 
@@ -41,6 +44,16 @@ type {{.Budget}} struct {
 	limit atomic.Uint64
 	// stop asks the code to stop where it takes its next slice.
 	stop atomic.Bool
+{{- if .Threads}}
+	// threads counts the threads that the code started and that have not
+	// ended. (The instance's own pool of threads does not tell: it counts
+	// agents that the host joined too, which have budgets of their own.)
+	threads atomic.Int32
+	// ended has the error that the code and its threads ended with, once they
+	// have. (The end in the pool is that of the waits on the memory, which the
+	// host can have ended before with another, see EndAgents.)
+	ended atomic.Value
+{{- end}}
 }
 
 // stepSlice is the most steps the code takes between two calls of
@@ -50,11 +63,45 @@ const stepSlice = 1 << 16
 
 // ErrStepLimit is what the code panics with when it would take a step
 // beyond the limit SetStepLimit set.
-var ErrStepLimit = errors.New("wasm: step limit reached")
+var ErrStepLimit{{if .Threads}} error = stepsEnd("wasm: step limit reached"){{else}} = errors.New("wasm: step limit reached"){{end}}
 
 // ErrInterrupted is what the code panics with when it notices an
 // Interrupt.
-var ErrInterrupted = errors.New("wasm: interrupted")
+var ErrInterrupted{{if .Threads}} error = stepsEnd("wasm: interrupted"){{else}} = errors.New("wasm: interrupted"){{end}}
+{{- if .Threads}}
+
+// stepsEnd is the type of the errors that end the instance and its threads.
+type stepsEnd string
+
+func (e stepsEnd) Error() string { return string(e) }
+
+// endsInstance marks the error as an end of the instance: a thread that
+// panics with it ends, and not the process (threadLaunch).
+func (e stepsEnd) endsInstance() {}
+
+// {{.Thread}} is called where the code of m is about to start a thread, and
+// returns m.
+func {{.Thread}}(m *{{.Module}}) *{{.Module}} {
+	b := m.{{.Shared}}
+	b.threads.Add(1)
+	if b.stop.CompareAndSwap(true, false) {
+		// The Interrupt has not seen the thread.
+		b.end(m, ErrInterrupted)
+	}
+	return m
+}
+
+// {{.Thread}}End is called where a thread that the code started ends.
+func {{.Thread}}End(m *{{.Module}}) { m.{{.Shared}}.threads.Add(-1) }
+
+// end ends the instance with err: its threads stop where they take their next
+// slice, and the waits on the memory (memory.atomic.wait), which take no steps,
+// now. The first end counts.
+func (b *{{.Budget}}) end(m *{{.Module}}, err error) {
+	b.ended.CompareAndSwap(nil, err)
+	m.{{.Pool}}.stop(b.ended.Load())
+}
+{{- end}}
 
 // {{.Out}} is called by the module's code when the slice of steps it
 // took is spent; left is the slice's count, which is below zero. It
@@ -68,15 +115,31 @@ func {{.Out}}(m *{{.Module}}, left int64) int64 {
 	used := uint64(m.{{.Slice}} - left)
 	m.{{.Slice}}, m.{{.Left}} = 0, 0
 	taken := b.taken.Add(used)
+{{- if .Threads}}
+	if end := b.ended.Load(); end != nil {
+		b.taken.Add(^uint64(0))
+		panic(end)
+	}
+{{- end}}
 	if b.stop.CompareAndSwap(true, false) {
 		// The step being taken now is not taken.
 		b.taken.Add(^uint64(0))
+{{- if .Threads}}
+		if b.threads.Load() > 0 {
+			b.end(m, ErrInterrupted)
+		}
+{{- end}}
 		panic(ErrInterrupted)
 	}
 	slice := uint64(stepSlice)
 	if limit := b.limit.Load(); limit != 0 {
 		if taken > limit {
 			b.taken.Add(^uint64(0))
+{{- if .Threads}}
+			if b.threads.Load() > 0 {
+				b.end(m, ErrStepLimit)
+			}
+{{- end}}
 			panic(ErrStepLimit)
 		}
 		slice = min(slice, limit-taken)
@@ -96,6 +159,11 @@ func (m *{{.Module}}) Steps() uint64 {
 // steps, with a panic of ErrStepLimit where it would take the next one;
 // 0 removes the limit. It is called when no code of the instance runs,
 // or from a host function the code called.
+{{- if .Threads}}
+//
+// While a thread that the code started runs, reaching the limit ends the
+// instance as an Interrupt does: a new limit does not let it run on.
+{{- end}}
 func (m *{{.Module}}) SetStepLimit(n uint64) {
 	b := m.{{.Shared}}
 	if n == 0 {
@@ -114,6 +182,22 @@ func (m *{{.Module}}) SetStepLimit(n uint64) {
 // ErrInterrupted, within the next stepSlice steps it takes. It may be
 // called from any goroutine. The request is consumed by the stop it
 // causes: code run after it runs on.
+{{- if .Threads}}
+//
+// While a thread that the code started runs, an Interrupt ends the instance for
+// good: each of its threads stops where it takes its next slice, or at once in
+// a memory.atomic.wait, and so does the code of later calls. Every wait on the
+// memory ends, also those of other instances that have it (JoinAgent).
+{{- end}}
 func (m *{{.Module}}) Interrupt() {
+{{- if .Threads}}
+	b := m.{{.Shared}}
+	b.stop.Store(true)
+	// A thread in a wait takes no step to see it.
+	if b.threads.Load() > 0 && b.stop.CompareAndSwap(true, false) {
+		b.end(m, ErrInterrupted)
+	}
+{{- else}}
 	m.{{.Shared}}.stop.Store(true)
+{{- end}}
 }
