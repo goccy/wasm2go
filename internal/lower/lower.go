@@ -559,9 +559,9 @@ func (ls *lowerState) handleOp(op byte, r *wasm.InstrReader) error {
 	case isMemoryOp(op):
 		return ls.handleMemoryOp(op, r)
 	case op == wasm.OpMemSize:
-		// memory.size and memory.grow each carry a 1-byte memory index
-		// immediate (must be 0 in MVP wasm).
-		if _, err := r.ReadByte(); err != nil {
+		// memory.size and memory.grow each carry the index of the memory, of
+		// which the module has one (see wasm.Parse).
+		if _, err := r.ReadU32(); err != nil {
 			return err
 		}
 		szType := ssa.TypeI32
@@ -571,7 +571,7 @@ func (ls *lowerState) handleOp(op byte, r *wasm.InstrReader) error {
 		ls.push(ls.b.NewValue(ssa.OpMemSize, szType))
 		return nil
 	case op == wasm.OpMemGrow:
-		if _, err := r.ReadByte(); err != nil {
+		if _, err := r.ReadU32(); err != nil {
 			return err
 		}
 		delta, err := ls.pop()
@@ -714,7 +714,7 @@ func (ls *lowerState) handleSelect(op byte, r *wasm.InstrReader) error {
 			return err
 		}
 		for i := uint32(0); i < n; i++ {
-			if _, err := r.ReadByte(); err != nil {
+			if _, err := r.ReadValType(); err != nil {
 				return err
 			}
 		}
@@ -912,7 +912,7 @@ func (ls *lowerState) handleFCOp(r *wasm.InstrReader) error {
 		if err != nil {
 			return err
 		}
-		if _, err := r.ReadByte(); err != nil { // memory index (must be 0)
+		if _, err := r.ReadU32(); err != nil { // memory index
 			return err
 		}
 		n, err := ls.pop()
@@ -937,10 +937,10 @@ func (ls *lowerState) handleFCOp(r *wasm.InstrReader) error {
 		ls.b.NewValueAuxInt(ssa.OpDataDrop, ssa.TypeMem, int64(segIdx))
 		return nil
 	case 10: // memory.copy
-		if _, err := r.ReadByte(); err != nil { // dst mem index
+		if _, err := r.ReadU32(); err != nil { // dst mem index
 			return err
 		}
-		if _, err := r.ReadByte(); err != nil { // src mem index
+		if _, err := r.ReadU32(); err != nil { // src mem index
 			return err
 		}
 		n, err := ls.pop()
@@ -958,7 +958,7 @@ func (ls *lowerState) handleFCOp(r *wasm.InstrReader) error {
 		ls.b.NewValue(ssa.OpMemoryCopy, ssa.TypeMem, dst, src, n)
 		return nil
 	case 11: // memory.fill
-		if _, err := r.ReadByte(); err != nil {
+		if _, err := r.ReadU32(); err != nil { // memory index
 			return err
 		}
 		n, err := ls.pop()
@@ -1099,7 +1099,7 @@ func (ls *lowerState) handleLoop(r *wasm.InstrReader) error {
 // blockType reads a block type. params are the operands the block takes,
 // which stay on the stack.
 func (ls *lowerState) blockType(r *wasm.InstrReader) (bt wasm.FuncType, params []*ssa.Value, err error) {
-	t, err := r.ReadS33()
+	t, err := r.ReadBlockType()
 	if err != nil {
 		return bt, nil, err
 	}
@@ -2408,7 +2408,7 @@ func skipLocalDecls(r *wasm.InstrReader) error {
 		if _, err := r.ReadU32(); err != nil {
 			return err
 		}
-		if _, err := r.ReadByte(); err != nil {
+		if _, err := r.ReadValType(); err != nil {
 			return err
 		}
 	}

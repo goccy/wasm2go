@@ -181,7 +181,7 @@ func scanDirectCalls(body []byte, _ uint32) ([]uint32, error) {
 		if _, err := r.ReadU32(); err != nil {
 			return nil, err
 		}
-		if _, err := r.ReadByte(); err != nil {
+		if _, err := r.ReadValType(); err != nil {
 			return nil, err
 		}
 	}
