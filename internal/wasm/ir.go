@@ -321,6 +321,7 @@ type Module struct {
 	Exports   []Export
 	Start     *uint32
 	Elements  []ElementSegment
+	DataCount *uint32 // the number of Datas that code can refer to; nil if the module does not state it
 	Datas     []DataSegment
 	Tags      []Tag // defined tags (section 13); tag index space is imported tags then these
 

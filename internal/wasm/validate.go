@@ -106,6 +106,9 @@ func (v *validator) validate() error {
 			return fmt.Errorf("element segment %d: %w", i, err)
 		}
 	}
+	if v.DataCount != nil && int64(*v.DataCount) != int64(len(v.Datas)) {
+		return fmt.Errorf("the module has %d data segments, not %d as it states", len(v.Datas), *v.DataCount)
+	}
 	for i, seg := range v.Datas {
 		if err := v.validateData(seg); err != nil {
 			return fmt.Errorf("data segment %d: %w", i, err)

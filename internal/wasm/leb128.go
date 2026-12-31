@@ -18,125 +18,72 @@ type byteReader interface {
 }
 
 func readU32(r io.ByteReader) (uint32, error) {
-	v, err := readU64(r)
-	if err != nil {
-		return 0, err
-	}
-	if v > 0xffffffff {
-		return 0, errLEB128Overflow
-	}
-	return uint32(v), nil
+	v, err := readUnsigned(r, 32)
+	return uint32(v), err
 }
 
 func readU64(r io.ByteReader) (uint64, error) {
-	var result uint64
-	var shift uint
-	for i := 0; i < 10; i++ {
-		b, err := r.ReadByte()
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return 0, errLEB128Truncated
-			}
-			return 0, err
-		}
-		if shift >= 64 {
-			return 0, errLEB128Overflow
-		}
-		result |= uint64(b&0x7f) << shift
-		if b&0x80 == 0 {
-			if i == 9 && b > 1 {
-				return 0, errLEB128Overflow
-			}
-			return result, nil
-		}
-		shift += 7
-	}
-	return 0, errLEB128Overflow
+	return readUnsigned(r, 64)
 }
 
 func readS32(r io.ByteReader) (int32, error) {
-	v, err := readS64Bits(r, 32)
-	if err != nil {
-		return 0, err
-	}
-	return int32(v), nil
+	v, err := readSigned(r, 32)
+	return int32(v), err
 }
 
 func readS64(r io.ByteReader) (int64, error) {
-	return readS64Bits(r, 64)
+	return readSigned(r, 64)
 }
 
-// readS64Bits decodes a signed LEB128 of at most `bits` bits. The
-// `bits` argument is the declared spec width (32 for an i32, 64 for
-// an i64). Payload bits beyond bit (bits-1) must be a clean sign-
-// extension of bit (bits-1) per "Integers: numerical formats" in the
-// wasm binary spec; any other pattern is reported as overflow rather
-// than silently truncated. The 10-byte iteration cap matches the
-// maximum legal LEB128 length for a 64-bit value, so a malformed
-// input can never loop us indefinitely.
-//
-// The bit-width validation must inspect the assembled `result` AFTER
-// the current byte's 7-bit payload has been OR'd in, because the bit
-// that determines the sign-extension (bit `bits-1`) may live inside
-// the very byte we are about to validate. Checking before the OR
-// rejects legitimate encodings such as `0xff 0xff 0xff 0xff 0x7f`
-// (SLEB128 for -1 as i32) — bit 31 of the value is in this last byte.
-func readS64Bits(r io.ByteReader, bits uint) (int64, error) {
-	var result int64
-	var shift uint
-	var b byte
-	for i := 0; i < 10; i++ {
-		var err error
-		b, err = r.ReadByte()
+// readUnsigned decodes an unsigned LEB128 integer of the given bits. In the
+// last byte that such an integer can have, the bits past them must be 0, the
+// one that says that another byte follows too.
+func readUnsigned(r io.ByteReader, bits uint) (uint64, error) {
+	var v uint64
+	for shift := uint(0); ; shift += 7 {
+		b, err := readLEB128Byte(r)
 		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return 0, errLEB128Truncated
-			}
 			return 0, err
 		}
-		// OR this byte's payload into the assembled result first so
-		// the sign-extension check below sees the final value of bit
-		// (bits-1).
-		result |= int64(b&0x7f) << shift
-		// Once we have at least one bit's worth of payload beyond bit
-		// (bits-1) in this byte, every payload bit at-or-above bit
-		// (bits-1) must equal the sign-extension of the assembled
-		// value's high bit.
-		if shift+7 > bits {
-			// signByte = 0x00 for a non-negative value-so-far,
-			// 0x7f for a negative one.
-			signBit := (result >> (bits - 1)) & 1
-			var signByte byte
-			if signBit != 0 {
-				signByte = 0x7f
-			}
-			// mask = bits in this byte's payload at-or-above bit
-			// (bits-1) of the assembled value — those are the bits
-			// that must equal the sign-extension of the value's
-			// high bit. (Strictly: bit `bits-1` itself lies in this
-			// byte at position `bits-1-shift` and lower-position
-			// bits of the payload contribute to the value while
-			// higher-position bits must be a clean sign extension.
-			// The bit at position `bits-1-shift` belongs to the
-			// value, so legalInThisByte is `bits-shift`.)
-			legalInThisByte := uint(0)
-			if shift < bits {
-				legalInThisByte = bits - shift
-			}
-			mask := byte(0x7f) &^ byte((1<<legalInThisByte)-1)
-			if b&mask != signByte&mask {
+		if left := bits - shift; left <= 7 && b>>left != 0 {
+			return 0, errLEB128Overflow
+		}
+		v |= uint64(b&0x7f) << shift
+		if b < 0x80 {
+			return v, nil
+		}
+	}
+}
+
+// readSigned decodes a signed LEB128 integer of the given bits. In the last
+// byte that such an integer can have, the bits past them must be copies of its
+// sign, and no other byte may follow.
+func readSigned(r io.ByteReader, bits uint) (int64, error) {
+	var v int64
+	for shift := uint(0); ; shift += 7 {
+		b, err := readLEB128Byte(r)
+		if err != nil {
+			return 0, err
+		}
+		digit := int8(b<<1) >> 1 // the 7 bits, with a sign
+		if left := bits - shift; left <= 7 {
+			if sign := digit >> (left - 1); b >= 0x80 || sign != 0 && sign != -1 {
 				return 0, errLEB128Overflow
 			}
 		}
-		shift += 7
-		if b&0x80 == 0 {
-			if shift < 64 && (b&0x40) != 0 {
-				result |= -1 << shift
-			}
-			return result, nil
+		if b < 0x80 {
+			return v | int64(digit)<<shift, nil
 		}
+		v |= int64(b&0x7f) << shift
 	}
-	return 0, errLEB128Overflow
+}
+
+func readLEB128Byte(r io.ByteReader) (byte, error) {
+	b, err := r.ReadByte()
+	if errors.Is(err, io.EOF) {
+		err = errLEB128Truncated
+	}
+	return b, err
 }
 
 // readByteVecCap is the safety cap on raw byte-vector lengths read

@@ -219,7 +219,7 @@ func (v *bodyValidator) labelTypes(label uint32) []ValType {
 }
 
 func (v *bodyValidator) blockType() FuncType {
-	n, err := readS64Bits(v.r, 33)
+	n, err := v.r.ReadS33()
 	v.fail(err)
 	switch {
 	case v.err != nil || n == -0x40:
@@ -569,7 +569,12 @@ func (v *bodyValidator) simd(sub uint32) {
 
 // extended validates an instruction with the prefix 0xfc.
 func (v *bodyValidator) extended(sub uint32) {
-	data := func() { v.fail(has("data segment", v.u32(), len(v.m.Datas))) }
+	data := func() {
+		v.fail(has("data segment", v.u32(), len(v.m.Datas)))
+		if v.m.DataCount == nil {
+			v.failf("the module does not state how many data segments it has")
+		}
+	}
 	switch sub {
 	case 0, 1, 2, 3, 4, 5, 6, 7: // {i32,i64}.trunc_sat_{f32,f64}_{s,u}
 		v.popType([]ValType{ValF32, ValF64}[sub>>1&1])

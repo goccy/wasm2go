@@ -41,50 +41,18 @@ func (r *InstrReader) ReadByte() (byte, error) {
 
 // ReadU32 consumes an unsigned LEB128 and rejects values that don't
 // fit in 32 bits.
-func (r *InstrReader) ReadU32() (uint32, error) {
-	v, err := r.ReadU64()
-	if err != nil {
-		return 0, err
-	}
-	if v > 0xffffffff {
-		return 0, fmt.Errorf("u32 overflow")
-	}
-	return uint32(v), nil
-}
+func (r *InstrReader) ReadU32() (uint32, error) { return readU32(r) }
 
 // ReadU64 consumes an unsigned LEB128 up to 64 bits.
-func (r *InstrReader) ReadU64() (uint64, error) {
-	var v uint64
-	var s uint
-	for i := 0; i < 10; i++ {
-		b, err := r.ReadByte()
-		if err != nil {
-			return 0, err
-		}
-		v |= uint64(b&0x7f) << s
-		if b&0x80 == 0 {
-			return v, nil
-		}
-		s += 7
-	}
-	return 0, fmt.Errorf("u64 overflow")
-}
+func (r *InstrReader) ReadU64() (uint64, error) { return readU64(r) }
 
 // ReadS32 consumes a signed LEB128 and rejects values that don't fit
 // in 32 bits.
-func (r *InstrReader) ReadS32() (int32, error) {
-	v, err := r.ReadSN(32)
-	if err != nil {
-		return 0, err
-	}
-	return int32(v), nil
-}
+func (r *InstrReader) ReadS32() (int32, error) { return readS32(r) }
 
 // ReadS33 consumes a signed LEB128 with up to 33 significant bits —
 // used by block-type immediates.
-func (r *InstrReader) ReadS33() (int64, error) {
-	return r.ReadSN(33)
-}
+func (r *InstrReader) ReadS33() (int64, error) { return readSigned(r, 33) }
 
 // ReadBlockType consumes a block type: -0x40 for none, the index of a function
 // type, or a value type, of a typed reference only the kind.
@@ -107,35 +75,7 @@ func (r *InstrReader) ReadValType() (ValType, error) {
 }
 
 // ReadS64 consumes a signed LEB128 with up to 64 significant bits.
-func (r *InstrReader) ReadS64() (int64, error) {
-	return r.ReadSN(64)
-}
-
-// ReadSN consumes a signed LEB128 with the given bit-width cap.
-func (r *InstrReader) ReadSN(bits uint) (int64, error) {
-	var v int64
-	var s uint
-	var b byte
-	for {
-		var err error
-		b, err = r.ReadByte()
-		if err != nil {
-			return 0, err
-		}
-		v |= int64(b&0x7f) << s
-		s += 7
-		if b&0x80 == 0 {
-			break
-		}
-		if s > bits+7 {
-			return 0, fmt.Errorf("sN overflow")
-		}
-	}
-	if s < 64 && (b&0x40) != 0 {
-		v |= -1 << s
-	}
-	return v, nil
-}
+func (r *InstrReader) ReadS64() (int64, error) { return readS64(r) }
 
 // ReadF32 consumes four little-endian bytes as a float32.
 func (r *InstrReader) ReadF32() (float32, error) {
