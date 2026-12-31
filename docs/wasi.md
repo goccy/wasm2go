@@ -407,7 +407,9 @@ gives every command a token and adopts nothing.
 ### `Fork`
 
 `Fork` makes the instance the child of the guest's `fork`
-(`proc_fork`) runs in; a nil one fails it with `ENOSYS`. `CopyForker`
+(`proc_fork`) runs in; a nil one fails it with `ENOSYS`, and so does a
+module with an element segment at the value of an imported global.
+`CopyForker`
 copies the forking instance: its memory (into the Go heap, the whole
 memory at each fork), its globals, its memory's ceiling, its dropped
 data segments and the end of its data, with the parent's other

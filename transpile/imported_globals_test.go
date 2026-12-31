@@ -150,23 +150,166 @@ func main() {
 	})
 }
 
-// The place of a segment cannot depend on an imported global, which is an error
-// of the translation, for the output in one package and in several.
-func TestSegmentsAtImportedGlobalsAreRefused(t *testing.T) {
-	for kind, segment := range map[string]string{
-		"element": `(elem (global.get 0) func $f)`,
-		"data":    `(data (global.get 0) "x")`,
+// A segment can begin at an imported global. It is there before the start
+// function runs, whichever constructor makes the instance, and where segments
+// overlap, the last one counts.
+func TestSegmentsAtImportedGlobals(t *testing.T) {
+	const module = `(module
+  (import "env" "data" (global $data ADDR))
+  (import "env" "table" (global $table i32))
+  (memory ADDR 1)
+  (table 6 funcref)
+  (data (ADDR.const 8) "11111111")
+  (data (global.get $data) "2222")
+  (data (ADDR.const 9) "3")
+  (data $unused "4444")
+  (elem (i32.const 0) func $one $one $one $one $one)
+  (elem (global.get $table) func $two $two)
+  (elem (i32.const 2) func $three)
+  (global $begun (mut i64) (i64.const 0))
+  (start $begin)
+  (func $begin (global.set $begun (i64.load (ADDR.const 8))))
+  (func $one (result i32) (i32.const 1))
+  (func $two (result i32) (i32.const 2))
+  (func $three (result i32) (i32.const 3))
+  (func (export "begun") (result i64) (global.get $begun))
+  (func (export "load") (result i64) (i64.load (ADDR.const 8)))
+  (func (export "call") (param i32) (result i32) (call_indirect (result i32) (local.get 0)))
+  (func (export "init") (param i32) (memory.init 1 (ADDR.const 0) (i32.const 0) (local.get 0)))
+  (func (export "tableInit") (param i32) (table.init 1 (i32.const 0) (i32.const 0) (local.get 0))))`
+	const src = `package main
+
+import (
+	"fmt"
+
+	"m64test/pkg"
+	"m64test/pkg/base"
+)
+
+type env struct{ data, table int32 }
+
+func (e env) Data(*base.Module) ADDR   { return ADDR(e.data) }
+func (e env) Table(*base.Module) int32 { return e.table }
+
+func try(f func()) {
+	defer func() { fmt.Println(recover()) }()
+	f()
+}
+
+func show(m *base.Module) {
+	fmt.Printf("%x %x", pkg.Begun(m), pkg.Load(m))
+	for i := range int32(5) {
+		fmt.Print(" ", pkg.Call(m, i))
+	}
+	fmt.Println()
+}
+
+func main() {
+	e := env{data: 8, table: 1}
+	show(pkg.New(e))
+	show(pkg.New(env{data: 14, table: 3}))
+	mem := make([]byte, pkg.InitialMemoryBytes)
+	pkg.InstallDataSegments(mem)
+	m := pkg.NewWithMemory(e, mem, pkg.InitialMemoryBytes)
+	show(m)
+	mem = make([]byte, pkg.InitialMemoryBytes)
+	copy(mem[8:], "snapshot")
+	s := pkg.NewFromSnapshot(e, mem, pkg.InitialMemoryBytes, []uint64{uint64(pkg.Begun(m))})
+	show(s)
+	for _, m := range []*base.Module{m, s} {
+		try(func() { pkg.Init(m, 0); pkg.TableInit(m, 0) })
+		try(func() { pkg.Init(m, 1) })
+		try(func() { pkg.TableInit(m, 1) })
+	}
+	try(func() { pkg.New(env{data: 65532, table: 4}) })
+	try(func() { pkg.New(env{data: 65533}) })
+	try(func() { pkg.New(env{data: -1}) })
+	try(func() { pkg.New(env{table: 5}) })
+	try(func() { pkg.New(env{table: -1}) })
+}
+`
+	const dropped = `
+<nil>
+wasm: memory access out of bounds
+wasm: table access out of bounds`
+	const want = `3131313132323332 3131313132323332 1 2 3 1 1
+3232313131313331 3232313131313331 1 1 3 2 2
+3131313132323332 3131313132323332 1 2 3 1 1
+3131313132323332 746f687370616e73 1 2 3 1 1` + dropped + dropped + `
+<nil>
+wasm: memory access out of bounds
+wasm: memory access out of bounds
+wasm: table access out of bounds
+wasm: table access out of bounds`
+	for _, addr := range []struct{ wasm, limits, golang string }{{"i32", "", "int32"}, {"i64", "i64", "int64"}} {
+		t.Run(addr.wasm, func(t *testing.T) {
+			wat := strings.ReplaceAll(strings.Replace(module, "(memory ADDR", "(memory "+addr.limits, 1), "ADDR", addr.wasm)
+			requireOfEachLayout(t, testfixture.WasmOf(t, wat), strings.ReplaceAll(src, "ADDR", addr.golang), want)
+		})
+	}
+}
+
+// A host can give the child of a fork another global, at which its constructor
+// must not place elements: the fork fails with ENOSYS.
+func TestForkWithElementsAtImportedGlobal(t *testing.T) {
+	const wat = `(module
+  (import "env" "table" (global $table i32))
+  (import "wasip1_posix_extension" "proc_fork" (func $fork (param i32) (result i32)))
+  (memory (export "memory") 1)
+  (table 1 funcref)
+  (elem (global.get $table) func $one)
+  (func $one (result i32) (i32.const 1))
+  (func (export "run") (result i32) (call $fork (i32.const 8)))
+  (func (export "__wasip1_posix_extension_fork_child") (result i32)
+    (call_indirect (result i32) (i32.const 0))))`
+	const src = `package main
+
+import (
+	"fmt"
+
+	"m64test/pkg"
+)
+
+type env struct{ next int32 }
+
+func (e *env) Table(*pkg.Module) int32 {
+	e.next++
+	return e.next - 1
+}
+
+func main() {
+	cfg := pkg.HostWASIConfig()
+	cfg.Fork = pkg.CopyForker
+	fmt.Println(pkg.NewWithWASI(pkg.NewWASI(cfg), &env{}).Run())
+}
+`
+	if got := runMem64(t, buildMem64Bin(t, testfixture.WasmOf(t, wat), src, transpile.Options{})); got != "-52" {
+		t.Errorf("got %s, want -52", got)
+	}
+}
+
+func TestElementsOf64BitTableAtImportedGlobal(t *testing.T) {
+	t.Parallel()
+	const (
+		imports = "\x00asm\x01\x00\x00\x00" +
+			"\x02\x1d\x03" +
+			"\x03env\x01t\x01\x70\x00\x01" + // (import "env" "t" (table 1 funcref))
+			"\x03env\x01a\x03\x7f\x00" + // (import "env" "a" (global i32))
+			"\x03env\x01b\x03\x7e\x00" + // (import "env" "b" (global i64))
+			"\x04\x07\x02\x70\x00\x04\x70\x04\x04" // (table 4 funcref) (table i64 4 funcref)
+		in32 = "\x09\x08\x01\x02\x01\x23\x00\x0b\x00\x00" // (elem (table 1) (global.get 0) func)
+		in64 = "\x09\x08\x01\x02\x02\x23\x01\x0b\x00\x00" // (elem (table 2) (global.get 1) func)
+	)
+	for bin, want := range map[string]string{
+		imports + in32: "",
+		imports + in64: "wasm2go: element segment 0: elements of a 64-bit table at the value of an imported global, or after such elements, are not supported",
 	} {
-		bin := testfixture.WasmOf(t, `(module (import "env" "base" (global i32)) (memory 1) (table 2 funcref)
-			(func $f (export "f")) `+segment+`)`)
-		want := kind + " segment 0: an offset that is the value of an imported global is not supported"
-		for _, packageBytes := range []int{1 << 30, 0} {
-			restore := transpile.SetMultiPackageThreshold(packageBytes)
-			_, err := transpile.Transpile(bytes.NewReader(bin), &bytes.Buffer{}, transpile.Options{Package: "pkg", OutputImportPath: "x/pkg"})
-			restore()
-			if err == nil || !strings.Contains(err.Error(), want) {
-				t.Errorf("above %d bytes in several packages: %v, want %q", packageBytes, err, want)
-			}
+		got := ""
+		if _, err := transpile.Transpile(strings.NewReader(bin), &bytes.Buffer{}, transpile.Options{Package: "pkg", OutputImportPath: "x/pkg"}); err != nil {
+			got = err.Error()
+		}
+		if got != want {
+			t.Errorf("error %q, want %q", got, want)
 		}
 	}
 }

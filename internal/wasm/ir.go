@@ -228,8 +228,12 @@ func constFunc(expr []byte) (uint32, bool) {
 
 // InitGlobal returns the index of the imported global whose value g has
 // initially, if it has the value of one.
-func (g Global) InitGlobal() (uint32, bool) {
-	r := NewInstrReader(g.Init)
+func (g Global) InitGlobal() (uint32, bool) { return ConstGlobal(g.Init) }
+
+// ConstGlobal returns the index of the imported global whose value the constant
+// expression expr has, if it has the value of one.
+func ConstGlobal(expr []byte) (uint32, bool) {
+	r := NewInstrReader(expr)
 	if op, err := r.ReadByte(); err != nil || op != OpGlobalGet {
 		return 0, false
 	}
@@ -250,13 +254,19 @@ type Function struct {
 // when the module is instantiated, and has no elements after that. A passive
 // one waits for table.init and elem.drop. A declarative one only names
 // functions for ref.func: it is a passive one without elements here.
+//
+// An active one whose place is only known when the module is instantiated is a
+// passive one with an Offset: the constructor copies it there and drops it.
 type ElementSegment struct {
 	Passive  bool
-	TableIdx uint32   // of an active segment
-	Offset   []byte   // of an active segment: raw const-expr including terminating 0x0b
+	TableIdx uint32   // of a segment with an offset
+	Offset   []byte   // raw const-expr including terminating 0x0b, or nil
 	ElemType ValType  // of its elements
 	FuncIdxs []uint32 // the functions its elements refer to; NullElem for null
 }
+
+// Late reports whether the constructor copies the passive segment s.
+func (s ElementSegment) Late() bool { return s.Passive && s.Offset != nil }
 
 // NullElem stands for a null reference in ElementSegment.FuncIdxs.
 const NullElem = ^uint32(0)
@@ -270,18 +280,22 @@ func (s ElementSegment) ForInit() []uint32 {
 	return s.FuncIdxs
 }
 
-// DataSegment is a (subset of) wasm data segment. Active segments only.
+// DataSegment is a wasm data segment.
 type DataSegment struct {
 	MemIdx uint32
-	Offset []byte // raw const-expr including terminating 0x0b; nil when Passive
+	Offset []byte // raw const-expr including terminating 0x0b, or nil
 	Bytes  []byte
-	// Passive segments (flag 0x01) have no offset: they sit inert until a
+	// Passive segments (flag 0x01) have no offset, but for those that the
+	// constructor copies (see ElementSegment): they sit inert until a
 	// memory.init copies from them (data.drop then discards them). LLVM emits
 	// ALL data passive for shared-memory builds — the threads proposal forbids
 	// active segments re-initializing memory on every thread's instantiation —
 	// and initializes exactly once from a __wasm_init_memory start function.
 	Passive bool
 }
+
+// Late reports whether the constructor copies the passive segment s.
+func (s DataSegment) Late() bool { return s.Passive && s.Offset != nil }
 
 // Module is the parsed in-memory representation of a wasm binary.
 type Module struct {

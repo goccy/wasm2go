@@ -340,7 +340,7 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 		return Result{}, err
 	}
 	for i, elem := range m.Elements {
-		if err := m.UsableTable(elem.TableIdx); err != nil && !elem.Passive && len(elem.FuncIdxs) > 0 {
+		if err := m.UsableTable(elem.TableIdx); err != nil && elem.Offset != nil && (elem.Passive || len(elem.FuncIdxs) > 0) {
 			return Result{}, fmt.Errorf("wasm2go: element[%d]: %w", i, err)
 		}
 	}
@@ -396,6 +396,8 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	// wasm_trap_memory_oob is the CALL target of gcasmTrapMemoryOOB,
 	// which every package of an asm bundle defines.
 	t.helpers["wasm_trap_memory_oob"] = true
+
+	t.useLateSegmentHelpers()
 
 	// accessMemory is the host-facing synchronised window into linear
 	// memory (out-of-band writers like go-python's interrupter use it;
@@ -2183,11 +2185,13 @@ func (t *translator) forkChildExport() (funcIdx uint32, ok bool) {
 
 // isForkChild reports whether funcIdx, the function of the export
 // forkChildExportName, can be a fork child entry: it is of type () -> i32,
-// and mod has what a fork needs, the wasi runtime and a linear memory.
+// and mod has what a fork needs, the wasi runtime and a linear memory. The
+// constructor of the child must not place elements where the host says: it can
+// say something else each time.
 func isForkChild(mod *wasm.Module, funcIdx uint32) bool {
 	if len(mod.MemorySpace()) == 0 || !slices.ContainsFunc(mod.Imports, func(imp wasm.Import) bool {
 		return !importHandledInternally(imp) && servedByWASI(imp.Module)
-	}) {
+	}) || slices.ContainsFunc(mod.Elements, wasm.ElementSegment.Late) {
 		return false
 	}
 	ft := mod.FuncTypeOf(funcIdx)
@@ -3209,6 +3213,12 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 			&ast.AssignStmt{Tok: token.ASSIGN, Lhs: []ast.Expr{t.fieldRef("forkModule")}, Rhs: []ast.Expr{newID("forkModule")}},
 		)
 	}
+
+	late, err := t.placeLateSegments(mode)
+	if err != nil {
+		return nil, err
+	}
+	body.List = append(body.List, late...)
 
 	// The wasm start section runs at instantiation, before any export is
 	// callable. Under LLVM's shared-memory scheme this is __wasm_init_memory:

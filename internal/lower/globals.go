@@ -3,8 +3,8 @@ package lower
 import "github.com/goccy/wasm2go/internal/wasm"
 
 // UsedImportedGlobals returns the imported globals, by their indexes, that
-// the live functions of mod read or write, or that its own globals take their
-// initial values from.
+// the live functions of mod read or write, that its own globals take their
+// initial values from, or its segments their places.
 func UsedImportedGlobals(mod *wasm.Module, live func(funcIdx uint32) bool) (map[uint32]wasm.Import, error) {
 	used := map[uint32]wasm.Import{}
 	if mod.NumImportedGlobals == 0 {
@@ -15,10 +15,19 @@ func UsedImportedGlobals(mod *wasm.Module, live func(funcIdx uint32) bool) (map[
 			used[idx] = imp
 		}
 	}
-	for _, g := range mod.Globals {
-		if idx, ok := g.InitGlobal(); ok {
+	useConst := func(expr []byte) {
+		if idx, ok := wasm.ConstGlobal(expr); ok {
 			use(idx)
 		}
+	}
+	for _, g := range mod.Globals {
+		useConst(g.Init)
+	}
+	for _, seg := range mod.Elements {
+		useConst(seg.Offset)
+	}
+	for _, seg := range mod.Datas {
+		useConst(seg.Offset)
 	}
 	for i := range mod.Functions {
 		if !live(mod.NumImportedFuncs + uint32(i)) {

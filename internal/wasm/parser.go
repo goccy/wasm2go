@@ -89,7 +89,31 @@ func parse(r io.Reader, m *Module) (*Module, error) {
 	if err := m.validate(); err != nil {
 		return nil, err
 	}
+	m.markLateSegments()
 	return m, nil
+}
+
+// markLateSegments makes a segment passive whose place is the value of an
+// imported global, and the active ones that follow it: it may overlap them, and
+// the last one counts.
+func (m *Module) markLateSegments() {
+	late := false
+	for i := range m.Elements {
+		seg := &m.Elements[i]
+		late = late || isGlobal(seg.Offset)
+		seg.Passive = seg.Passive || late
+	}
+	late = false
+	for i := range m.Datas {
+		seg := &m.Datas[i]
+		late = late || isGlobal(seg.Offset)
+		seg.Passive = seg.Passive || late
+	}
+}
+
+func isGlobal(expr []byte) bool {
+	_, ok := ConstGlobal(expr)
+	return ok
 }
 
 func readHeader(r byteReader) error {

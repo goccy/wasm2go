@@ -1,0 +1,91 @@
+package codegen
+
+import (
+	"errors"
+	"fmt"
+	"go/ast"
+	"go/token"
+	"slices"
+
+	"github.com/goccy/wasm2go/internal/wasm"
+)
+
+// useLateSegmentHelpers registers the helpers of placeLateSegments, which runs
+// when those of a multi-package output are fixed.
+func (t *translator) useLateSegmentHelpers() {
+	if slices.ContainsFunc(t.mod.Elements, wasm.ElementSegment.Late) {
+		t.useHelper("tableCopy")
+	}
+	if slices.ContainsFunc(t.mod.Datas, wasm.DataSegment.Late) {
+		t.useHelper(t.memoryInit())
+	}
+}
+
+// memoryInit returns the name of the helper of memory.init.
+func (t *translator) memoryInit() string {
+	if t.mod.Memory64() {
+		return "memoryInit64"
+	}
+	return "memoryInit"
+}
+
+// placeLateSegments returns the statements of a constructor that copy the late
+// segments (see wasm.ElementSegment) and drop them. A snapshot has the data in
+// its memory.
+func (t *translator) placeLateSegments(mode newMode) ([]ast.Stmt, error) {
+	var out []ast.Stmt
+	place := func(helper string, args ...ast.Expr) {
+		out = append(out, &ast.ExprStmt{X: &ast.CallExpr{Fun: t.helperRef(helper), Args: args}})
+	}
+	drop := func(seg ast.Expr) {
+		out = append(out, &ast.AssignStmt{Tok: token.ASSIGN, Lhs: []ast.Expr{seg}, Rhs: []ast.Expr{newID("nil")}})
+	}
+	for i, seg := range t.mod.Elements {
+		if !seg.Late() {
+			continue
+		}
+		off, err := t.segmentOffset(seg.Offset, "uint32")
+		if t.mod.Tables[seg.TableIdx-t.mod.NumImportedTables].Limits.Is64 {
+			err = errors.New("elements of a 64-bit table at the value of an imported global, or after such elements, are not supported")
+		}
+		if err != nil {
+			return nil, fmt.Errorf("wasm2go: element segment %d: %w", i, err)
+		}
+		elems := t.passiveElementsRef(uint32(i))
+		place("tableCopy", t.tableRef(seg.TableIdx), off, elems, intLit(0), intLit(int64(len(seg.FuncIdxs))))
+		if len(seg.FuncIdxs) > 0 {
+			drop(elems)
+		}
+	}
+	addrType := "int32"
+	if t.mod.Memory64() {
+		addrType = "int64"
+	}
+	for i, seg := range t.mod.Datas {
+		if !seg.Late() {
+			continue
+		}
+		off, err := t.segmentOffset(seg.Offset, addrType)
+		if err != nil {
+			return nil, fmt.Errorf("wasm2go: data segment %d: %w", i, err)
+		}
+		if mode != newFromSnapshot {
+			place(t.memoryInit(), newID("m"), intLit(int64(i)), off, intLit(0), intLit(int64(len(seg.Bytes))))
+		}
+		drop(&ast.IndexExpr{X: t.fieldRef("dataSegs"), Index: intLit(int64(i))})
+	}
+	return out, nil
+}
+
+// segmentOffset returns the offset of a segment as a value of the Go type typ,
+// which has the size that the offset has.
+func (t *translator) segmentOffset(expr []byte, typ string) (ast.Expr, error) {
+	if idx, ok := wasm.ConstGlobal(expr); ok {
+		return &ast.CallExpr{Fun: newID(typ), Args: []ast.Expr{t.globalRef(idx)}}, nil
+	}
+	v, err := evalConstExprI64(expr, t.mod)
+	if typ == "uint32" {
+		return uintLit(uint64(uint32(v))), err
+	}
+	return intLit(v), err
+}
