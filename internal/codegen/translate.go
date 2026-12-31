@@ -386,6 +386,11 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	if err := validateMemory64Limit(m, opts); err != nil {
 		return Result{}, err
 	}
+	for i, elem := range m.Elements {
+		if err := m.UsableTable(elem.TableIdx); err != nil && len(elem.FuncIdxs) > 0 {
+			return Result{}, fmt.Errorf("wasm2go: element[%d]: %w", i, err)
+		}
+	}
 	t.collectImportModules()
 	if t.wasmImportsWasi() && len(m.MemorySpace()) == 0 {
 		// The WASI implementation works on the memory of the guest. One
@@ -1203,6 +1208,11 @@ func (t *translator) fieldName(s string) string {
 // fieldRef returns `m.<field>`.
 func (t *translator) fieldRef(field string) ast.Expr {
 	return &ast.SelectorExpr{X: newID("m"), Sel: newID(t.fieldName(field))}
+}
+
+// tableRef returns the field of the table at the given table index.
+func (t *translator) tableRef(idx uint32) ast.Expr {
+	return t.fieldRef(fmt.Sprintf("t%d", idx-t.mod.NumImportedTables))
 }
 
 // importFieldRef returns `m.<field>` of the field that holds the host's
@@ -2831,7 +2841,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 	for i, tab := range t.mod.Tables {
 		body.List = append(body.List, &ast.AssignStmt{
 			Tok: token.ASSIGN,
-			Lhs: []ast.Expr{t.fieldRef(fmt.Sprintf("t%d", i))},
+			Lhs: []ast.Expr{t.tableRef(t.mod.NumImportedTables + uint32(i))},
 			Rhs: []ast.Expr{&ast.CallExpr{
 				Fun: newID("make"),
 				Args: []ast.Expr{
@@ -2966,7 +2976,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 					chunkBody.List = append(chunkBody.List, &ast.AssignStmt{
 						Tok: token.ASSIGN,
 						Lhs: []ast.Expr{&ast.IndexExpr{
-							X:     &ast.SelectorExpr{X: newID("m"), Sel: newID(t.fieldName(fmt.Sprintf("t%d", elem.TableIdx)))},
+							X:     t.tableRef(elem.TableIdx),
 							Index: uintLit(uint64(off + int64(j))),
 						}},
 						Rhs: []ast.Expr{rhs},
@@ -3838,7 +3848,7 @@ func (t *translator) emitShardedElementInit(initBody *ast.BlockStmt, defsEmitted
 				helperBody.List = append(helperBody.List, &ast.AssignStmt{
 					Tok: token.ASSIGN,
 					Lhs: []ast.Expr{&ast.IndexExpr{
-						X:     &ast.SelectorExpr{X: newID("m"), Sel: newID(t.fieldName(fmt.Sprintf("t%d", sw.table)))},
+						X:     t.tableRef(sw.table),
 						Index: uintLit(uint64(sw.slot)),
 					}},
 					Rhs: []ast.Expr{t.funcRef(sw.funcIdx)},

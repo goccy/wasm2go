@@ -1252,7 +1252,8 @@ func (em *ssaEmitter) emitOp(v *ssa.Value, emit func(*ssa.Value) (ast.Expr, erro
 func (em *ssaEmitter) tupleVars(call *ssa.Value) []ast.Expr {
 	var ft wasm.FuncType
 	if call.Op == ssa.OpCallIndirect {
-		ft = em.t.mod.Types[call.AuxInt]
+		_, typeIdx := call.Indexes()
+		ft = em.t.mod.Types[typeIdx]
 	} else {
 		ft = em.t.mod.FuncTypeOf(uint32(call.AuxInt))
 	}
@@ -1583,13 +1584,11 @@ func (em *ssaEmitter) emitCallIndirect(v *ssa.Value, emit func(*ssa.Value) (ast.
 	if err != nil {
 		return nil, err
 	}
-	ft := em.t.Module().Types[v.AuxInt]
+	table, typeIdx := v.Indexes()
+	ft := em.t.Module().Types[typeIdx]
 	// Construct typed function type for the assertion.
 	fnType := em.t.funcSignatureUnnamed(ft, true)
-	// Default to table 0 — multi-table modules will need a future
-	// AuxInt extension carrying the table index.
-	tableField := em.t.fieldRef("t0")
-	indexed := &ast.IndexExpr{X: tableField, Index: tableIdx}
+	indexed := &ast.IndexExpr{X: em.t.tableRef(table), Index: tableIdx}
 	asserted := &ast.TypeAssertExpr{X: indexed, Type: fnType}
 	args := []ast.Expr{newID("m")}
 	for _, a := range v.Args[1:] {

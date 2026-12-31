@@ -258,6 +258,14 @@ type Value struct {
 	Block  *Block
 }
 
+// PackIndexes packs two indexes into an AuxInt.
+func PackIndexes(hi, lo uint32) int64 { return int64(uint64(hi)<<32 | uint64(lo)) }
+
+// Indexes returns the two indexes that PackIndexes put into v's AuxInt.
+func (v *Value) Indexes() (hi, lo uint32) {
+	return uint32(uint64(v.AuxInt) >> 32), uint32(v.AuxInt)
+}
+
 // String produces a short "v3 = OpAdd32 v1 v2" rendering.
 func (v *Value) String() string {
 	if v == nil {

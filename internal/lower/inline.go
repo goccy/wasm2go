@@ -79,7 +79,8 @@ type fnInlineInfo struct {
 	innerCalls  []uint32
 	hasIndirect bool
 	tailCalls   []uint32 // the callee of each `return_call`
-	tailTypes   []uint32 // the type of each `return_call_indirect`
+	// tailIndirect has the call of each `return_call_indirect`.
+	tailIndirect []IndirectCall
 }
 
 type inlineAnalysis struct {
@@ -184,15 +185,12 @@ func scanBodyForInline(body []byte, a *inlineAnalysis, info *fnInlineInfo) error
 		case wasm.OpCallIndirect, wasm.OpReturnCallIndirect:
 			info.leaf = false
 			info.hasIndirect = true
-			typeIdx, err := r.ReadU32()
+			call, err := readCallIndirect(r)
 			if err != nil {
 				return err
 			}
-			if _, err := r.ReadU32(); err != nil { // table index
-				return err
-			}
 			if op == wasm.OpReturnCallIndirect {
-				info.tailTypes = append(info.tailTypes, typeIdx)
+				info.tailIndirect = append(info.tailIndirect, call)
 			}
 		case wasm.OpTry:
 			info.hasTry = true

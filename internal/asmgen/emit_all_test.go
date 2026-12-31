@@ -10,9 +10,11 @@ package asmgen
 import (
 	"bytes"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/goccy/wasm2go/internal/lower"
+	"github.com/goccy/wasm2go/internal/ssa"
 	"github.com/goccy/wasm2go/internal/testfixture"
 	"github.com/goccy/wasm2go/internal/wasm"
 )
@@ -79,5 +81,32 @@ func TestEmitSweepBothArches(t *testing.T) {
 				t.Skipf("all %d functions declined", declined)
 			}
 		})
+	}
+}
+
+// The wrappers of indirect calls read the first table, so a function that
+// calls through another one is declined.
+func TestIndirectCallThroughAnotherTable(t *testing.T) {
+	mod, err := wasm.Parse(bytes.NewReader(testfixture.WasmOf(t, `(module
+  (table $a 1 funcref)
+  (table $b 1 funcref)
+  (func (call_indirect $a (i32.const 0)))
+  (func (call_indirect $b (i32.const 0))))`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for idx, want := range []string{"<nil>", ": table 1 is not supported"} {
+		fn, err := lower.LowerFunction(mod, uint32(idx), "f", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for arch, emit := range map[string]func(string, wasm.FuncType, *ssa.Func, FuncOptions) (string, string, error){
+			"amd64": EmitFuncAMD64, "arm64": EmitFuncARM64,
+		} {
+			_, _, err := emit("f", mod.FuncTypeOf(uint32(idx)), fn, FuncOptions{ModulePkgRef: "*Module", Module: mod})
+			if got := fmt.Sprint(err); !strings.HasSuffix(got, want) {
+				t.Errorf("%s, table %d: got %q, want %q", arch, idx, got, want)
+			}
+		}
 	}
 }
