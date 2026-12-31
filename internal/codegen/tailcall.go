@@ -282,7 +282,7 @@ func ssaTypeOf(typ wasm.ValType) ssa.Type {
 		return ssa.TypeF64
 	case wasm.ValV128:
 		return ssa.TypeV128
-	case wasm.ValFuncref, wasm.ValExternref:
+	case wasm.ValFuncref, wasm.ValExternref, wasm.ValExnref:
 		return ssa.TypeRef
 	default:
 		return ssa.TypeI32

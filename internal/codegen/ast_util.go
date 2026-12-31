@@ -48,7 +48,7 @@ func goTypeOf(v wasm.ValType) ast.Expr {
 			Len: &ast.BasicLit{Kind: token.INT, Value: "2"},
 			Elt: newID("uint64"),
 		}
-	case wasm.ValFuncref, wasm.ValExternref:
+	case wasm.ValFuncref, wasm.ValExternref, wasm.ValExnref:
 		return newID("any")
 	}
 	return newID("any")

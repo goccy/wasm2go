@@ -606,6 +606,8 @@ var pureHelperNames = map[string]bool{
 	"i64_sub128_hi": true,
 	"i64_mul_hi_s":  true,
 	"i64_mul_hi_u":  true,
+	// --- exceptions ---
+	"exc_ref": true, // what it makes has no identity that a guest could compare
 	// NOTE: trapping helpers intentionally omitted:
 	//   i32_div_s, i32_div_u_s, i32_rem_s, i32_rem_u_s,
 	//   i64_div_s, i64_div_u_s, i64_rem_s, i64_rem_u_s,

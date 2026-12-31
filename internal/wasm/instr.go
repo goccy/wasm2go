@@ -179,6 +179,44 @@ func (r *InstrReader) ReadVecU32() ([]uint32, error) {
 	return out, nil
 }
 
+// Catch is a clause of a try_table: where an exception that its body raises
+// goes.
+type Catch struct {
+	All   bool   // any exception, not only one of Tag
+	Ref   bool   // the branch carries a reference to the exception, too
+	Tag   uint32 // whose operands the branch carries
+	Label uint32 // seen from outside the try_table
+}
+
+// ReadCatches reads the clauses of a try_table, which follow its block type.
+func (r *InstrReader) ReadCatches() ([]Catch, error) {
+	n, err := r.ReadU32()
+	if err != nil {
+		return nil, err
+	}
+	var out []Catch
+	for range n {
+		kind, err := r.ReadByte()
+		if err != nil {
+			return nil, err
+		}
+		if kind > 3 {
+			return nil, fmt.Errorf("catch clause of kind 0x%02x", kind)
+		}
+		c := Catch{All: kind&2 != 0, Ref: kind&1 != 0}
+		if !c.All {
+			if c.Tag, err = r.ReadU32(); err != nil {
+				return nil, err
+			}
+		}
+		if c.Label, err = r.ReadU32(); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, nil
+}
+
 // SkipImmediates advances r past the immediate operands of opcode op
 // without doing any semantic decoding. Mirrors the instruction shapes
 // the SSA lowering pass handles; opcodes whose immediate shape isn't
@@ -356,7 +394,13 @@ func (r *InstrReader) SkipImmediates(op byte) error {
 			return err
 		}
 		return nil
-	case OpElse, OpEnd, OpReturn, OpUnreachable, OpNop, OpDrop, OpSelect, OpCatchAll, OpRefIsNull:
+	case OpTryTable:
+		if _, err := r.ReadS33(); err != nil { // the block type
+			return err
+		}
+		_, err := r.ReadCatches()
+		return err
+	case OpElse, OpEnd, OpReturn, OpUnreachable, OpNop, OpDrop, OpSelect, OpCatchAll, OpThrowRef, OpRefIsNull:
 		return nil
 	case OpSelectT:
 		// vec(valtype) — n + n bytes

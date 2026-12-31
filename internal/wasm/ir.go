@@ -13,6 +13,7 @@ const (
 	ValV128      ValType = 0x7b
 	ValFuncref   ValType = 0x70
 	ValExternref ValType = 0x6f
+	ValExnref    ValType = 0x69
 )
 
 func (v ValType) String() string {
@@ -31,12 +32,14 @@ func (v ValType) String() string {
 		return "funcref"
 	case ValExternref:
 		return "externref"
+	case ValExnref:
+		return "exnref"
 	}
 	return "?"
 }
 
 // IsRef reports whether v is the type of a reference.
-func (v ValType) IsRef() bool { return v == ValFuncref || v == ValExternref }
+func (v ValType) IsRef() bool { return v == ValFuncref || v == ValExternref || v == ValExnref }
 
 // FuncType is a wasm function signature.
 type FuncType struct {

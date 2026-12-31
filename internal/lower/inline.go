@@ -201,7 +201,7 @@ func scanBodyForInline(body []byte, a *inlineAnalysis, info *fnInlineInfo) error
 			if op == wasm.OpReturnCallIndirect {
 				info.tailIndirect = append(info.tailIndirect, call)
 			}
-		case wasm.OpTry:
+		case wasm.OpTry, wasm.OpTryTable:
 			info.hasTry = true
 			if err := r.SkipImmediates(op); err != nil {
 				return err

@@ -10,10 +10,11 @@ import (
 // pending?" — the question the branch-based EH lowering asks at every call
 // site to decide whether to emit a check-and-branch.
 //
-// A function may throw when its body contains `throw` or `rethrow`, when it
-// calls a may-throw function, or when it performs a `call_indirect` whose
-// type could resolve to one (conservatively: any indirect call through a
-// type equal to that of some may-throw function). Host imports never throw:
+// A function may throw when its body contains `throw`, `rethrow` or
+// `throw_ref`, when it calls a may-throw function, or when it performs a
+// `call_indirect` whose type could resolve to one (conservatively: any
+// indirect call through a type equal to that of some may-throw function).
+// Host imports never throw:
 // a wasm exception can only be raised by wasm code, and the generated host
 // interfaces have no way to set the pending state.
 //
@@ -53,6 +54,9 @@ func (t *ThrowSet) AnyThrows() bool { return t != nil && len(t.may) > 0 }
 // builds); when nil the direct-call edges are rescanned here.
 func ComputeThrowSet(mod *wasm.Module, callees map[uint32][]uint32) (*ThrowSet, error) {
 	ts := &ThrowSet{may: map[uint32]bool{}, indirectTypes: map[uint32]bool{}}
+	if ExceptionSlots(mod) == 0 {
+		return ts, nil // no tag, so no exception
+	}
 
 	// Seed: functions whose own body raises. Also record which of them can
 	// be reached indirectly, and whether any body uses call_indirect at all
@@ -189,7 +193,7 @@ func scanThrowOps(body []byte) (raises, indirect bool, err error) {
 			return false, false, err
 		}
 		switch op {
-		case wasm.OpThrow, wasm.OpRethrow:
+		case wasm.OpThrow, wasm.OpRethrow, wasm.OpThrowRef:
 			raises = true
 		case wasm.OpCallIndirect, wasm.OpReturnCallIndirect:
 			indirect = true
