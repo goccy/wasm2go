@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"unicode/utf8"
 )
 
 var (
@@ -164,6 +165,9 @@ func readName(r byteReader) (string, error) {
 	b, err := readByteVec(r)
 	if err != nil {
 		return "", err
+	}
+	if !utf8.Valid(b) {
+		return "", fmt.Errorf("the name %.100q is not UTF-8", b)
 	}
 	return string(b), nil
 }

@@ -500,7 +500,7 @@ func TestValTypeString(t *testing.T) {
 		{wasm.ValV128, "v128"},
 		{wasm.ValFuncref, "funcref"},
 		{wasm.ValExternref, "externref"},
-		{wasm.ValType(0x00), "?"},
+		{wasm.ValType(0x00), "0x00"},
 	}
 	for _, tc := range cases {
 		got := tc.vt.String()
@@ -652,8 +652,15 @@ func TestParseErrorUnsupportedDataFlag(t *testing.T) {
 // The sections of a module stand in one order, each at most once; custom
 // sections may stand anywhere.
 func TestParseSectionOrder(t *testing.T) {
-	// The payload stands for no entries, and for the start function 0.
-	section := func(id byte) []byte { return encodeSection(id, []byte{0}) }
+	// The payload 0 stands for no entries, and for the start function 0, which
+	// the others define.
+	section := func(id byte) []byte {
+		payload, ok := map[byte][]byte{1: {1, 0x60, 0, 0}, 3: {1, 0}, 10: {1, 2, 0, 0x0b}}[id]
+		if !ok {
+			payload = []byte{0}
+		}
+		return encodeSection(id, payload)
+	}
 	var all [][]byte
 	for _, id := range []byte{1, 2, 3, 4, 5, 13, 6, 7, 8, 9, 12, 10, 11} {
 		all = append(all, section(0), section(id))
@@ -727,6 +734,8 @@ func TestParseFoldsConstExprs(t *testing.T) {
 
 	offset := []byte{0x23, 0, 0x41, 5, 0x6a, 0x0b} // $0 + 5
 	m, err = parseBytes(buildModule(
+		encodeSection(4, []byte{1, 0x70, 0, 1}),
+		encodeSection(5, []byte{1, 0, 1}),
 		encodeSection(6, []byte{1, i32, 0, 0x41, 7, 0x0b}),
 		encodeSection(9, slices.Concat([]byte{2, 0}, offset, []byte{0, 2, 0}, offset, []byte{0, 0})),
 		encodeSection(11, slices.Concat([]byte{2, 0}, offset, []byte{0, 2, 0}, offset, []byte{0})),
@@ -1151,13 +1160,13 @@ func TestParseElementExpressions(t *testing.T) {
 		want string
 	}{
 		{"imported global", segment(true, 5, 0x70, 1, 0x23, 0, 0x0b), "a reference of an imported global is not supported"},
-		{"number", segment(false, 5, 0x70, 1, 0x41, 0, 0x0b), "opcode 0x41 gives no reference"},
+		{"number", segment(false, 5, 0x70, 1, 0x41, 0, 0x0b), "a value of the type i32, not funcref"},
 		{"type of the elements", segment(false, 5, 0x7f, 0), "unsupported kind of elements 0x7f"},
 		{"kind of the elements", segment(false, 1, 0x70, 0), "unsupported kind of elements 0x70"},
 		{"flags", segment(false, 8), "unsupported flags 0x08"},
-		{"function", segment(false, 1, 0, 1, 2), "function 2 is out of range"},
-		{"function after an imported one", segment(true, 1, 0, 1, 3), "function 3 is out of range"},
-		{"function like NullElem", segment(false, 5, 0x70, 1, 0xd2, 0xff, 0xff, 0xff, 0xff, 0x0f, 0x0b), "function 4294967295 is out of range"},
+		{"function", segment(false, 1, 0, 1, 2), "no function 2"},
+		{"function after an imported one", segment(true, 1, 0, 1, 3), "no function 3"},
+		{"function like NullElem", segment(false, 5, 0x70, 1, 0xd2, 0xff, 0xff, 0xff, 0xff, 0x0f, 0x0b), "no function 4294967295"},
 	} {
 		if _, err := wasm.Parse(bytes.NewReader(tt.bin)); err == nil || !strings.Contains(err.Error(), tt.want) {
 			t.Errorf("%s: got %v, want an error with %q", tt.name, err, tt.want)
@@ -1191,8 +1200,7 @@ func TestParseDataFlag0x02(t *testing.T) {
 	payload = append(payload, encodeLEB128U32(0)...)    // mem idx=0
 	payload = append(payload, 0x41, 0x00, 0x0b)         // offset: i32.const 0
 	payload = append(payload, 0x04, 'a', 'b', 'c', 'd') // 4 bytes "abcd"
-	sec := encodeSection(11, payload)
-	data := buildModule(sec)
+	data := buildModule(encodeSection(5, []byte{1, 0, 1}), encodeSection(11, payload))
 	m := mustParseBytes(t, data)
 	if len(m.Datas) != 1 {
 		t.Fatalf("expected 1 data segment, got %d", len(m.Datas))
@@ -1485,8 +1493,7 @@ func TestParseDataOffsetRawBytes(t *testing.T) {
 	payload = append(payload, 0x00)             // flag=0x00
 	payload = append(payload, 0x41, 0x10, 0x0b) // i32.const 16, end
 	payload = append(payload, 0x03, 'a', 'b', 'c')
-	sec := encodeSection(11, payload)
-	data := buildModule(sec)
+	data := buildModule(encodeSection(5, []byte{1, 0, 1}), encodeSection(11, payload))
 	m := mustParseBytes(t, data)
 	if len(m.Datas) != 1 {
 		t.Fatalf("expected 1 data segment")

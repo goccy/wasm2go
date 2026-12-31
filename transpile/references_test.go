@@ -120,6 +120,49 @@ func main() {
 		"5\nwasm2go: import \"env\" \"f\": a funcref as parameter or result is not supported\n5")
 }
 
+// The function types of a module may have typed references, of which wat2wasm
+// writes none, and anyref. A function can return them. A typed one may not reach
+// the host, and no function with one can be called through a table.
+func TestTypedReferencesInFunctionTypes(t *testing.T) {
+	module := func(exported byte, body string) []byte {
+		return []byte("\x00asm\x01\x00\x00\x00" +
+			"\x01\x14\x04\x60\x00\x01\x63\x00" + // [] -> [(ref null 0)]
+			"\x60\x01\x64\x00\x01\x7f\x60\x00\x01\x7f" + // [(ref 0)] -> [i32], [] -> [i32]
+			"\x60\x00\x01\x6e" + // [] -> [anyref]
+			"\x03\x04\x03\x00\x02\x03" +
+			"\x04\x04\x01\x70\x00\x02" + // (table 2 funcref)
+			"\x07\x05\x01\x01f\x00" + string(rune(exported)) +
+			"\x09\x08\x01\x00\x41\x00\x0b\x02\x00\x02" + // (elem (i32.const 0) func 0 2)
+			"\x0a" + string(rune(len(body)+11)) + "\x03\x03\x00\x00\x0b" + // (unreachable)
+			string(rune(len(body)+1)) + "\x00" + body +
+			"\x03\x00\x00\x0b") // (unreachable)
+	}
+	const src = `package main
+
+import (
+	"fmt"
+
+	"m64test/pkg"
+)
+
+func main() {
+	fmt.Println(pkg.F(pkg.New()))
+}
+`
+	requireOfEachLayout(t, module(1, "\x41\x07\x0b"), src, "7")
+
+	for want, bin := range map[string][]byte{
+		`export "f": a funcref as parameter or result is not supported`: module(0, "\x41\x07\x0b"),
+		// (call_indirect (type 1) (ref.func 0) (i32.const 0))
+		"call_indirect of a type with a typed reference": module(1, "\xd2\x00\x41\x00\x11\x01\x00\x0b"),
+	} {
+		_, err := transpile.Transpile(bytes.NewReader(bin), io.Discard, transpile.Options{Package: "pkg", OutputImportPath: "x/pkg"})
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("got %v, want %q", err, want)
+		}
+	}
+}
+
 // What is not supported of references is refused, and not translated to
 // something else.
 func TestReferencesThatAreRefused(t *testing.T) {

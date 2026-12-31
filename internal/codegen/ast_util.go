@@ -54,11 +54,14 @@ func goTypeOf(v wasm.ValType) ast.Expr {
 	return newID("any")
 }
 
-// hasFuncref reports whether a function of type ft takes or returns a funcref.
-// One is a func(*Module, params) results, which the host cannot call as it
-// calls an export, so none may leave or enter the module.
+// hasFuncref reports whether a function of type ft takes or returns a funcref,
+// which a typed reference may be, too. One is a func(*Module, params) results,
+// which the host cannot call as it calls an export, so none may leave or enter
+// the module.
 func hasFuncref(ft wasm.FuncType) bool {
-	return slices.Contains(ft.Params, wasm.ValFuncref) || slices.Contains(ft.Results, wasm.ValFuncref)
+	return slices.ContainsFunc(slices.Concat(ft.Params, ft.Results), func(t wasm.ValType) bool {
+		return t == wasm.ValFuncref || t.IsTypedRef()
+	})
 }
 
 // funcrefImportError returns the error of a call of imp, whose type hasFuncref.

@@ -310,20 +310,6 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	}
 	fuseDebugEnabled.Store(opts.FuseDebug)
 	lower.SetNoInlineExports(m, opts.NoInlineExports)
-	if m.Memory64() {
-		for _, mem := range m.MemorySpace() {
-			// A shared memory is allocated at its ceiling once (see the
-			// New() emission): other agents deref its data pointer
-			// concurrently, so the backing array must never move. On a
-			// memory64 the fallback ceiling would be the mem64 hard cap —
-			// absurd to reserve — so the declared maximum (which the
-			// threads proposal requires anyway; the parser tolerates its
-			// absence) becomes mandatory here.
-			if mem.Limits.Shared && !mem.Limits.HasMax {
-				return Result{}, fmt.Errorf("wasm2go: shared memory64 requires a declared maximum (it is reserved in full as the relocation-free growth ceiling)")
-			}
-		}
-	}
 	if opts.OutputImportPath == "" {
 		return Result{}, fmt.Errorf("wasm2go: Options.OutputImportPath is required")
 	}
@@ -3675,7 +3661,7 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32, fn wasm.Function) (*ast.B
 			t.goBodies[funcIdx] = true
 		}
 	}
-	if slices.ContainsFunc(slices.Concat(ssaFn.Sig.Params, ssaFn.Sig.Results), func(typ ssa.Type) bool { return typ == ssa.TypeRef }) {
+	if ft := t.mod.FuncTypeOf(funcIdx); slices.ContainsFunc(slices.Concat(ft.Params, ft.Results), wasm.ValType.IsRef) {
 		t.goBodies[funcIdx] = true
 	}
 	if lower.TailCallsOf(t.mod).Cycle[funcIdx-t.mod.NumImportedFuncs] != 0 {

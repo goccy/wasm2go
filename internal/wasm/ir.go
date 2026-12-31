@@ -35,11 +35,61 @@ func (v ValType) String() string {
 	case ValExnref:
 		return "exnref"
 	}
-	return "?"
+	return fmt.Sprintf("0x%02x", byte(v))
 }
 
 // IsRef reports whether v is the type of a reference.
-func (v ValType) IsRef() bool { return v == ValFuncref || v == ValExternref || v == ValExnref }
+func (v ValType) IsRef() bool { return v.isAbstractRef() || v.IsTypedRef() }
+
+// The other types of references. The translation does not support a value of
+// them, but a valid module can have them where it needs none.
+const (
+	valArrayref      ValType = 0x6a
+	valStructref     ValType = 0x6b
+	valI31ref        ValType = 0x6c
+	valEqref         ValType = 0x6d
+	valAnyref        ValType = 0x6e
+	valNullref       ValType = 0x71 // of these five types
+	valNullexternref ValType = 0x72
+	valNullfuncref   ValType = 0x73
+	valNullexnref    ValType = 0x74
+
+	valRef     ValType = 0x64 // a typed reference: the heap type follows
+	valRefNull ValType = 0x63
+)
+
+// isNumber reports whether v is the type of a number or a vector.
+func (v ValType) isNumber() bool { return ValV128 <= v && v <= ValI32 }
+
+// isAbstractRef reports whether v is the type of a reference that names no type
+// of the module.
+func (v ValType) isAbstractRef() bool { return ValExnref <= v && v <= valNullexnref }
+
+// IsTypedRef reports whether v is the type of a typed reference, of which it is
+// only the kind.
+func (v ValType) IsTypedRef() bool { return v == valRef || v == valRefNull }
+
+// isSubtypeOf reports whether a value of the type v is one of the type t.
+func (v ValType) isSubtypeOf(t ValType) bool {
+	if v == t {
+		return true
+	}
+	switch t {
+	case ValFuncref:
+		return v == valNullfuncref
+	case ValExternref:
+		return v == valNullexternref
+	case ValExnref:
+		return v == valNullexnref
+	case valArrayref, valStructref, valI31ref:
+		return v == valNullref
+	case valEqref:
+		return v == valArrayref || v == valStructref || v == valI31ref || v == valNullref
+	case valAnyref:
+		return v.isSubtypeOf(valEqref)
+	}
+	return false
+}
 
 // FuncType is a wasm function signature.
 type FuncType struct {
@@ -145,6 +195,7 @@ const (
 	ExportTable  ExportKind = 0x01
 	ExportMemory ExportKind = 0x02
 	ExportGlobal ExportKind = 0x03
+	ExportTag    ExportKind = 0x04
 )
 
 // Export is a single export entry.
@@ -203,6 +254,7 @@ type ElementSegment struct {
 	Passive  bool
 	TableIdx uint32   // of an active segment
 	Offset   []byte   // of an active segment: raw const-expr including terminating 0x0b
+	ElemType ValType  // of its elements
 	FuncIdxs []uint32 // the functions its elements refer to; NullElem for null
 }
 
