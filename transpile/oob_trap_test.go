@@ -177,7 +177,7 @@ func runOOBPrograms(t *testing.T, fixture, mainSrc string, fns []int, want strin
 }
 
 // requireAsmBodies requires the asm files under dir to hold a body for each
-// of names on both arches.
+// of names.
 func requireAsmBodies(t *testing.T, dir string, names []string) {
 	t.Helper()
 	var asm strings.Builder
@@ -194,8 +194,8 @@ func requireAsmBodies(t *testing.T, dir string, names []string) {
 	}
 	for _, name := range names {
 		marker := "TEXT ·" + name + "(SB)"
-		if got := strings.Count(asm.String(), marker); got != 2 {
-			t.Errorf("%q appears %d times in the asm, want 2 (both arches)", marker, got)
+		if got := strings.Count(asm.String(), marker); got != 1 {
+			t.Errorf("%q appears %d times in the asm, want 1", marker, got)
 		}
 	}
 }

@@ -2,6 +2,7 @@ package transpile_test
 
 import (
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -30,17 +31,15 @@ func main() {
 }
 `)
 	for layout, asm := range map[string]map[string]string{"single": single, "multi": multi} {
-		for file, suffixes := range map[string][]string{
-			"amd64.s": {"avx2", "avx", "noavx"},
-			"arm64.s": {"dotprod", "generic"},
-		} {
-			for _, suffix := range suffixes {
-				if !regexp.MustCompile(`TEXT ·[Ff]n\d+` + suffix + `\(SB\)`).MatchString(asm[file]) {
-					t.Errorf("%s, %s: no %s body", layout, file, suffix)
-				}
-				if !regexp.MustCompile(`TEXT ·[Ff]n\d+` + suffix + `_jtpc\(SB\)`).MatchString(asm[file]) {
-					t.Errorf("%s, %s: the %s body has no jump table of its own", layout, file, suffix)
-				}
+		for _, suffix := range map[string][]string{
+			"amd64": {"avx2", "avx", "noavx"},
+			"arm64": {"dotprod", "generic"},
+		}[runtime.GOARCH] {
+			if !regexp.MustCompile(`TEXT ·[Ff]n\d+` + suffix + `\(SB\)`).MatchString(asm[runtime.GOARCH+".s"]) {
+				t.Errorf("%s: no %s body", layout, suffix)
+			}
+			if !regexp.MustCompile(`TEXT ·[Ff]n\d+` + suffix + `_jtpc\(SB\)`).MatchString(asm[runtime.GOARCH+".s"]) {
+				t.Errorf("%s: the %s body has no jump table of its own", layout, suffix)
 			}
 		}
 	}
@@ -125,7 +124,7 @@ func main() {
 }
 `)
 			// Functions left to their Go bodies would give the same results.
-			if !strings.Contains(asm["amd64.s"], "noavx(SB)") {
+			if runtime.GOARCH == "amd64" && !strings.Contains(asm["amd64.s"], "noavx(SB)") {
 				t.Error("no assembly bodies for the SIMD functions")
 			}
 		})

@@ -16,10 +16,28 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Go
+      - &setup-go
+        name: Set up Go
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache: false
+
+      # Most of the time of the tests goes into compiling what they translate.
+      # A pull request starts with what main compiled last and compiles only
+      # what its change makes different. A run of main compiles everything, so
+      # that the cache holds the packages of one commit and does not grow.
+      - &restore-build-cache
+        name: Restore the build cache of main
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: &build-cache |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          # The slash ends the name of the job: "test" begins other names too.
+          key: go-build/${{ github.job }}/${{ github.sha }}
+          restore-keys: go-build/${{ github.job }}/
 
       # The test suite uses wat2wasm (from WebAssembly's wabt toolkit)
       # to compile testdata/*.wat fixtures on demand.
@@ -34,6 +52,14 @@ jobs:
 
       - name: Test with coverage
         run: make test-cover
+
+      - &save-build-cache
+        name: Save the build cache
+        if: github.event_name == 'push'
+        uses: actions/cache/save@v4
+        with:
+          path: *build-cache
+          key: go-build/${{ github.job }}/${{ github.sha }}
 
   # The default job runs the amd64 assembly in programs built at
   # GOAMD64=v1. These jobs run the execution-heavy suites with programs
@@ -54,10 +80,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
+      - *setup-go
+
+      - *restore-build-cache
 
       - name: Install wat2wasm
         run: make install/wat2wasm
@@ -68,22 +93,25 @@ jobs:
       - name: Test with the race detector
         run: make test-race
 
+      - *save-build-cache
+
   test-arm64:
     runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
+      - *setup-go
+
+      - *restore-build-cache
 
       - name: Install wat2wasm
         run: make install/wat2wasm
 
       - name: Test on arm64 hardware
         run: go test -count=1 ./transpile/... ./internal/gcasm/...
+
+      - *save-build-cache
 
   # A 32-bit host has no guarded reservation for linear memory, so its
   # memory64 accesses take the exact checks against memory.size, which none

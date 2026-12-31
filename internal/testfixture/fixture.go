@@ -17,6 +17,16 @@ import (
 	"unicode"
 )
 
+// The go commands that a test starts find a package in the build cache by its
+// directory too, which is a new one in each run of the tests. With -trimpath
+// they find it by its path and its files alone. A go test would then find its
+// earlier result as well: with -count=1 it runs.
+func init() {
+	if err := os.Setenv("GOFLAGS", strings.TrimSpace(os.Getenv("GOFLAGS")+" -trimpath -count=1")); err != nil {
+		panic(err)
+	}
+}
+
 var (
 	cacheMu sync.Mutex
 	cache   = map[string][]byte{}

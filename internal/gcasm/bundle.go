@@ -265,12 +265,12 @@ func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importP
 	// decls files declare; they are written once every architecture is
 	// built (see writeDecls).
 	declsByPkg := map[string]map[string]*pkgDecls{}
-	for _, spec := range archSpecs {
+	for i, spec := range archSpecs {
 		ac := caps[spec.name]
-		// stats accumulate across arches; count only the first (amd64)
+		// stats accumulate across arches; count only the first
 		// so Transformed/Fallback reflect the fn set, not 2×.
 		archStats := stats
-		if spec.name != "amd64" {
+		if i > 0 {
 			archStats = &BuildStats{}
 		}
 		// The Module field offsets for the SIMD memory-op splices,
@@ -646,7 +646,7 @@ type archSpec struct {
 	simdVar string
 }
 
-var archSpecs = []archSpec{
+var allArchSpecs = []archSpec{
 	// The amd64 assembly serves every GOAMD64. The splices use SSE4.1
 	// (PINSRQ/PEXTRQ/PMOVSX...) and VEX encodings, so a body that holds
 	// any runs only where the CPU has AVX, which v1 and v2 do not
@@ -657,6 +657,18 @@ var archSpecs = []archSpec{
 	{name: "arm64", transform: TransformARM64, jtMarker: "_jt",
 		gatedMarker: "// sdot v", gatedSuffix: "dotprod", portableSuffix: "generic",
 		featureVar: "CPUDotProd"},
+}
+
+// archSpecs are the architectures that Build writes the assembly of.
+var archSpecs = allArchSpecs
+
+// SetArchs makes Build write the assembly of these architectures alone, until
+// the returned function is called. It is for tests that run what they
+// translate on the host: each architecture costs a compilation of its own.
+func SetArchs(archs ...string) (restore func()) {
+	prev := archSpecs
+	archSpecs = slices.DeleteFunc(slices.Clone(allArchSpecs), func(spec archSpec) bool { return !slices.Contains(archs, spec.name) })
+	return func() { archSpecs = prev }
 }
 
 // textArgBytesRe captures the argument area size of a body's TEXT line.

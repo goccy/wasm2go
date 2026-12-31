@@ -69,10 +69,8 @@ func TestFarAddressesInFusedLoops(t *testing.T) {
 		t.Run(tc.fixture, func(t *testing.T) {
 			single, multi := requireSameAsPure(t, testfixture.Wasm(t, tc.fixture), transpile.Options{FuseLoops: true}, resultMain(tc.calls))
 			for _, asm := range []map[string]string{single, multi} {
-				for _, arch := range []string{"amd64", "arm64"} {
-					if fused := fusedLoops(asm, arch); fused != 2 {
-						t.Errorf("%d of the 2 loops are fused on %s", fused, arch)
-					}
+				if fused := fusedLoops(asm); fused != 2 {
+					t.Errorf("%d of the 2 loops are fused", fused)
 				}
 			}
 		})

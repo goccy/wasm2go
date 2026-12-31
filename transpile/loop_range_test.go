@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io"
 	"math/bits"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -83,10 +84,8 @@ func requireFusedLoopOutput(t *testing.T, fixture string, loops int, calls strin
 	for _, unroll := range []int{0, 4} {
 		dir, asm := writeProgram(t, bin, transpile.Options{FuseLoops: true, FuseLoopUnroll: unroll}, false, main)
 		requireOutput(t, dir, want)
-		for _, arch := range []string{"amd64", "arm64"} {
-			if n := fusedLoops(asm, arch); n != loops {
-				t.Errorf("unrolled %d times: %d loops are fused on %s, not %d", unroll, n, arch, loops)
-			}
+		if n := fusedLoops(asm); n != loops {
+			t.Errorf("unrolled %d times: %d loops are fused, not %d", unroll, n, loops)
 		}
 	}
 }
@@ -109,7 +108,7 @@ func TestFusedLoopOfFullMemory(t *testing.T) {
 		n := 0
 		for _, files := range []map[string][]byte{res.Files, res.Sidecars, res.AuxFiles} {
 			for name, text := range files {
-				if strings.Contains(name, "arm64") {
+				if strings.Contains(name, runtime.GOARCH) {
 					n += len(fusedLoopLabel.FindAll(text, -1))
 				}
 			}

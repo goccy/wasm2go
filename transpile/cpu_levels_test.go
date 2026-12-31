@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/goccy/wasm2go/internal/gcasm"
 	"github.com/goccy/wasm2go/internal/testfixture"
 	"github.com/goccy/wasm2go/transpile"
 )
@@ -94,6 +95,7 @@ func writeProgram(t *testing.T, bin []byte, opts transpile.Options, multi bool, 
 	t.Helper()
 	if multi {
 		defer transpile.SetMultiPackageThreshold(64)()
+		defer gcasm.SetArchs("amd64", "arm64")()
 	}
 	m, err := transpile.Parse(bytes.NewReader(bin))
 	if err != nil {
@@ -180,15 +182,9 @@ func requireOutput(t *testing.T, dir, want string) {
 	}
 }
 
-// fusedLoops counts the loops that the assembly for arch fuses.
-func fusedLoops(asm map[string]string, arch string) int {
-	n := 0
-	for name, text := range asm {
-		if strings.Contains(name, arch) {
-			n += len(fusedLoopLabel.FindAllString(text, -1))
-		}
-	}
-	return n
+// fusedLoops counts the loops that the assembly fuses.
+func fusedLoops(asm map[string]string) int {
+	return len(fusedLoopLabel.FindAllString(asm[runtime.GOARCH+".s"], -1))
 }
 
 var fusedLoopLabel = regexp.MustCompile(`gcasmfxlm?[0-9]+:`)
@@ -198,5 +194,6 @@ var fusedLoopLabel = regexp.MustCompile(`gcasmfxlm?[0-9]+:`)
 // the caller must not run in parallel yet.
 func buildWithPackageBytes(n int, build func() string) string {
 	defer transpile.SetMultiPackageThreshold(n)()
+	defer gcasm.SetArchs("amd64", "arm64")()
 	return build()
 }
