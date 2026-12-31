@@ -79,7 +79,8 @@ and the active ones after it, into the memory, also `NewWithMemory`;
 `NewFromSnapshot` has them in its memory. `InstallDataSegments` leaves them out.
 
 A global that is a function reference, and a variable in a module that starts
-threads, cannot be imported.
+threads, cannot be imported. The elements of a 64-bit table cannot take their
+offsets from an imported global, nor follow elements that do.
 
 ## Diagnostics
 
