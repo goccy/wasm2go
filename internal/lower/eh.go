@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/goccy/wasm2go/internal/ssa"
+	"github.com/goccy/wasm2go/internal/wasm"
 )
 
 // Branch-based exception handling.
@@ -170,10 +171,55 @@ func (ls *lowerState) gotoException(dispatch *ssa.Block) {
 	ls.unreachable = true
 }
 
+// ExceptionSlots returns how many slots of 64 bits the exception state of mod
+// has for operands: as many as the operands of any one of its tags take, or 0
+// when it has no tag. A v128 takes two, its low lane and then its high lane.
+func ExceptionSlots(mod *wasm.Module) int {
+	n := 0
+	consider := func(typeIdx uint32) {
+		if int(typeIdx) >= len(mod.Types) {
+			return
+		}
+		slots := 0
+		for _, p := range mod.Types[typeIdx].Params {
+			slots++
+			if p == wasm.ValV128 {
+				slots++
+			}
+		}
+		n = max(n, slots)
+	}
+	for _, imp := range mod.Imports {
+		if imp.Kind == wasm.ImportTag {
+			consider(imp.Tag.TypeIdx)
+		}
+	}
+	for _, tg := range mod.Tags {
+		consider(tg.TypeIdx)
+	}
+	// A module can declare a tag with no operands (`(tag)`), which still
+	// needs the flag and tag fields — give it a single unused slot rather
+	// than special-casing an empty array type.
+	if n == 0 && (mod.NumImportedTags > 0 || len(mod.Tags) > 0) {
+		n = 1
+	}
+	return n
+}
+
 // raiseAndGo emits the state write for a raise and branches to its target.
-// tag is the tag index as a value; vals are the operand slots in order.
+// tag is the tag index as a value; vals are the operands in order, or the
+// slots of a caught exception. A v128 goes to its slots as its lanes.
 func (ls *lowerState) raiseAndGo(tag *ssa.Value, vals ...*ssa.Value) {
-	args := append([]*ssa.Value{tag}, vals...)
+	args := []*ssa.Value{tag}
+	for _, v := range vals {
+		if v.Type != ssa.TypeV128 {
+			args = append(args, v)
+			continue
+		}
+		for lane := range int32(2) {
+			args = append(args, ls.b.NewValueAux(ssa.OpSimdCall, ssa.TypeI64, "simd_i64x2_extract_lane", v, ls.b.Const32(lane)))
+		}
+	}
 	ls.b.NewValue(ssa.OpExcRaise, ssa.TypeMem, args...)
 	ls.gotoExcTarget()
 }

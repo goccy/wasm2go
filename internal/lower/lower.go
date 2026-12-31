@@ -90,7 +90,7 @@ func LowerFunction(mod *wasm.Module, funcIdx uint32, name string, throwSet *Thro
 		inlineInfo:    analyzeModuleForInline(mod),
 		callerIdx:     funcIdx,
 		throwSet:      throwSet,
-		excSlots:      maxTagArity(mod),
+		excSlots:      ExceptionSlots(mod),
 	}
 
 	// In mutable-locals mode, seed each parameter's mutable variable from
@@ -134,8 +134,8 @@ type lowerState struct {
 	// pending?", so a check-and-branch is emitted only where one is
 	// possible. Nil means "assume every call can" (see ThrowSet).
 	throwSet *ThrowSet
-	// excSlots is the module's exception operand-slot count (the widest tag
-	// arity), matching the Module state array the emitter declares.
+	// excSlots is ExceptionSlots of the module, the length of the state
+	// array that the emitter declares.
 	excSlots int
 	// excPropagate is the function's shared "return, leaving the exception
 	// pending for the caller" block, created on first use.
@@ -1280,12 +1280,16 @@ func (ls *lowerState) beginHandler(catchAll bool, tagIdx uint32) error {
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrSSAUnsupported, err)
 		}
+		slots := f.excSavedVals // enough for any tag (see ExceptionSlots)
 		for i, t := range types {
-			if i >= len(f.excSavedVals) {
-				return fmt.Errorf("%w: tag %d arity %d exceeds the module's %d exception slots",
-					ErrSSAUnsupported, tagIdx, len(types), len(f.excSavedVals))
+			if t != ssa.TypeV128 {
+				ls.push(ls.b.NewValueAuxInt(ssa.OpCatchArg, t, int64(i), slots[0]))
+				slots = slots[1:]
+				continue
 			}
-			ls.push(ls.b.NewValueAuxInt(ssa.OpCatchArg, t, int64(i), f.excSavedVals[i]))
+			low := ls.b.NewValueAux(ssa.OpSimdCall, t, "simd_i64x2_splat", slots[0])
+			ls.push(ls.b.NewValueAux(ssa.OpSimdCall, t, "simd_i64x2_replace_lane", low, ls.b.Const32(1), slots[1]))
+			slots = slots[2:]
 		}
 		nArgs = len(types)
 	}
@@ -1807,32 +1811,6 @@ func (ls *lowerState) pushCall(op ssa.Op, callee int64, args []*ssa.Value, resul
 		}
 	}
 	return nil
-}
-
-// maxTagArity mirrors the codegen-side computation: the module's widest
-// exception-tag arity, i.e. how many operand slots the exception state has.
-func maxTagArity(m *wasm.Module) int {
-	n := 0
-	consider := func(typeIdx uint32) {
-		if int(typeIdx) >= len(m.Types) {
-			return
-		}
-		if c := len(m.Types[typeIdx].Params); c > n {
-			n = c
-		}
-	}
-	for _, imp := range m.Imports {
-		if imp.Kind == wasm.ImportTag {
-			consider(imp.Tag.TypeIdx)
-		}
-	}
-	for _, tg := range m.Tags {
-		consider(tg.TypeIdx)
-	}
-	if n == 0 && (m.NumImportedTags > 0 || len(m.Tags) > 0) {
-		n = 1
-	}
-	return n
 }
 
 // handleCallIndirect lowers `call_indirect <typeidx> <tableidx>`. The

@@ -88,7 +88,7 @@ type TryHandler struct {
 	CatchAll bool   // true for `catch_all`
 	TagIndex uint32 // exception tag matched (valid when !CatchAll)
 	Block    *Block // handler entry block (a landing pad; 0 CFG preds)
-	NumArgs  int    // operand count pushed as OpCatchArg (0 for catch_all)
+	NumArgs  int    // operand count of the tag (0 for catch_all)
 }
 
 // FuncSig captures the parameter and result types of a Func. Matches the

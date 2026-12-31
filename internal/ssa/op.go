@@ -198,7 +198,8 @@ const (
 	// enclosing EH catch handler. AuxInt = operand index; the result type
 	// is the operand's type. Emitted as a read of the recovered wasmExc's
 	// i-th value. Impure (its value comes from the caught exception, not a
-	// pure computation), so it must not be CSE'd or hoisted.
+	// pure computation), so it must not be CSE'd or hoisted. A v128 has none:
+	// it is made of the two slots that hold its lanes.
 	OpCatchArg
 
 	// The branch-based exception-handling ops. A wasm exception is
