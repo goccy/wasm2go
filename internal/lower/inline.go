@@ -86,6 +86,10 @@ type fnInlineInfo struct {
 type inlineAnalysis struct {
 	fns   map[uint32]*fnInlineInfo
 	tails TailCalls
+	// refs has the functions that code and globals refer to. A table may
+	// hold them if changesTables, that is if code changes tables.
+	refs          []uint32
+	changesTables bool
 }
 
 // inlineAnalysisCache maps *wasm.Module → *inlineAnalysis. LowerFunction
@@ -141,7 +145,12 @@ func analyzeModuleForInline(mod *wasm.Module) *inlineAnalysis {
 			info.leaf = false
 		}
 	}
-	a.tails = newTailCalls(mod, a.fns)
+	for _, g := range mod.Globals {
+		if fn, ok := g.InitFunc(); ok {
+			a.refs = append(a.refs, fn)
+		}
+	}
+	a.tails = newTailCalls(mod, a)
 	actual, _ := inlineAnalysisCache.LoadOrStore(mod, a)
 	return actual.(*inlineAnalysis)
 }
@@ -194,6 +203,24 @@ func scanBodyForInline(body []byte, a *inlineAnalysis, info *fnInlineInfo) error
 			}
 		case wasm.OpTry:
 			info.hasTry = true
+			if err := r.SkipImmediates(op); err != nil {
+				return err
+			}
+		case wasm.OpRefFunc:
+			fn, err := r.ReadU32()
+			if err != nil {
+				return err
+			}
+			a.refs = append(a.refs, fn)
+		case wasm.OpTableSet, wasm.OpPrefixFC:
+			// table.copy, table.grow and table.fill
+			sub, err := wasm.NewInstrReader(r.Src()[r.Pos():]).ReadU32()
+			if err != nil {
+				return err
+			}
+			if op == wasm.OpTableSet || sub == 14 || sub == 15 || sub == 17 {
+				a.changesTables = true
+			}
 			if err := r.SkipImmediates(op); err != nil {
 				return err
 			}

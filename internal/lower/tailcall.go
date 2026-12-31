@@ -42,19 +42,19 @@ type TailCalls struct {
 // TailCallsOf returns the tail calls of mod.
 func TailCallsOf(mod *wasm.Module) TailCalls { return analyzeModuleForInline(mod).tails }
 
-func newTailCalls(mod *wasm.Module, fns map[uint32]*fnInlineInfo) TailCalls {
+func newTailCalls(mod *wasm.Module, a *inlineAnalysis) TailCalls {
 	nFuncs := uint32(len(mod.Functions))
 	succs := make([][]uint32, nFuncs)
 	var indirect []IndirectCall
 	for i := range nFuncs {
 		self := mod.NumImportedFuncs + i
 		// An index that names nothing is left out.
-		for _, fn := range fns[self].tailCalls {
+		for _, fn := range a.fns[self].tailCalls {
 			if fn >= mod.NumImportedFuncs && fn-mod.NumImportedFuncs < nFuncs && fn != self {
 				succs[i] = append(succs[i], fn-mod.NumImportedFuncs)
 			}
 		}
-		for _, call := range fns[self].tailIndirect {
+		for _, call := range a.fns[self].tailIndirect {
 			if call.Type >= uint32(len(mod.Types)) {
 				continue
 			}
@@ -62,7 +62,7 @@ func newTailCalls(mod *wasm.Module, fns map[uint32]*fnInlineInfo) TailCalls {
 			if at < 0 {
 				at = len(indirect)
 				indirect = append(indirect, call)
-				succs = append(succs, tableFuncs(mod, call))
+				succs = append(succs, a.tableFuncs(mod, call))
 			}
 			succs[i] = append(succs[i], nFuncs+uint32(at))
 		}
@@ -87,21 +87,26 @@ func newTailCalls(mod *wasm.Module, fns map[uint32]*fnInlineInfo) TailCalls {
 }
 
 // tableFuncs returns the defined functions that call may reach, by their
-// positions: those of its type that the element segments put into its table.
-func tableFuncs(mod *wasm.Module, call IndirectCall) []uint32 {
+// positions: those of its type that the element segments put into its table
+// or, if code changes tables, that anything refers to.
+func (a *inlineAnalysis) tableFuncs(mod *wasm.Module, call IndirectCall) []uint32 {
+	var held []uint32
+	for _, seg := range mod.Elements {
+		if seg.TableIdx == call.Table || a.changesTables {
+			held = append(held, seg.FuncIdxs...)
+		}
+	}
+	if a.changesTables {
+		held = append(held, a.refs...)
+	}
 	var out []uint32
 	ft := mod.Types[call.Type]
-	for _, seg := range mod.Elements {
-		if seg.TableIdx != call.Table {
+	for _, fn := range held {
+		if fn < mod.NumImportedFuncs || fn-mod.NumImportedFuncs >= uint32(len(mod.Functions)) {
 			continue
 		}
-		for _, fn := range seg.FuncIdxs {
-			if fn < mod.NumImportedFuncs || fn-mod.NumImportedFuncs >= uint32(len(mod.Functions)) {
-				continue
-			}
-			if t := mod.FuncTypeOf(fn); slices.Equal(t.Params, ft.Params) && slices.Equal(t.Results, ft.Results) {
-				out = append(out, fn-mod.NumImportedFuncs)
-			}
+		if t := mod.FuncTypeOf(fn); slices.Equal(t.Params, ft.Params) && slices.Equal(t.Results, ft.Results) {
+			out = append(out, fn-mod.NumImportedFuncs)
 		}
 	}
 	return out

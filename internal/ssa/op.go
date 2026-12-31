@@ -149,6 +149,14 @@ const (
 	OpRefFunc   // AuxInt = function index: a reference to the function
 	OpRefIsNull // args = [ref]
 
+	// --- Tables --- (AuxInt = table index)
+	OpTableGet  // args = [index]
+	OpTableSet  // args = [index, ref]
+	OpTableSize // args = []
+	OpTableGrow // args = [ref, n]. Result: the size before, or -1
+	OpTableFill // args = [index, ref, n]
+	OpTableCopy // AuxInt = PackIndexes(dst, src). args = [dst, src, n]
+
 	// --- Control auxiliary (rare) ---
 	OpUnreachable
 
@@ -352,6 +360,12 @@ var opNames = [...]string{
 	OpRefNull:     "OpRefNull",
 	OpRefFunc:     "OpRefFunc",
 	OpRefIsNull:   "OpRefIsNull",
+	OpTableGet:    "OpTableGet",
+	OpTableSet:    "OpTableSet",
+	OpTableSize:   "OpTableSize",
+	OpTableGrow:   "OpTableGrow",
+	OpTableFill:   "OpTableFill",
+	OpTableCopy:   "OpTableCopy",
 	OpUnreachable: "OpUnreachable",
 
 	OpHelperCall: "OpHelperCall",
@@ -413,6 +427,7 @@ func (op Op) UsesAuxInt() bool {
 		OpGlobalGet, OpGlobalSet,
 		OpLocalGet, OpLocalSet,
 		OpSelect, OpRefFunc,
+		OpTableGet, OpTableSet, OpTableSize, OpTableGrow, OpTableFill, OpTableCopy,
 		OpMemoryInit, OpDataDrop,
 		OpCatchArg, OpExcVal:
 		return true
@@ -446,6 +461,9 @@ func (op Op) HasSideEffect() bool {
 		OpSimdMemCall,                      // v128 loads/stores: keep statement order, may trap OOB
 		OpExcRaise, OpExcRearm, OpExcClear, // write the module's exception state
 		OpUnreachable,
+		OpTableGet,  // may trap, and reads what the others and calls write
+		OpTableSize, // the same without the trap
+		OpTableSet, OpTableGrow, OpTableFill, OpTableCopy,
 		OpMemGrow, OpMemoryCopy, OpMemoryFill, OpMemoryInit, OpDataDrop:
 		return true
 	}

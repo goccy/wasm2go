@@ -41,6 +41,8 @@ const (
 	OpLocalTee  byte = 0x22
 	OpGlobalGet byte = 0x23
 	OpGlobalSet byte = 0x24
+	OpTableGet  byte = 0x25
+	OpTableSet  byte = 0x26
 
 	OpI32Load    byte = 0x28
 	OpI64Load    byte = 0x29
