@@ -70,8 +70,8 @@ true`
 	requireOfEachLayout(t, testfixture.Wasm(t, "cg_references"), src, want)
 }
 
-// An import that takes a funcref does no harm in a table. A call of it, which
-// is not supported, does not reach the host, and the module works on after it.
+// A series of tail calls through a table can call an import that takes a
+// funcref, and the host can start another one by it.
 func TestFuncrefForAnImportInATable(t *testing.T) {
 	const wat = `(module
   (type $takes (func (param funcref i32) (result i32)))
@@ -98,26 +98,16 @@ import (
 
 type env struct{}
 
-func (env) F(m *base.Module, f any, n int32) int32 { return 1 }
-
-func call(m *base.Module, n int32) {
-	defer func() {
-		if r := recover(); r != nil {
-			fmt.Println(r)
-		}
-	}()
-	fmt.Println(pkg.Call(m, n))
+func (env) F(m *base.Module, f any, n int32) int32 {
+	return n + f.(interface{ Func() any }).Func().(func(any, int32) int32)(nil, 40)
 }
 
 func main() {
 	m := pkg.New(env{})
-	call(m, 50)
-	call(m, 100)
-	call(m, 50)
+	fmt.Println(pkg.Call(m, 50), pkg.Call(m, 100), pkg.Call(m, 50))
 }
 `
-	requireOfEachLayout(t, testfixture.WasmOf(t, wat), src,
-		"5\nwasm2go: import \"env\" \"f\": a funcref as parameter or result is not supported\n5")
+	requireOfEachLayout(t, testfixture.WasmOf(t, wat), src, "5 105 5")
 }
 
 // The function types of a module may have typed references, of which wat2wasm
@@ -152,9 +142,20 @@ func main() {
 	requireOfEachLayout(t, module(1, "\x41\x07\x0b"), src, "7")
 
 	for want, bin := range map[string][]byte{
-		`export "f": a funcref as parameter or result is not supported`: module(0, "\x41\x07\x0b"),
+		`export "f": a typed reference as parameter or result is not supported`: module(0, "\x41\x07\x0b"),
 		// (call_indirect (type 1) (ref.func 0) (i32.const 0))
 		"call_indirect of a type with a typed reference": module(1, "\xd2\x00\x41\x00\x11\x01\x00\x0b"),
+		`import "env" "f": a typed reference as parameter or result is not supported`: []byte("\x00asm\x01\x00\x00\x00" +
+			"\x01\x09\x02\x60\x00\x00\x60\x01\x63\x00\x00" + // [] -> [], [(ref null 0)] -> []
+			"\x02\x09\x01\x03env\x01f\x00\x01" +
+			"\x04\x04\x01\x70\x00\x01" + // (table 1 funcref)
+			"\x09\x07\x01\x00\x41\x00\x0b\x01\x00"), // (elem (i32.const 0) func 0)
+		`import "env" "g": a global with a typed reference is not supported`: []byte("\x00asm\x01\x00\x00\x00" +
+			"\x01\x04\x01\x60\x00\x00" +
+			"\x02\x0b\x01\x03env\x01g\x03\x63\x00\x01" + // (global (mut (ref null 0)))
+			"\x03\x02\x01\x00" +
+			"\x07\x05\x01\x01f\x00\x00" +
+			"\x0a\x08\x01\x06\x00\xd0\x00\x24\x00\x0b"), // (global.set 0 (ref.null 0))
 	} {
 		_, err := transpile.Transpile(bytes.NewReader(bin), io.Discard, transpile.Options{Package: "pkg", OutputImportPath: "x/pkg"})
 		if err == nil || !strings.Contains(err.Error(), want) {
@@ -166,16 +167,7 @@ func main() {
 // What is not supported of references is refused, and not translated to
 // something else.
 func TestReferencesThatAreRefused(t *testing.T) {
-	for name, c := range map[string]struct {
-		wat, want    string
-		entryExports []string
-	}{
-		"parameter of an export": {wat: `(module (func (export "f") (param funcref)))`,
-			want: `export "f": a funcref as parameter or result is not supported`},
-		"exported global": {wat: `(module (func $f) (global (export "g") funcref (ref.func $f)))`, entryExports: []string{"g"},
-			want: `entry export "g" is a global with a funcref, which is not supported`},
-		"result of an import": {wat: `(module (import "env" "f" (func $f (result funcref))) (func (export "g") (drop (call $f))))`,
-			want: `import "env" "f": a funcref as parameter or result is not supported`},
+	for name, c := range map[string]struct{ wat, want string }{
 		"imported global": {wat: `(module (import "env" "g" (global $g externref)) (global $h externref (global.get $g))
   (func (export "f") (result externref) (global.get $h)))`,
 			want: "global[0] init: a reference of an imported global is not supported"},
@@ -185,7 +177,7 @@ func TestReferencesThatAreRefused(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			m, err := transpile.Parse(bytes.NewReader(testfixture.WasmOf(t, c.wat)))
 			if err == nil {
-				_, err = transpile.Translate(io.Discard, m, transpile.Options{Package: "pkg", OutputImportPath: "x/pkg", EntryExports: c.entryExports})
+				_, err = transpile.Translate(io.Discard, m, transpile.Options{Package: "pkg", OutputImportPath: "x/pkg"})
 			}
 			if err == nil || !strings.Contains(err.Error(), c.want) {
 				t.Errorf("got %v, want %q", err, c.want)

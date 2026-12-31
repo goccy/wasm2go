@@ -47,7 +47,7 @@ func ssaValType(t ssa.Type) (wasm.ValType, bool) {
 // functions for emission next to their parent.
 func (t *translator) maybeOutline(ssaFn *ssa.Func) error {
 	min := t.opts.OutlineMinValues
-	if min <= 0 {
+	if min <= 0 || t.callsOthers() { // a call through a table needs a Go body then
 		return nil
 	}
 	outs, err := ssa.OutlineLoops(ssaFn, func(h ssa.BlockID) string {

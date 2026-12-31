@@ -319,8 +319,6 @@ func TestElementsOf64BitTableAtImportedGlobal(t *testing.T) {
 func TestImportedGlobalsThatAreRefused(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct{ name, imports, use, want string }{
-		{"funcref", `(import "env" "f" (global $g funcref))`, `(drop (global.get $g))`,
-			`import "env" "f": a global with a funcref is not supported`},
 		{"wasi", `(import "wasi_snapshot_preview1" "x" (global $g i32))`, `(drop (global.get $g))`,
 			"import wasi_snapshot_preview1.x: the wasi runtime has no globals"},
 		{"threads", `(import "wasi" "thread-spawn" (func (param i32) (result i32)))

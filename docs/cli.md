@@ -78,9 +78,36 @@ position-independent modules do. Every constructor copies such a data segment,
 and the active ones after it, into the memory, also `NewWithMemory`;
 `NewFromSnapshot` has them in its memory. `InstallDataSegments` leaves them out.
 
-A global that is a function reference, and a variable in a module that starts
-threads, cannot be imported. The elements of a 64-bit table cannot take their
-offsets from an imported global, nor follow elements that do.
+A module that starts threads cannot import a variable. The initial value of a
+global or of an element cannot be a reference of an imported global. The
+elements of a 64-bit table cannot take their offsets from an imported global,
+nor follow elements that do.
+
+## Function references
+
+A `funcref` that an instance gives the host, as an argument, a result or the
+value of a global, is an `any`: nil for the null reference, and for a function
+of the instance a value with a method `Func`. That returns the function bound
+to the instance, a Go func with the parameters and the results of the
+WebAssembly function.
+
+```go
+f := m.Callback() // (func (export "callback") (result funcref))
+add := f.(interface{ Func() any }).Func().(func(int32, int32) int32)
+sum := add(1, 2)
+```
+
+A function is a new value each time it leaves its instance, so a comparison of
+two values does not tell whether they are the same function.
+
+The host can give such a value to any instance, of this module or of another
+one that wasm2go translated, or a Go func of its own of that form, which it
+gets back as it is. A call through a table calls either. Where a table can hold
+them, the functions with such a call are Go code on every architecture, not
+assembly.
+
+A typed reference, such as `(ref null $type)`, cannot be a parameter or a
+result of an import or an export, nor the value of an imported global.
 
 ## Diagnostics
 

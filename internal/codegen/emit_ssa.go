@@ -1137,7 +1137,11 @@ func (em *ssaEmitter) emitOp(v *ssa.Value, emit func(*ssa.Value) (ast.Expr, erro
 	case ssa.OpTableGet, ssa.OpTableSize, ssa.OpTableGrow:
 		return em.emitTableOp(v, emit)
 	case ssa.OpGlobalGet:
-		return em.t.globalRef(uint32(v.AuxInt)), nil
+		idx := uint32(v.AuxInt)
+		if em.t.isOthersFuncref(idx) {
+			return em.t.enter(em.t.globalRef(idx), wasm.ValFuncref), nil
+		}
+		return em.t.globalRef(idx), nil
 	case ssa.OpCallDirect:
 		return em.emitCallDirect(v, emit)
 	case ssa.OpCallImport:
@@ -1349,10 +1353,22 @@ func (em *ssaEmitter) emitSideEffectStmt(v *ssa.Value, emit func(*ssa.Value) (as
 		if err != nil {
 			return nil, err
 		}
-		if v.Type == ssa.TypeTuple {
-			return &ast.AssignStmt{Tok: token.ASSIGN, Lhs: em.tupleVars(v), Rhs: []ast.Expr{expr}}, nil
+		if v.Type != ssa.TypeTuple {
+			return &ast.ExprStmt{X: expr}, nil
 		}
-		return &ast.ExprStmt{X: expr}, nil
+		vars := em.tupleVars(v)
+		stmts := []ast.Stmt{&ast.AssignStmt{Tok: token.ASSIGN, Lhs: vars, Rhs: []ast.Expr{expr}}}
+		if v.Op == ssa.OpCallImport {
+			for i, typ := range em.t.mod.FuncTypeOf(uint32(v.AuxInt)).Results {
+				if name := vars[i].(*ast.Ident).Name; typ == wasm.ValFuncref && name != "_" {
+					stmts = append(stmts, &ast.AssignStmt{Tok: token.ASSIGN, Lhs: []ast.Expr{newID(name)}, Rhs: []ast.Expr{em.t.enter(newID(name), typ)}})
+				}
+			}
+		}
+		if len(stmts) > 1 {
+			return &ast.BlockStmt{List: stmts}, nil
+		}
+		return stmts[0], nil
 	case ssa.OpTailCall:
 		var args []ast.Expr
 		for _, a := range v.Args {
@@ -1503,11 +1519,11 @@ func (em *ssaEmitter) emitGlobalSetStmt(v *ssa.Value, emit func(*ssa.Value) (ast
 	if err != nil {
 		return nil, err
 	}
-	return &ast.AssignStmt{
-		Tok: token.ASSIGN,
-		Lhs: []ast.Expr{em.t.globalRef(uint32(v.AuxInt))},
-		Rhs: []ast.Expr{em.untypedInt(v.Args[0], val)},
-	}, nil
+	val, idx := em.untypedInt(v.Args[0], val), uint32(v.AuxInt)
+	if em.t.isOthersFuncref(idx) {
+		val = em.t.leave(val, wasm.ValFuncref)
+	}
+	return &ast.AssignStmt{Tok: token.ASSIGN, Lhs: []ast.Expr{em.t.globalRef(idx)}, Rhs: []ast.Expr{val}}, nil
 }
 
 // fieldRef returns the AST expression `m.<field>` honoring single- vs
@@ -1609,18 +1625,20 @@ func (em *ssaEmitter) emitCallImport(v *ssa.Value, emit func(*ssa.Value) (ast.Ex
 	if !ok {
 		return nil, fmt.Errorf("ssa emit: CallImport v%d: function %d is not an imported function", v.ID, v.AuxInt)
 	}
-	if hasFuncref(em.t.mod.Types[imp.TypeIdx]) {
-		return nil, funcrefImportError(imp)
-	}
+	ft := em.t.mod.Types[imp.TypeIdx]
 	args := []ast.Expr{newID("m")}
-	for _, a := range v.Args {
+	for i, a := range v.Args {
 		ae, err := emit(a)
 		if err != nil {
 			return nil, err
 		}
-		args = append(args, ae)
+		args = append(args, em.t.leave(ae, ft.Params[i]))
 	}
-	return em.t.importCall(imp, args), nil
+	call := em.t.importCall(imp, args)
+	if len(ft.Results) == 1 { // else see emitSideEffectStmt
+		call = em.t.enter(call, ft.Results[0])
+	}
+	return call, nil
 }
 
 // emitCallIndirect produces a call via table dispatch:
@@ -1636,10 +1654,7 @@ func (em *ssaEmitter) emitCallIndirect(v *ssa.Value, emit func(*ssa.Value) (ast.
 		return nil, err
 	}
 	table, typeIdx := v.Indexes()
-	ft := em.t.mod.Types[typeIdx]
-	// Construct typed function type for the assertion.
-	fnType := em.t.funcSignatureUnnamed(ft, true)
-	asserted := &ast.TypeAssertExpr{X: em.tableElem(table, v.Args[0], tableIdx), Type: fnType}
+	callee := em.t.callee(em.tableElem(table, v.Args[0], tableIdx), typeIdx)
 	args := []ast.Expr{newID("m")}
 	for _, a := range v.Args[1:] {
 		ae, err := emit(a)
@@ -1648,7 +1663,7 @@ func (em *ssaEmitter) emitCallIndirect(v *ssa.Value, emit func(*ssa.Value) (ast.
 		}
 		args = append(args, em.untypedInt(a, ae))
 	}
-	return &ast.CallExpr{Fun: asserted, Args: args}, nil
+	return &ast.CallExpr{Fun: callee, Args: args}, nil
 }
 
 // useHelper registers a helper name with the translator (if bound) so
