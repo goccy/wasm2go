@@ -354,7 +354,7 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 		return Result{}, err
 	}
 	for i, elem := range m.Elements {
-		if err := m.UsableTable(elem.TableIdx); err != nil && len(elem.FuncIdxs) > 0 {
+		if err := m.UsableTable(elem.TableIdx); err != nil && !elem.Passive && len(elem.FuncIdxs) > 0 {
 			return Result{}, fmt.Errorf("wasm2go: element[%d]: %w", i, err)
 		}
 	}
@@ -1976,6 +1976,12 @@ func (t *translator) emitModuleStruct() ast.Decl {
 			Type:  &ast.ArrayType{Elt: newID("any")},
 		})
 	}
+	for i := range t.passiveElements() {
+		fields = append(fields, &ast.Field{
+			Names: []*ast.Ident{newID(t.fieldName(fmt.Sprintf("e%d", i)))},
+			Type:  &ast.ArrayType{Elt: newID("any")},
+		})
+	}
 
 	for i, g := range t.mod.Globals {
 		fields = append(fields, &ast.Field{
@@ -2263,7 +2269,7 @@ func (t *translator) emitForkModule() ast.Decl {
 	tables := ""
 	if stmts := t.copyTables("c", "m"); len(stmts) > 0 {
 		body = append(body, stmts...)
-		tables = "its tables, "
+		tables = "its tables and element segments, "
 	}
 	body = append(body, &ast.ReturnStmt{Results: []ast.Expr{newID("c")}})
 	return &ast.FuncDecl{
@@ -2911,6 +2917,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 	}
 
 	// Element segments: populate each table from its const-expr offset.
+	body.List = append(body.List, t.initPassiveElements(!memFromArg)...)
 	if t.multiPackage && t.plan != nil {
 		// Linkname-split mode: distribute slot writes to the chunk that
 		// owns each fnIdx. Each chunk emits one or more InitElemSeg_K_b(m)
@@ -2933,6 +2940,9 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 		}
 	} else {
 		for i, elem := range t.mod.Elements {
+			if elem.Passive {
+				continue
+			}
 			off, err := evalConstExprI64(elem.Offset, t.mod)
 			if err != nil {
 				return []ast.Decl{&ast.FuncDecl{
@@ -2964,7 +2974,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 				}
 				chunkBody := &ast.BlockStmt{}
 				for j := start; j < end; j++ {
-					rhs := t.funcRef(elem.FuncIdxs[j])
+					rhs := t.elemExpr(elem.FuncIdxs[j])
 					chunkBody.List = append(chunkBody.List, &ast.AssignStmt{
 						Tok: token.ASSIGN,
 						Lhs: []ast.Expr{&ast.IndexExpr{
@@ -3759,8 +3769,8 @@ func shardInitElemName(chunkIdx, batch int) string {
 // element-segment init helpers and attaches the helpers to their owning
 // chunk's file. Each helper writes only slots whose underlying funcIdx is
 // owned by the same chunk — bare Fn<idx> references inside the helper need
-// no linkname forwards. Slots of imported functions (see funcRef) are
-// written by helpers of the main package, initElemImports_<b>.
+// no linkname forwards. Slots of imported functions (see funcRef) and null
+// ones are written by helpers of the main package, initElemImports_<b>.
 //
 // initBody is the statement list of New()'s body; helper-call statements
 // are appended in chunk-order, batch-order.
@@ -3772,31 +3782,43 @@ func shardInitElemName(chunkIdx, batch int) string {
 func (t *translator) emitShardedElementInit(initBody *ast.BlockStmt, defsEmitted bool) error {
 	// Per-chunk slot writes: chunkIdx -> []slotWrite (one entry per slot
 	// whose funcIdx is owned by that chunk).
+	type tableSlot struct {
+		table uint32
+		slot  int64
+	}
 	type slotWrite struct {
-		table   uint32
-		slot    int64
+		tableSlot
 		funcIdx uint32
 	}
-	byChunk := map[int][]slotWrite{}
+	var all []slotWrite
+	last := map[tableSlot]int{} // the last write of a slot
 	for i, elem := range t.mod.Elements {
+		if elem.Passive {
+			continue
+		}
 		off, err := evalConstExprI64(elem.Offset, t.mod)
 		if err != nil {
 			return fmt.Errorf("element[%d] offset: %w", i, err)
 		}
 		for j, fnIdx := range elem.FuncIdxs {
-			ck, ok := t.plan.FuncToChunk[fnIdx]
-			if fnIdx < t.mod.NumImportedFuncs {
-				ck, ok = chunkMain, true
-			}
-			if !ok {
-				return fmt.Errorf("element[%d] slot %d: fn%d has no owning chunk", i, j, fnIdx)
-			}
-			byChunk[ck] = append(byChunk[ck], slotWrite{
-				table:   elem.TableIdx,
-				slot:    off + int64(j),
-				funcIdx: fnIdx,
-			})
+			at := tableSlot{table: elem.TableIdx, slot: off + int64(j)}
+			last[at] = len(all)
+			all = append(all, slotWrite{at, fnIdx})
 		}
+	}
+	byChunk := map[int][]slotWrite{}
+	for i, w := range all {
+		if last[w.tableSlot] != i {
+			continue // the chunks do not write in the segments' order
+		}
+		ck, ok := t.plan.FuncToChunk[w.funcIdx]
+		if w.funcIdx < t.mod.NumImportedFuncs || w.funcIdx == wasm.NullElem {
+			ck, ok = chunkMain, true
+		}
+		if !ok {
+			return fmt.Errorf("table %d slot %d: fn%d has no owning chunk", w.table, w.slot, w.funcIdx)
+		}
+		byChunk[ck] = append(byChunk[ck], w)
 	}
 
 	chunkOrder := make([]int, 0, len(byChunk))
@@ -3834,7 +3856,7 @@ func (t *translator) emitShardedElementInit(initBody *ast.BlockStmt, defsEmitted
 						X:     t.tableRef(sw.table),
 						Index: uintLit(uint64(sw.slot)),
 					}},
-					Rhs: []ast.Expr{t.funcRef(sw.funcIdx)},
+					Rhs: []ast.Expr{t.elemExpr(sw.funcIdx)},
 				})
 			}
 			helperName := shardInitElemName(ck, b)

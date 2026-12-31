@@ -1329,7 +1329,13 @@ func (em *ssaEmitter) emitSideEffectStmt(v *ssa.Value, emit func(*ssa.Value) (as
 		}
 		elem := em.tableElem(uint32(v.AuxInt), v.Args[0], idx)
 		return &ast.AssignStmt{Tok: token.ASSIGN, Lhs: []ast.Expr{elem}, Rhs: []ast.Expr{ref}}, nil
-	case ssa.OpTableFill, ssa.OpTableCopy:
+	case ssa.OpElemDrop:
+		return &ast.AssignStmt{
+			Tok: token.ASSIGN,
+			Lhs: []ast.Expr{em.t.passiveElementsRef(uint32(v.AuxInt))},
+			Rhs: []ast.Expr{newID("nil")},
+		}, nil
+	case ssa.OpTableFill, ssa.OpTableCopy, ssa.OpTableInit:
 		call, err := em.emitTableOp(v, emit)
 		if err != nil {
 			return nil, err

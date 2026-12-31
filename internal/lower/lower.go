@@ -981,6 +981,17 @@ func (ls *lowerState) handleFCOp(r *wasm.InstrReader) error {
 		}
 		ls.b.NewValue(ssa.OpMemoryFill, ssa.TypeMem, dst, val, n)
 		return nil
+	case 12: // table.init
+		return ls.tableOp(ssa.OpTableInit, r, 3, ssa.TypeMem)
+	case 13: // elem.drop
+		seg, err := ls.readSegment(r)
+		if err != nil {
+			return err
+		}
+		if len(ls.mod.Elements[seg].ForInit()) > 0 {
+			ls.b.NewValueAuxInt(ssa.OpElemDrop, ssa.TypeMem, int64(seg))
+		}
+		return nil
 	case 14: // table.copy
 		return ls.tableOp(ssa.OpTableCopy, r, 3, ssa.TypeMem)
 	case 15: // table.grow

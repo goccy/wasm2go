@@ -108,11 +108,7 @@ func TestTailCallOfNothingIsAnError(t *testing.T) {
 		}
 		bin := bytes.Clone(valid)
 		bin[at+len(before)] = 100
-		m, err := transpile.Parse(bytes.NewReader(bin))
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, err = transpile.Translate(io.Discard, m, transpile.Options{Package: "pkg", OutputImportPath: "prog/pkg"})
+		_, err := transpile.Transpile(bytes.NewReader(bin), io.Discard, transpile.Options{Package: "pkg", OutputImportPath: "prog/pkg"})
 		return err
 	}
 	if translate(wasm.OpReturnCall) == nil {
@@ -121,9 +117,9 @@ func TestTailCallOfNothingIsAnError(t *testing.T) {
 	if translate(wasm.OpReturnCallIndirect) == nil {
 		t.Error("a tail call of type 100 is translated")
 	}
-	// Function 100 in the table is no matter of the calls: the search for
-	// cycles only has to get past it.
-	t.Log("function 100 in the table:", translate(wasm.OpI32Const, 0, wasm.OpEnd, 1))
+	if translate(wasm.OpI32Const, 0, wasm.OpEnd, 1) == nil {
+		t.Error("function 100 in the table is translated")
+	}
 }
 
 func TestCyclesOfTailCalls(t *testing.T) {
