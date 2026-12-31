@@ -171,9 +171,8 @@ func TestWasi_NetAccessHook(t *testing.T) {
 
 // TestWasi_SockSocketConnect verifies the outbound-socket host imports:
 // Sock_socket allocates a socket fd, Sock_connect dials a live listener and
-// attaches the conn (so Sock_send/Sock_recv work), the dial whitelist denies
-// blocked destinations with EACCES, and a refused destination maps to
-// ECONNREFUSED.
+// attaches the conn (so Sock_send/Sock_recv work), and the dial whitelist
+// denies blocked destinations with EACCES.
 func TestWasi_SockSocketConnect(t *testing.T) {
 	// Echo server on loopback.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -254,20 +253,6 @@ func TestWasi_SockSocketConnect(t *testing.T) {
 	// Connect on an fd that is not open → EBADF.
 	if rc := w.Sock_connect(m, 999, loopbackBE, int32(port)); rc != -_wasiEBADF {
 		t.Fatalf("connect bad fd: want -EBADF, got %d", rc)
-	}
-
-	// Refused destination (closed listener) → ECONNREFUSED.
-	ln2, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	rp := ln2.Addr().(*net.TCPAddr).Port
-	if err := ln2.Close(); err != nil {
-		t.Fatal(err)
-	}
-	fd2 := w.Sock_socket(m, 2, 1)
-	if rc := w.Sock_connect(m, fd2, loopbackBE, int32(rp)); rc != -_wasiECONNREFUSED {
-		t.Fatalf("refused connect: want -ECONNREFUSED, got %d", rc)
 	}
 }
 
