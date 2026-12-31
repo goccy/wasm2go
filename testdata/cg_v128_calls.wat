@@ -48,4 +48,14 @@
     (if (local.get $call)
       (then (call $add (i64.const 10)))
       (else (call $add (i64x2.extract_lane 1 (local.get $v)))))
-    (i64.add (global.get $sum) (i64x2.extract_lane 0 (local.get $v)))))
+    (i64.add (global.get $sum) (i64x2.extract_lane 0 (local.get $v))))
+  ;; lane — a call through a table whose index is a lane of a vector that a
+  ;; loop changes.
+  (func (export "lane") (param $n i32) (result i64) (local $v v128)
+    (local.set $v (i32x4.splat (local.get $n)))
+    (loop $top
+      (local.set $v (i32x4.add (local.get $v) (v128.const i32x4 0 1 2 3)))
+      (br_if $top (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+    (i64x2.extract_lane 1
+      (call_indirect (type $swap) (v128.const i32x4 1 2 3 4) (i32.const 1)
+        (i32.and (i32x4.extract_lane 2 (local.get $v)) (i32.const 1))))))
