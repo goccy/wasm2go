@@ -1078,7 +1078,7 @@ type translator struct {
 	// largeConsts records, per emitted file, the unique large memory-
 	// offset constants used in load/store instructions. Storing them in
 	// a package-level `var _consts = [...]uintptr{...}` table ([...]uint64
-	// for a memory64 module, see emitLargeConstsDecl) moves the
+	// if need be, see emitLargeConstsDecl) moves the
 	// values out of the per-function literal pool (which the ARM64
 	// assembler can fail to reach inside very large transpiled
 	// functions). Each access then becomes
@@ -1454,8 +1454,9 @@ type constTable struct {
 // large constants. Values are emitted in ascending slot order so
 // the generated file is diff-stable. A memory64 module's table is
 // [N]uint64: its values are u64 addresses and offsets (a bounds check
-// compares them whole), which a 32-bit host's uintptr cannot hold; on a
-// 64-bit host the two have the same layout.
+// compares them whole), which a 32-bit host's uintptr cannot hold. So is one
+// with the sum of a constant address and an offset past 2^32. On a 64-bit
+// host the two have the same layout.
 func (t *translator) emitLargeConstsDecl(file int) ast.Decl {
 	tbl := t.largeConsts[file]
 	if tbl == nil {
@@ -1466,7 +1467,7 @@ func (t *translator) emitLargeConstsDecl(file int) ast.Decl {
 		values[i] = uintLit(v)
 	}
 	elt := "uintptr"
-	if t.mod.Memory64() {
+	if t.mod.Memory64() || slices.Max(tbl.values) > math.MaxUint32 {
 		elt = "uint64"
 	}
 	arrType := &ast.ArrayType{
@@ -3137,12 +3138,16 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 			}
 			chunkBody := &ast.BlockStmt{}
 			for _, s := range segs[start:end] {
+				off := ast.Expr(uintLit(s.memOff))
+				if s.memOff > math.MaxInt32 {
+					off = t.constsIndexExpr(s.memOff) // no constant index on a 32-bit host
+				}
 				chunkBody.List = append(chunkBody.List, &ast.ExprStmt{X: &ast.CallExpr{
 					Fun: newID("copy"),
 					Args: []ast.Expr{
 						&ast.SliceExpr{
 							X:   &ast.SelectorExpr{X: newID("m"), Sel: newID(t.fieldName("memory"))},
-							Low: uintLit(uint64(s.memOff)),
+							Low: off,
 						},
 						&ast.SliceExpr{
 							X:    blobIdent,

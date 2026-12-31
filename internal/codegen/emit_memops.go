@@ -325,8 +325,10 @@ func ssaConstBase(v *ssa.Value) *ssa.Value {
 
 // constsIndexExpr returns `_consts[<idx>]` for the given constant
 // value, registering it in the current file's table on first use.
-func (em *ssaEmitter) constsIndexExpr(value uint64) ast.Expr {
-	idx := em.t.useLargeConst(value)
+func (em *ssaEmitter) constsIndexExpr(value uint64) ast.Expr { return em.t.constsIndexExpr(value) }
+
+func (t *translator) constsIndexExpr(value uint64) ast.Expr {
+	idx := t.useLargeConst(value)
 	return &ast.IndexExpr{
 		X:     newID("_consts"),
 		Index: &ast.BasicLit{Kind: token.INT, Value: strconv.Itoa(idx)},
