@@ -1427,9 +1427,8 @@ const (
 	// of any other constant. gc can know a run-time address (it is 20000000
 	// where `p == 20000000` holds) and adds the offset to it, so that no
 	// bound of the offset is one of the sum. With small offsets only, few
-	// sums reach 24 bits, but those that do still fail: where
-	// `p == 16777000` holds, two f64 loads at p+4000 and p+4008 do not
-	// assemble.
+	// sums reach 24 bits; pass.HideKnownAddresses keeps those from gc that it
+	// finds.
 	largeConstThreshold uint64 = 4096
 )
 
@@ -3634,6 +3633,7 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32, fn wasm.Function) (*ast.B
 	}
 	pass.FuseF16CvtStores(ssaFn, t.mod.Memory64())
 	pass.HideMemAddends(ssaFn, int64(largeConstThreshold))
+	pass.HideKnownAddresses(ssaFn, t.mod.Memory64(), largeConstThreshold, constAddrThreshold)
 	pass.DCE(ssaFn)
 	ssa.Compact(ssaFn)
 	t.curOutlineFunc = funcIdx

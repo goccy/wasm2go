@@ -1072,6 +1072,8 @@ func (em *ssaEmitter) emitOp(v *ssa.Value, emit func(*ssa.Value) (ast.Expr, erro
 		return &ast.CallExpr{Fun: newID("int32"), Args: []ast.Expr{em.constsIndexExpr(uint64(uint32(v.AuxInt)))}}, nil
 	case ssa.OpConst64:
 		return goConstI64(v.AuxInt), nil
+	case ssa.OpHiddenConst64:
+		return &ast.CallExpr{Fun: newID("int64"), Args: []ast.Expr{em.constsIndexExpr(uint64(v.AuxInt))}}, nil
 	case ssa.OpTrunc64To32:
 		// wasm i32.wrap_i64 semantics: low 32 bits.
 		a, err := emit(v.Args[0])

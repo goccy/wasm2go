@@ -73,7 +73,9 @@ func TestNeighboursAtLargeOffsets(t *testing.T) {
 			bin := testfixture.WasmOf(t, "(module\n  (memory (export \"memory\") "+tc.memory+" 260)"+
 				funcs(tc.addr, "below", 0, 1<<24-span)+
 				funcs(tc.addr, "from", 0, 1<<24)+
-				funcs(tc.addr, "known", 16000000, 1000000)+")")
+				funcs(tc.addr, "known", 16000000, 1000000)+
+				funcs(tc.addr, "near", 16777000, 4000)+ // no large offset, but a large sum
+				funcs(tc.addr, "far", 16900000, 0)+")")
 			const src = `package main
 
 import (
@@ -87,12 +89,15 @@ func main() {
 	pkg.PutBelow(m, 0, 1, 2)
 	pkg.PutFrom(m, 0, 3, 4)
 	pkg.PutKnown(m, 16000000, 5, 1)
-	for _, v := range []float64{pkg.GetBelow(m, 0), pkg.GetFrom(m, 0), pkg.GetKnown(m, 16000000), pkg.GetKnown(m, 0)} {
+	pkg.PutNear(m, 16777000, 2, 3)
+	pkg.PutFar(m, 16900000, 1, 4)
+	for _, v := range []float64{pkg.GetBelow(m, 0), pkg.GetFrom(m, 0), pkg.GetKnown(m, 16000000), pkg.GetKnown(m, 0),
+		pkg.GetNear(m, 16777000), pkg.GetFar(m, 16900000), pkg.GetFar(m, 1)} {
 		fmt.Println(int64(v))
 	}
 }
 `
-			requireOfEachLayout(t, bin, src, "141414141414\n383838383838\n525252525252\n0")
+			requireOfEachLayout(t, bin, src, "141414141414\n383838383838\n525252525252\n0\n262626262626\n181818181818\n0")
 		})
 	}
 }
