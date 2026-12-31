@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/goccy/wasm2go/internal/testfixture"
+	"github.com/goccy/wasm2go/transpile"
 )
 
 // resetFlags creates a fresh flag.CommandLine so that the flags declared in
@@ -226,15 +227,34 @@ func TestTranslateToDirectory(t *testing.T) {
 	}
 }
 
-// Without its main file, the output has no companions either.
-func TestOutputToNameOfDirectory(t *testing.T) {
-	dir := t.TempDir()
-	cmd := buildAndRun(t, "-i", arithWasm(t), "-o", dir+string(filepath.Separator), "-import", "example.com/test/pkg")
-	if cmd.ProcessState.ExitCode() == 0 {
-		t.Error("no error for a directory as the output file")
-	}
-	if left, err := os.ReadDir(dir); err != nil || len(left) > 0 {
-		t.Errorf("the directory has %v, %v", left, err)
+// What cannot be written is an error, and an output has no companions without
+// its main file.
+func TestWriteOutputErrors(t *testing.T) {
+	res := transpile.Result{Files: map[string][]byte{"base/base.go": nil}}
+	for _, c := range []struct {
+		name        string
+		out, outDir string // in the directory of the test, which has a file "file"
+		multi       bool
+	}{
+		{name: "a directory as the main file", out: "/"},
+		{name: "a file as the directory", outDir: "/file"},
+		{name: "a file as the directory of several packages", outDir: "/file", multi: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "file"), nil, 0644); err != nil {
+				t.Fatal(err)
+			}
+			if c.out != "" {
+				c.out = dir + c.out
+			}
+			if err := writeOutput(c.out, dir+c.outDir, c.multi, nil, res); err == nil {
+				t.Error("no error")
+			}
+			if left, err := os.ReadDir(dir); err != nil || len(left) != 1 {
+				t.Errorf("the directory has %v, %v", left, err)
+			}
+		})
 	}
 }
 

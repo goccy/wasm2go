@@ -128,27 +128,33 @@ func main() {
 	if err != nil {
 		fail("translate: %v", err)
 	}
-	dir, main := *outDir, ""
+	if err := writeOutput(*out, *outDir, wantsMulti, code.Bytes(), res); err != nil {
+		fail("write output: %v", err)
+	}
+}
+
+// writeOutput writes the result of a translation: code, unless it is empty
+// because there are several packages (multi), and the files of res.
+func writeOutput(out, outDir string, multi bool, code []byte, res transpile.Result) error {
+	dir, main := outDir, ""
 	switch {
-	case wantsMulti: // res.Files has all the code
-	case *out != "":
-		dir, main = filepath.Dir(*out), *out
-	case dir != "":
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			fail("mkdir %s: %v", dir, err)
+	case multi:
+	case out != "":
+		dir, main = filepath.Dir(out), out
+	case outDir != "":
+		if err := os.MkdirAll(outDir, 0755); err != nil {
+			return err
 		}
 		// Not named after the package: Go gives some endings of a file's name
 		// a meaning (x_wasm.go, x_test.go).
-		main = filepath.Join(dir, "module.go")
+		main = filepath.Join(outDir, "module.go")
 	default:
-		if _, err := os.Stdout.Write(code.Bytes()); err != nil {
-			fail("write stdout: %v", err)
-		}
-		return
+		_, err := os.Stdout.Write(code)
+		return err
 	}
 	if main != "" {
-		if err := os.WriteFile(main, code.Bytes(), 0666); err != nil {
-			fail("write output: %v", err)
+		if err := os.WriteFile(main, code, 0666); err != nil {
+			return err
 		}
 	}
 	// The code of one package has companions, too: the pure fallback, the
@@ -157,13 +163,14 @@ func main() {
 		for name, data := range files {
 			p := filepath.Join(dir, name)
 			if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
-				fail("mkdir for %s: %v", p, err)
+				return err
 			}
 			if err := os.WriteFile(p, data, 0644); err != nil {
-				fail("write %s: %v", p, err)
+				return err
 			}
 		}
 	}
+	return nil
 }
 
 // parseEntryExports parses the -entry-exports flag into the
