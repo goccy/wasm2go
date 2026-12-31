@@ -1408,21 +1408,20 @@ func i64_mul_hi_s(a, b int64) int64 {
 // out-of-bounds trap shape (via runtime panic) that the spec demands.
 
 // memoryInit implements memory.init: copy n bytes from passive data segment
-// seg at src into memory at dst. Out-of-bounds on either side traps, as does
-// naming a dropped (or active) segment with n > 0. The bounds check consults
+// seg at src into memory at dst. Out-of-bounds on either side traps, also with
+// n == 0; a dropped (or active) segment has the length 0. The bounds check consults
 // memSize (not len(m.M)) so a shared memory's reserved-but-ungrown tail stays
 // out of reach, mirroring memoryFill/memoryCopy.
 //
 //go:noinline
 func memoryInit(m *Module, seg int, dst int32, src int32, n int32) {
 	data := m.dataSegs[seg]
-	if n == 0 {
-		return
-	}
-	if data == nil ||
-		uint64(uint32(src))+uint64(uint32(n)) > uint64(len(data)) ||
+	if uint64(uint32(src))+uint64(uint32(n)) > uint64(len(data)) ||
 		uint64(uint32(dst))+uint64(uint32(n)) > m.memSize.Load() {
 		wasm_trap_meminit_oob()
+	}
+	if n == 0 {
+		return
 	}
 	// Record where the data segments land. The END of that region is where BSS
 	// begins, and an embedding sharing an initialized memory image has to know
@@ -1433,7 +1432,7 @@ func memoryInit(m *Module, seg int, dst int32, src int32, n int32) {
 	if end := uint64(uint32(dst)) + uint64(uint32(n)); end > m.dataEnd {
 		m.dataEnd = end
 	}
-	d := m.memory[uint32(dst) : uint32(dst)+uint32(n)]
+	d := m.memory[uint32(dst):][:uint32(n)]
 	s := data[uint32(src) : uint32(src)+uint32(n)]
 	// Write only what differs. An embedding may hand New a linear memory that
 	// ALREADY holds this segment — a copy-on-write map of an image shared by
@@ -1482,14 +1481,14 @@ func fillZero(m *Module, b []byte) {
 }
 
 func memoryFill(m *Module, dst int32, val int32, n int32) {
-	if n == 0 {
-		return
-	}
 	end := uint64(uint32(dst)) + uint64(uint32(n))
 	if end > m.memSize.Load() {
 		wasm_trap_memfill_oob()
 	}
-	b := m.memory[uint32(dst):uint32(end)]
+	if n == 0 {
+		return
+	}
+	b := m.memory[uint32(dst):end]
 	v := byte(val)
 	// Run the rare non-zero fill at memmove speed by seeding one byte and
 	// doubling with copy() — O(log n) memmoves instead of n stores.
@@ -1504,15 +1503,12 @@ func memoryFill(m *Module, dst int32, val int32, n int32) {
 }
 
 func memoryCopy(m *Module, dst int32, src int32, n int32) {
-	if n == 0 {
-		return
-	}
 	srcEnd := uint64(uint32(src)) + uint64(uint32(n))
 	dstEnd := uint64(uint32(dst)) + uint64(uint32(n))
 	if size := m.memSize.Load(); srcEnd > size || dstEnd > size {
 		wasm_trap_memcopy_oob()
 	}
-	copy(m.memory[uint32(dst):uint32(dstEnd)], m.memory[uint32(src):uint32(srcEnd)])
+	copy(m.memory[uint32(dst):dstEnd], m.memory[uint32(src):srcEnd])
 }
 
 // ----- Threads-proposal atomics ---------------------------------------------
@@ -3885,12 +3881,12 @@ func memoryGrow64(m *Module, n int64) int64 {
 
 //go:noinline
 func memoryFill64(m *Module, dst int64, val int32, n int64) {
-	if n == 0 {
-		return
-	}
 	end := uint64(dst) + uint64(n)
 	if n < 0 || end < uint64(dst) || end > m.memSize.Load() {
 		wasm_trap_memfill_oob()
+	}
+	if n == 0 {
+		return
 	}
 	b := m.memory[uint64(dst):end]
 	v := byte(val)
@@ -3906,9 +3902,6 @@ func memoryFill64(m *Module, dst int64, val int32, n int64) {
 
 //go:noinline
 func memoryCopy64(m *Module, dst int64, src int64, n int64) {
-	if n == 0 {
-		return
-	}
 	srcEnd := uint64(src) + uint64(n)
 	dstEnd := uint64(dst) + uint64(n)
 	size := m.memSize.Load()
@@ -3921,14 +3914,13 @@ func memoryCopy64(m *Module, dst int64, src int64, n int64) {
 //go:noinline
 func memoryInit64(m *Module, seg int, dst int64, src int32, n int32) {
 	data := m.dataSegs[seg]
-	if n == 0 {
-		return
-	}
 	dstEnd := uint64(dst) + uint64(uint32(n))
-	if data == nil || n < 0 ||
-		uint64(uint32(src))+uint64(uint32(n)) > uint64(len(data)) ||
+	if uint64(uint32(src))+uint64(uint32(n)) > uint64(len(data)) ||
 		dstEnd < uint64(dst) || dstEnd > m.memSize.Load() {
 		wasm_trap_meminit_oob()
+	}
+	if n == 0 {
+		return
 	}
 	if dstEnd > m.dataEnd {
 		// Same bookkeeping as the 32-bit memoryInit: the end of the
