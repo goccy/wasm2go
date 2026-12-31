@@ -343,13 +343,10 @@ func funcTouchesMemory(f *ssa.Func) bool {
 // OpMemGrow is the grow itself. Everything else — loads, stores,
 // arithmetic, pure helpers (div/rot/float), memory.size, and the
 // memory.copy/fill builtins (which move bytes but never resize) —
-// cannot.
+// cannot. An atomic op lets this thread see that another one grew the
+// memory, which is a shared one then and does not move.
 func opCanGrowMemory(op ssa.Op) bool {
-	switch op {
-	case ssa.OpCallDirect, ssa.OpCallImport, ssa.OpCallIndirect, ssa.OpMemGrow:
-		return true
-	}
-	return false
+	return op.MayGrowMemory() && op != ssa.OpAtomicCall
 }
 
 // maybeMemBaseRefresh appends `mBase = m.M` to stmts when the just-
@@ -862,10 +859,7 @@ func phiTempName(phi *ssa.Value) string { return fmt.Sprintf("__phi%d", phi.ID) 
 // Bool values are produced only by comparison ops; if v is a comparison
 // we inline its operator on the operands.
 func (em *ssaEmitter) emitBoolCond(v *ssa.Value, emitExpr func(*ssa.Value) (ast.Expr, error)) (ast.Expr, error) {
-	switch v.Op {
-	case ssa.OpEq32, ssa.OpEq64, ssa.OpNe32, ssa.OpNe64,
-		ssa.OpLtS32, ssa.OpLtS64, ssa.OpLeS32, ssa.OpLeS64,
-		ssa.OpLtU32, ssa.OpLtU64, ssa.OpLeU32, ssa.OpLeU64:
+	if emit.ComparesInts(v.Op) {
 		lhs, err := emitExpr(v.Args[0])
 		if err != nil {
 			return nil, err
@@ -1271,7 +1265,8 @@ func (em *ssaEmitter) emitOp(v *ssa.Value, emit func(*ssa.Value) (ast.Expr, erro
 func (em *ssaEmitter) tupleVars(call *ssa.Value) []ast.Expr {
 	var ft wasm.FuncType
 	if call.Op == ssa.OpCallIndirect {
-		ft = em.t.mod.Types[call.AuxInt]
+		_, typeIdx := call.Indexes()
+		ft = em.t.mod.Types[typeIdx]
 	} else {
 		ft = em.t.mod.FuncTypeOf(uint32(call.AuxInt))
 	}
@@ -1605,13 +1600,11 @@ func (em *ssaEmitter) emitCallIndirect(v *ssa.Value, emit func(*ssa.Value) (ast.
 	if err != nil {
 		return nil, err
 	}
-	ft := em.t.Module().Types[v.AuxInt]
+	table, typeIdx := v.Indexes()
+	ft := em.t.Module().Types[typeIdx]
 	// Construct typed function type for the assertion.
 	fnType := em.t.funcSignatureUnnamed(ft, true)
-	// Default to table 0 — multi-table modules will need a future
-	// AuxInt extension carrying the table index.
-	tableField := em.t.fieldRef("t0")
-	indexed := &ast.IndexExpr{X: tableField, Index: tableIdx}
+	indexed := &ast.IndexExpr{X: em.t.tableRef(table), Index: tableIdx}
 	asserted := &ast.TypeAssertExpr{X: indexed, Type: fnType}
 	args := []ast.Expr{newID("m")}
 	for _, a := range v.Args[1:] {

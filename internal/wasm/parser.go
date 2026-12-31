@@ -677,6 +677,20 @@ func readConstExpr(m *Module, r byteReader) ([]byte, error) {
 				return nil, err
 			}
 			buf.Write(b[:])
+		case OpPrefixFD:
+			sub, err := readU32(r)
+			if err != nil {
+				return nil, err
+			}
+			if sub != 12 { // v128.const
+				return nil, fmt.Errorf("const expr: unsupported vector opcode %d", sub)
+			}
+			var b [16]byte
+			if _, err := io.ReadFull(r, b[:]); err != nil {
+				return nil, err
+			}
+			writeULEB(&buf, uint64(sub))
+			buf.Write(b[:])
 		case 0x23: // global.get
 			v, err := readU32(r)
 			if err != nil {

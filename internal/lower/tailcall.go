@@ -25,16 +25,17 @@ import (
 
 // TailCalls tells the recorded tail calls of a module from the graph of all of
 // them. Its nodes are the defined functions, by their positions, and after
-// them the types, each of which stands for a call through a table: such a call
-// leads to the type, and the type to the functions of the table that the call
+// them the calls through a table, each of which leads to the functions that it
 // may reach. The calls of a function to itself are left out.
 type TailCalls struct {
+	// Indirect has the calls through a table, in the order of their nodes.
+	Indirect []IndirectCall
 	// Cycle is, of each node, the number of the cycle it is in, or 0. A call
 	// between two nodes of one cycle is recorded.
 	Cycle []uint32
 	// Reached tells the functions that the loop making recorded calls may
-	// call: those of the cycles, and the others that a type in a cycle
-	// leads to.
+	// call: those of the cycles, and the others that a call through a table
+	// in a cycle leads to.
 	Reached []bool
 }
 
@@ -43,7 +44,8 @@ func TailCallsOf(mod *wasm.Module) TailCalls { return analyzeModuleForInline(mod
 
 func newTailCalls(mod *wasm.Module, fns map[uint32]*fnInlineInfo) TailCalls {
 	nFuncs := uint32(len(mod.Functions))
-	succs := make([][]uint32, len(mod.Functions)+len(mod.Types))
+	succs := make([][]uint32, nFuncs)
+	var indirect []IndirectCall
 	for i := range nFuncs {
 		self := mod.NumImportedFuncs + i
 		// An index that names nothing is left out.
@@ -52,18 +54,20 @@ func newTailCalls(mod *wasm.Module, fns map[uint32]*fnInlineInfo) TailCalls {
 				succs[i] = append(succs[i], fn-mod.NumImportedFuncs)
 			}
 		}
-		for _, typ := range fns[self].tailTypes {
-			if typ >= uint32(len(mod.Types)) {
+		for _, call := range fns[self].tailIndirect {
+			if call.Type >= uint32(len(mod.Types)) {
 				continue
 			}
-			node := nFuncs + typ
-			succs[i] = append(succs[i], node)
-			if succs[node] == nil {
-				succs[node] = tableFuncs(mod, mod.Types[typ])
+			at := slices.Index(indirect, call)
+			if at < 0 {
+				at = len(indirect)
+				indirect = append(indirect, call)
+				succs = append(succs, tableFuncs(mod, call))
 			}
+			succs[i] = append(succs[i], nFuncs+uint32(at))
 		}
 	}
-	t := TailCalls{Cycle: make([]uint32, len(succs)), Reached: make([]bool, nFuncs)}
+	t := TailCalls{Indirect: indirect, Cycle: make([]uint32, len(succs)), Reached: make([]bool, nFuncs)}
 	for i, nodes := range scc.Components(uint32(len(succs)), succs) {
 		if len(nodes) == 1 {
 			continue
@@ -82,11 +86,15 @@ func newTailCalls(mod *wasm.Module, fns map[uint32]*fnInlineInfo) TailCalls {
 	return t
 }
 
-// tableFuncs returns the defined functions of type ft that the element
-// segments hold, by their positions; not nil when there is none.
-func tableFuncs(mod *wasm.Module, ft wasm.FuncType) []uint32 {
-	out := []uint32{}
+// tableFuncs returns the defined functions that call may reach, by their
+// positions: those of its type that the element segments put into its table.
+func tableFuncs(mod *wasm.Module, call IndirectCall) []uint32 {
+	var out []uint32
+	ft := mod.Types[call.Type]
 	for _, seg := range mod.Elements {
+		if seg.TableIdx != call.Table {
+			continue
+		}
 		for _, fn := range seg.FuncIdxs {
 			if fn < mod.NumImportedFuncs || fn-mod.NumImportedFuncs >= uint32(len(mod.Functions)) {
 				continue
@@ -142,15 +150,17 @@ func (ls *lowerState) handleReturnCall(r *wasm.InstrReader) error {
 
 // handleReturnCallIndirect lowers `return_call_indirect <typeidx> <tableidx>`.
 func (ls *lowerState) handleReturnCallIndirect(r *wasm.InstrReader) error {
-	typeIdx, err := readCallIndirect(r)
+	call, err := readCallIndirect(r)
 	if err != nil {
 		return err
 	}
-	if node := uint32(len(ls.mod.Functions)) + typeIdx; ls.recordsTailCall(node) {
-		ft := ls.mod.Types[typeIdx]
-		return ls.recordTailCall(node, len(ft.Params)+1, ft.Results)
+	if i := slices.Index(ls.inlineInfo.tails.Indirect, call); i >= 0 {
+		if node := uint32(len(ls.mod.Functions) + i); ls.recordsTailCall(node) {
+			ft := ls.mod.Types[call.Type]
+			return ls.recordTailCall(node, len(ft.Params)+1, ft.Results)
+		}
 	}
-	if err := ls.callIndirect(typeIdx); err != nil {
+	if err := ls.callIndirect(call); err != nil {
 		return err
 	}
 	return ls.returnResults()

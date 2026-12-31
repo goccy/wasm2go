@@ -1,5 +1,7 @@
 package wasm
 
+import "fmt"
+
 // ValType is a wasm value type.
 type ValType byte
 
@@ -248,4 +250,16 @@ func (m *Module) FuncTypeOf(idx uint32) FuncType {
 		return m.Types[imp.TypeIdx]
 	}
 	return m.Types[m.Functions[idx-m.NumImportedFuncs].TypeIdx]
+}
+
+// UsableTable returns an error if code cannot use the table at the given table
+// index: if the module does not have it, or imports it.
+func (m *Module) UsableTable(idx uint32) error {
+	if idx < m.NumImportedTables {
+		return fmt.Errorf("table %d is imported, which is not supported", idx)
+	}
+	if idx-m.NumImportedTables >= uint32(len(m.Tables)) {
+		return fmt.Errorf("the module has no table %d", idx)
+	}
+	return nil
 }

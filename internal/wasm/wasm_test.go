@@ -2,6 +2,7 @@ package wasm_test
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"math"
 	"slices"
@@ -455,6 +456,17 @@ func TestFuncTypeOfLocalOnly(t *testing.T) {
 	}
 }
 
+func TestUsableTable(t *testing.T) {
+	m := &wasm.Module{NumImportedTables: 1, Tables: make([]wasm.TableType, 2)}
+	for idx, want := range []string{
+		"table 0 is imported, which is not supported", "<nil>", "<nil>", "the module has no table 3",
+	} {
+		if got := fmt.Sprint(m.UsableTable(uint32(idx))); got != want {
+			t.Errorf("table %d: got %s, want %s", idx, got, want)
+		}
+	}
+}
+
 // TestFuncTypeOfWithImports checks FuncTypeOf with imported functions.
 func TestFuncTypeOfWithImports(t *testing.T) {
 	m := mustParseFile(t, "hello.wasm")
@@ -657,7 +669,7 @@ func TestParseSectionOrder(t *testing.T) {
 
 // A constant expression is read as the one constant it gives.
 func TestParseFoldsConstExprs(t *testing.T) {
-	const i32, i64, f64 = 0x7f, 0x7e, 0x7c
+	const i32, i64, f64, v128 = 0x7f, 0x7e, 0x7c, 0x7b
 	parse := func(globals ...[]byte) (*wasm.Module, error) {
 		return parseBytes(buildModule(encodeSection(6, append([]byte{byte(len(globals))}, bytes.Join(globals, nil)...))))
 	}
@@ -670,6 +682,8 @@ func TestParseFoldsConstExprs(t *testing.T) {
 		slices.Concat([]byte{i64, 1}, big, []byte{0x42, 3, 0x7e, 0x42, 0x7f, 0x7c, 0x0b}), // (1<<62)*3 - 1
 		[]byte{f64, 0, 0x44, 1, 2, 3, 4, 5, 6, 7, 8, 0x0b},
 		[]byte{f64, 0, 0x23, 5, 0x0b},
+		[]byte{v128, 0, 0xfd, 12, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 0x0b},
+		[]byte{v128, 1, 0x23, 7, 0x0b},
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -681,8 +695,13 @@ func TestParseFoldsConstExprs(t *testing.T) {
 			t.Errorf("global %d is % x (%d, %v), want %d", i, code, got, err, want)
 		}
 	}
-	if got, want := m.Globals[6].Init, m.Globals[5].Init; !bytes.Equal(got, want) {
-		t.Errorf("the global that reads the f64 is % x, want % x", got, want)
+	for _, i := range []int{5, 7} {
+		if got, want := m.Globals[i+1].Init, m.Globals[i].Init; !bytes.Equal(got, want) {
+			t.Errorf("the global that reads global %d is % x, want % x", i, got, want)
+		}
+	}
+	if got, want := m.Globals[7].Init, []byte{0xfd, 12, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 0x0b}; !bytes.Equal(got, want) {
+		t.Errorf("the vector is % x, want % x", got, want)
 	}
 
 	offset := []byte{0x23, 0, 0x41, 5, 0x6a, 0x0b} // $0 + 5
@@ -707,6 +726,7 @@ func TestParseFoldsConstExprs(t *testing.T) {
 		"two values":                   {{i32, 0, 0x41, 1, 0x41, 2, 0x0b}},
 		"one operand":                  {{i32, 0, 0x41, 1, 0x6a, 0x0b}},
 		"operands of the other type":   {{i32, 0, 0x41, 1, 0x41, 2, 0x7c, 0x0b}},
+		"i32x4.splat":                  {{v128, 0, 0x41, 1, 0xfd, 17, 0x0b}},
 	} {
 		if _, err := parse(globals...); err == nil {
 			t.Errorf("a constant expression with %s is read", name)
