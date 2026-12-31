@@ -3058,11 +3058,10 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 			// A memory that a segment does not fit traps. One that the caller
 			// hands in can be larger than the declared minimum.
 			if mems := t.mod.MemorySpace(); len(mems) > 0 && maxEnd > mems[0].Limits.Min*65536 {
-				t.useHelper("wasm_trap_meminit_oob")
 				trapIfShort := func(size ast.Expr) ast.Stmt {
 					return &ast.IfStmt{
 						Cond: &ast.BinaryExpr{X: size, Op: token.LSS, Y: uintLit(maxEnd)},
-						Body: &ast.BlockStmt{List: []ast.Stmt{&ast.ExprStmt{X: &ast.CallExpr{Fun: t.helperRef("wasm_trap_meminit_oob")}}}},
+						Body: &ast.BlockStmt{List: []ast.Stmt{&ast.ExprStmt{X: &ast.CallExpr{Fun: t.helperRef("wasm_trap_memory_oob")}}}},
 					}
 				}
 				body.List = append(body.List, trapIfShort(&ast.CallExpr{Fun: &ast.SelectorExpr{X: t.fieldRef("memSize"), Sel: newID("Load")}}))

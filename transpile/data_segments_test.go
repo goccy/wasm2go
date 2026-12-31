@@ -115,7 +115,8 @@ func main() {
 	want := func(initial, one, two, mem string) string {
 		return fmt.Sprintf("%s\n%s\n%s\n%q\n%s\n%s", initial, one, two, mem, initial, two)
 	}
-	requireOfEachLayout(t, testfixture.WasmOf(t, `(module (memory 1) (data (i32.const 65535) "abc"))`),
+	// Without a function, a module is always translated into one package.
+	requireOfEachLayout(t, testfixture.WasmOf(t, `(module (memory 1) (data (i32.const 65535) "abc") (func (export "f")))`),
 		src, want(trap, trap, "<nil>", "\x00abc\x00"))
 	for name, tc := range map[string]struct{ module, want string }{
 		"fits":             {`(memory 1) (data (i32.const 65533) "abc")`, want("<nil>", "<nil>", "<nil>", "bc\x00\x00\x00")},
