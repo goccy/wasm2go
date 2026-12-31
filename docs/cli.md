@@ -49,7 +49,6 @@ runtime) is derived from the input.
 | `-f16-table` | Replace the reads of the module's f16->f32 lookup table (found from the module) with the conversion instruction. Only for a module whose table holds the IEEE conversion whenever it is read: the translator cannot know what memory holds at run time. |
 | `-fast-math` | Allow assembly splices that trade wasm bit-exactness for native-style rounding. |
 | `-asm-overrides` | Path of an [assembly-override](asm-overrides.md) manifest. |
-| `-direct-asm` | Comma-separated functions to emit through the direct assembly backend. |
 
 ## Imports
 

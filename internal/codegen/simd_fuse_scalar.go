@@ -105,10 +105,8 @@ func (fb *fusedTreeBuilder) snapshotChase() chaseSnap {
 
 func (fb *fusedTreeBuilder) restoreChase(s chaseSnap) {
 	fb.nodes = fb.nodes[:s.nodes]
-	fb.nodeVals = fb.nodeVals[:s.nodes]
 	fb.scalars = fb.scalars[:s.scalars]
 	fb.scalarOwner = fb.scalarOwner[:s.scalars]
-	fb.scalarSrc = fb.scalarSrc[:s.scalars]
 	fb.scalarDedup = s.scalarDedup
 	fb.chaseUses = s.chaseUses
 	fb.chaseCache = s.chaseCache
@@ -666,7 +664,6 @@ func (fb *fusedTreeBuilder) addScalarNode(op string, args []simdfuse.Arg) (int, 
 		}
 	}
 	fb.nodes = append(fb.nodes, simdfuse.Node{Op: op, Args: args})
-	fb.nodeVals = append(fb.nodeVals, nil) // synthesized scalar-chain node
 	fmt.Fprintf(&fb.key, "%s;", op)
 	return len(fb.nodes) - 1, true
 }
@@ -707,9 +704,6 @@ func (fb *fusedTreeBuilder) addChaseScalarArg(src ast.Expr, key string) (simdfus
 	fb.scalarDedup[key] = idx
 	fb.scalars = append(fb.scalars, src)
 	fb.scalarOwner = append(fb.scalarOwner, fb.curCand)
-	// Chased compound expression: no single-source SSA provenance —
-	// a window carrying it stays on per-op splices in direct-asm.
-	fb.scalarSrc = append(fb.scalarSrc, fusedParamSrc{})
 	fb.noteChaseRead(src)
 	return simdfuse.Arg{Kind: simdfuse.ArgScalar, Index: idx}, true
 }

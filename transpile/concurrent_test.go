@@ -22,7 +22,7 @@ func TestConcurrentTranslations(t *testing.T) {
 	var wg sync.WaitGroup
 	start := make(chan struct{})
 	for fixture, opts := range map[string]transpile.Options{
-		"arith":               {DirectAsmFuncs: []string{"fn0", "fn1", "fn2"}},
+		"arith":               {},
 		"cg_atomics_rmw":      {},
 		"cg_bulkmem":          {},
 		"cg_func_import_refs": {},

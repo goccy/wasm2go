@@ -1,8 +1,8 @@
-package asmgen
+package asmhost
 
 // Plan9AsmPathSafe reports whether an import path can be embedded in
-// a plan 9 asm symbol operand (via the U+00B7 / U+2215 spelling that
-// goAsmSymbol applies — see its doc comment for the lexer mechanics).
+// a plan 9 asm symbol operand (via the U+00B7 / U+2215 spelling, which
+// the asm lexer folds back to "." and "/").
 //
 // The asm lexer (src/cmd/asm/internal/lex/tokenizer.go: isIdentRune)
 // accepts letters, "_", U+00B7 and U+2215 as identifier runes, plus

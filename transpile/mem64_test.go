@@ -138,6 +138,61 @@ func TestMem64Semantics(t *testing.T) {
 	}
 }
 
+// TestMem64LoadsAndStores runs the loads and stores of every type and width
+// at i64 addresses. The bytes that they read, or leave, differ from each other.
+func TestMem64LoadsAndStores(t *testing.T) {
+	const src = `package main
+
+import (
+	"fmt"
+	"math"
+
+	"m64test/pkg"
+)
+
+func main() {
+	m := pkg.New()
+	const all = -0x7e7d7c7b7a797878 // 0x8182838485868788
+	pkg.SI64(m, 100, all)
+	fmt.Printf("%x %x %x %x %x\n", uint32(pkg.LI32(m, 100)), uint32(pkg.LI328s(m, 100)), uint32(pkg.LI328u(m, 100)),
+		uint32(pkg.LI3216s(m, 100)), uint32(pkg.LI3216u(m, 100)))
+	fmt.Printf("%x %x %x\n", uint64(pkg.LI64(m, 100)), uint64(pkg.LI648s(m, 100)), uint64(pkg.LI648u(m, 100)))
+	fmt.Printf("%x %x\n", uint64(pkg.LI6416s(m, 100)), uint64(pkg.LI6416u(m, 100)))
+	fmt.Printf("%x %x\n", uint64(pkg.LI6432s(m, 100)), uint64(pkg.LI6432u(m, 100)))
+	fmt.Printf("%x %x\n", math.Float32bits(pkg.LF32(m, 100)), math.Float64bits(pkg.LF64(m, 100)))
+	stored := func(v uint64) {
+		fmt.Printf("%x in %x\n", v, uint64(pkg.LI64(m, 100)))
+		pkg.SI64(m, 100, all)
+	}
+	stored(uint64(pkg.SI32(m, 100, 0x11121314)))
+	stored(uint64(pkg.SI32_8(m, 100, 0x1192)))
+	stored(uint64(pkg.SI32_16(m, 100, 0x119293)))
+	stored(uint64(pkg.SI64_8(m, 100, 0x1192)))
+	stored(uint64(pkg.SI64_16(m, 100, 0x119293)))
+	stored(uint64(pkg.SI64_32(m, 100, 0x1192939495)))
+	stored(uint64(math.Float32bits(pkg.SF32(m, 100, 1.5))))
+	stored(math.Float64bits(pkg.SF64(m, 100, -2.5)))
+	fmt.Println(pkg.LOffset(m, 0), pkg.SOffset(m, 300, 42), pkg.LConstbase(m))
+	fmt.Println(pkg.MemSize(m), pkg.MemGrow(m, 3), pkg.MemGrow(m, -1), pkg.MemSize(m))
+}
+`
+	requireOfEachLayout(t, testfixture.Wasm(t, "cg_mem64_memops"), src, `85868788 ffffff88 88 ffff8788 8788
+8182838485868788 ffffffffffffff88 88
+ffffffffffff8788 8788
+ffffffff85868788 85868788
+85868788 8182838485868788
+11121314 in 8182838411121314
+92 in 8182838485868792
+9293 in 8182838485869293
+92 in 8182838485868792
+9293 in 8182838485869293
+92939495 in 8182838492939495
+3fc00000 in 818283843fc00000
+c004000000000000 in c004000000000000
+202050057 42 269422093
+2 2 -1 5`)
+}
+
 // TestMem64BeyondFourGiB proves the point of memory64: grow the linear
 // memory past wasm32's 4 GiB ceiling and read/write above it. The test
 // allocates ~4.1 GiB, so it is skipped in -short runs (CI included

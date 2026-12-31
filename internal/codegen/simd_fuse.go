@@ -25,7 +25,6 @@ import (
 	"sync/atomic"
 
 	"github.com/goccy/wasm2go/internal/simdfuse"
-	"github.com/goccy/wasm2go/internal/ssa"
 )
 
 // Fused-signature caps. The whole signature must ride integer
@@ -238,21 +237,6 @@ func (t *translator) internFusedTree(key string, tree *simdfuse.Tree) (*simdfuse
 	return tree, true
 }
 
-// fusedParamSrc records where one fused-signature parameter came
-// from, so direct-asm retention can rebuild the fused call's
-// arguments from the retained SSA. Exactly one of the kinds holds:
-// a compile-time constant (staged as an immediate), or a member
-// value's argument (val's Args[argIdx]). The zero value marks a
-// parameter with no single-source provenance (chased or synthetic
-// expressions) — a window carrying one is not retainable for the
-// fused direct-asm path and keeps per-op splices.
-type fusedParamSrc struct {
-	isConst  bool
-	constVal int64
-	val      *ssa.Value
-	argIdx   int
-}
-
 // fusedTreeBuilder accumulates one call tree during tryFuse. The walk
 // is a PURE analysis: it mutates nothing and emits nothing, recording
 // the AST expressions that become scalar and pair parameters so the
@@ -265,12 +249,6 @@ type fusedTreeBuilder struct {
 	scalars []ast.Expr // scalar parameter source expressions, in order
 	floats  []ast.Expr // float32 parameter source expressions, in order
 	pairs   []ast.Expr // pair parameter source expressions, in order
-	// scalarSrc/floatSrc/pairSrc parallel the three parameter arrays
-	// with SSA provenance for direct-asm window retention (see
-	// fusedParamSrc). Kept in lockstep by the append sites.
-	scalarSrc []fusedParamSrc
-	floatSrc  []fusedParamSrc
-	pairSrc   []fusedParamSrc
 	// constPairs records pair parameters whose source expression is a
 	// compile-time v128 constant (value folded into the shape key;
 	// copied to Tree.ConstPairs for splicer specialization).
@@ -287,12 +265,6 @@ type fusedTreeBuilder struct {
 	// The intern-time signature check still enforces the hard bound
 	// on the FINAL shape.
 	capRelax bool
-	// nodeVals parallels nodes with the member SSA value each node was
-	// built from (nil for synthesized scalar-chain nodes). Remapped by
-	// scheduleNodes and rolled back by restoreChase in lockstep, it
-	// lets direct-asm window retention name a window's member and root
-	// values in the retained SSA.
-	nodeVals []*ssa.Value
 	key      strings.Builder
 	// varNode maps window-internal variable names to the node index
 	// holding their value, so a multi-root window's later statements
@@ -347,103 +319,6 @@ type fusedTreeBuilder struct {
 	scalarOwner []int
 	pairOwner   []int
 	curCand     int
-}
-
-// recordFusedWindow reports one committed fused window to direct-asm
-// retention. Strict v1 contract: every fused-signature parameter must
-// have provenance and every root must map to a member SSA value —
-// otherwise the window is simply not recorded and the direct body
-// keeps per-op splices (correct, just unfused).
-func (sc *simdScalarizer) recordFusedWindow(tree *simdfuse.Tree, fb *fusedTreeBuilder) {
-	t := sc.em.t
-	if t == nil || sc.em.curFn == nil || len(t.directAsmSSA) == 0 {
-		return
-	}
-	fnName := sc.em.curFn.Name
-	if _, ok := t.directAsmSSA[fnName]; !ok {
-		return
-	}
-	conv := func(srcs []fusedParamSrc) ([]DirectAsmParamSrc, bool) {
-		out := make([]DirectAsmParamSrc, len(srcs))
-		for i, s := range srcs {
-			if !s.isConst && s.val == nil {
-				return nil, false
-			}
-			out[i] = DirectAsmParamSrc{IsConst: s.isConst, Const: s.constVal, Val: s.val, ArgIdx: s.argIdx}
-		}
-		return out, true
-	}
-	reject := func(why string) {
-		if t.opts.FuseDebug {
-			fmt.Fprintf(os.Stderr, "wasm2go: fuse window %s in %s: not retained for direct-asm: %s\n", tree.Name, fnName, why)
-		}
-	}
-	scalarSrc, ok := conv(fb.scalarSrc)
-	if !ok {
-		reject("scalar parameter without provenance")
-		return
-	}
-	floatSrc, ok := conv(fb.floatSrc)
-	if !ok {
-		reject("float parameter without provenance")
-		return
-	}
-	pairSrc, ok := conv(fb.pairSrc)
-	if !ok {
-		reject("pair parameter without provenance")
-		return
-	}
-	roots := make([]*ssa.Value, 0, len(tree.RootList()))
-	for _, r := range tree.RootList() {
-		if r < 0 || r >= len(fb.nodeVals) || fb.nodeVals[r] == nil {
-			reject("root without a member value")
-			return
-		}
-		roots = append(roots, fb.nodeVals[r])
-	}
-	var members []*ssa.Value
-	for _, v := range fb.nodeVals {
-		if v != nil {
-			members = append(members, v)
-		}
-	}
-	if len(members) == 0 {
-		return
-	}
-	t.addDirectAsmWindow(fnName, DirectAsmWindow{
-		Tree: tree, Members: members, Roots: roots,
-		ScalarSrc: scalarSrc, FloatSrc: floatSrc, PairSrc: pairSrc,
-	})
-}
-
-// paramSrcFor derives one member-call argument's provenance under the
-// v1 strict rules: a resolvable constant stages as an immediate; a
-// memory op's position 0 is the member value's Args[0]; pure-op
-// positions map 1:1 only when the emitted argument count equals the
-// SSA argument count (memarg/rng/lane literals interleave otherwise).
-// Everything else has no provenance and the window keeps per-op
-// splices in direct-asm bodies.
-func (fb *fusedTreeBuilder) paramSrcFor(m simdCallMark, isMem bool, i, nArgs int, a ast.Expr) fusedParamSrc {
-	if fb.addr64 {
-		if c, ok := fb.addrConstValue(a); ok {
-			return fusedParamSrc{isConst: true, constVal: int64(c)}
-		}
-	} else if c, ok := fb.constValueOf(a); ok {
-		return fusedParamSrc{isConst: true, constVal: int64(c)}
-	}
-	if m.val == nil || i < 0 {
-		return fusedParamSrc{}
-	}
-	if isMem {
-		if i == 0 && len(m.val.Args) > 0 {
-			return fusedParamSrc{val: m.val, argIdx: 0}
-		}
-		return fusedParamSrc{}
-	}
-	if nArgs == len(m.val.Args) && i < len(m.val.Args) {
-		return fusedParamSrc{val: m.val, argIdx: i}
-	}
-	return fusedParamSrc{}
 }
 
 // intRegsUsed is the fused signature's integer-register footprint.
@@ -821,11 +696,6 @@ func (fb *fusedTreeBuilder) scheduleNodes(roots []int) []int {
 		newNodes[newIdx] = simdfuse.Node{Op: nd.Op, Args: args}
 	}
 	fb.nodes = newNodes
-	newVals := make([]*ssa.Value, n)
-	for newIdx, oldIdx := range scheduled {
-		newVals[newIdx] = fb.nodeVals[oldIdx]
-	}
-	fb.nodeVals = newVals
 	newRoots := make([]int, len(roots))
 	for i, r := range roots {
 		newRoots[i] = remap[r]
@@ -1074,7 +944,6 @@ func (fb *fusedTreeBuilder) walk(call *ast.CallExpr) (int, bool) {
 			nodeArgs = append(nodeArgs, simdfuse.Arg{Kind: simdfuse.ArgFloat, Index: len(fb.floats)})
 			fmt.Fprintf(&fb.key, "f%d,", len(fb.floats))
 			fb.floats = append(fb.floats, a)
-			fb.floatSrc = append(fb.floatSrc, fb.paramSrcFor(m, isMem, i, len(args), a))
 			fb.noteRead(a)
 			continue
 		}
@@ -1145,7 +1014,6 @@ func (fb *fusedTreeBuilder) walk(call *ast.CallExpr) (int, bool) {
 			}
 			fb.pairs = append(fb.pairs, a)
 			fb.pairOwner = append(fb.pairOwner, fb.curCand)
-			fb.pairSrc = append(fb.pairSrc, fb.paramSrcFor(m, isMem, i, len(args), a))
 			fb.noteRead(a)
 			continue
 		}
@@ -1292,9 +1160,6 @@ func (fb *fusedTreeBuilder) walk(call *ast.CallExpr) (int, bool) {
 						fb.scalarDedup[baseID.Name] = idx
 						fb.scalars = append(fb.scalars, base)
 						fb.scalarOwner = append(fb.scalarOwner, fb.curCand)
-						// Named-local sum base: no single-source SSA
-						// provenance under the v1 rules.
-						fb.scalarSrc = append(fb.scalarSrc, fusedParamSrc{})
 					}
 					nodeArgs = append(nodeArgs, simdfuse.Arg{Kind: simdfuse.ArgSum, Index: idx, Const: c})
 					fmt.Fprintf(&fb.key, "m%d+%d,", idx, c)
@@ -1396,7 +1261,6 @@ func (fb *fusedTreeBuilder) walk(call *ast.CallExpr) (int, bool) {
 		}
 		fb.scalars = append(fb.scalars, a)
 		fb.scalarOwner = append(fb.scalarOwner, fb.curCand)
-		fb.scalarSrc = append(fb.scalarSrc, fb.paramSrcFor(m, isMem, i, len(args), a))
 		fb.noteRead(a)
 	}
 	op := strings.TrimPrefix(lookupName, "simd_")
@@ -1408,7 +1272,6 @@ func (fb *fusedTreeBuilder) walk(call *ast.CallExpr) (int, bool) {
 		}
 	}
 	fb.nodes = append(fb.nodes, simdfuse.Node{Op: op, Args: nodeArgs})
-	fb.nodeVals = append(fb.nodeVals, m.val)
 	fmt.Fprintf(&fb.key, "%s;", op)
 	return len(fb.nodes) - 1, true
 }
@@ -1606,7 +1469,6 @@ func (sc *simdScalarizer) tryFuse(call *ast.CallExpr, prelude *[]ast.Stmt) (*ast
 			sc.em.useHelper("simd_v128_load")
 		}
 	}
-	sc.recordFusedWindow(tree, fb)
 	// Materialize the parameter expressions only now that the fuse is
 	// committed: rewriteExpr/pairExprs mutate the AST and emit hoists.
 	// Evaluation order of the fused call's arguments matches the walk
@@ -2028,7 +1890,6 @@ func (sc *simdScalarizer) tryFuseWindowEx(list []ast.Stmt, start int, prelude *[
 				sc.em.useHelper("simd_v128_load")
 			}
 		}
-		sc.recordFusedWindow(tree, fb)
 		for _, n := range fb.nodes {
 			if n.Class() != simdfuse.ClassV128 || simdfuse.IsStore(n.Op) {
 				helper := "simd_" + n.Op
