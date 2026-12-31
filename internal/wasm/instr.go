@@ -86,6 +86,26 @@ func (r *InstrReader) ReadS33() (int64, error) {
 	return r.ReadSN(33)
 }
 
+// ReadBlockType consumes a block type: -0x40 for none, the index of a function
+// type, or a value type, of a typed reference only the kind.
+func (r *InstrReader) ReadBlockType() (int64, error) {
+	t, err := r.ReadS33()
+	if err == nil && t < 0 && ValType(t&0x7f).IsTypedRef() {
+		_, err = r.ReadS33() // the heap type
+	}
+	return t, err
+}
+
+// ReadValType consumes a value type, and returns of a typed reference only the
+// kind.
+func (r *InstrReader) ReadValType() (ValType, error) {
+	b, err := r.ReadByte()
+	if err == nil && ValType(b).IsTypedRef() {
+		_, err = r.ReadS33() // the heap type
+	}
+	return ValType(b), err
+}
+
 // ReadS64 consumes a signed LEB128 with up to 64 significant bits.
 func (r *InstrReader) ReadS64() (int64, error) {
 	return r.ReadSN(64)
@@ -291,11 +311,11 @@ func (r *InstrReader) SkipImmediates(op byte) error {
 		case 0, 1, 2, 3, 4, 5, 6, 7:
 			// saturating-trunc family: no immediates.
 			return nil
-		case 8: // memory.init: dataIdx + reserved 0x00
+		case 8: // memory.init: dataIdx + memIdx
 			if _, err := r.ReadU32(); err != nil {
 				return err
 			}
-			if _, err := r.ReadByte(); err != nil {
+			if _, err := r.ReadU32(); err != nil {
 				return err
 			}
 			return nil
@@ -304,16 +324,16 @@ func (r *InstrReader) SkipImmediates(op byte) error {
 				return err
 			}
 			return nil
-		case 10: // memory.copy: two reserved 0x00 bytes
-			if _, err := r.ReadByte(); err != nil {
+		case 10: // memory.copy: dst memIdx + src memIdx
+			if _, err := r.ReadU32(); err != nil {
 				return err
 			}
-			if _, err := r.ReadByte(); err != nil {
+			if _, err := r.ReadU32(); err != nil {
 				return err
 			}
 			return nil
-		case 11: // memory.fill: one reserved 0x00 byte
-			if _, err := r.ReadByte(); err != nil {
+		case 11: // memory.fill: memIdx
+			if _, err := r.ReadU32(); err != nil {
 				return err
 			}
 			return nil
@@ -392,13 +412,13 @@ func (r *InstrReader) SkipImmediates(op byte) error {
 		}
 		return nil
 	case OpBlock, OpLoop, OpIf, OpTry:
-		// blocktype: s33 (try opens a handler region with a blocktype)
-		if _, err := r.ReadS33(); err != nil {
+		// blocktype (try opens a handler region with a blocktype)
+		if _, err := r.ReadBlockType(); err != nil {
 			return err
 		}
 		return nil
 	case OpTryTable:
-		if _, err := r.ReadS33(); err != nil { // the block type
+		if _, err := r.ReadBlockType(); err != nil {
 			return err
 		}
 		_, err := r.ReadCatches()
@@ -406,19 +426,19 @@ func (r *InstrReader) SkipImmediates(op byte) error {
 	case OpElse, OpEnd, OpReturn, OpUnreachable, OpNop, OpDrop, OpSelect, OpCatchAll, OpThrowRef, OpRefIsNull:
 		return nil
 	case OpSelectT:
-		// vec(valtype) — n + n bytes
+		// vec(valtype)
 		n, err := r.ReadU32()
 		if err != nil {
 			return err
 		}
 		for i := uint32(0); i < n; i++ {
-			if _, err := r.ReadByte(); err != nil {
+			if _, err := r.ReadValType(); err != nil {
 				return err
 			}
 		}
 		return nil
 	case OpMemSize, OpMemGrow:
-		if _, err := r.ReadByte(); err != nil {
+		if _, err := r.ReadU32(); err != nil {
 			return err
 		}
 		return nil
@@ -443,9 +463,7 @@ func (r *InstrReader) SkipImmediates(op byte) error {
 		}
 		return nil
 	}
-	// Loads and stores. The MemSize/MemGrow cases above handle 0x3f/0x40
-	// explicitly with the single reserved byte; the switch returns
-	// before we reach here for those opcodes.
+	// Loads and stores.
 	if op >= 0x28 && op <= 0x3e {
 		_, _, err := r.ReadMemArg()
 		return err

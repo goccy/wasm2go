@@ -32,3 +32,46 @@ func main() {
 `
 	requireOfEachLayout(t, bin, src, "21")
 }
+
+// The index of a memory can have more bytes than it needs, and a type with a
+// heap type can stand wherever a type can: the instruction ends after them.
+func TestLongImmediates(t *testing.T) {
+	section := func(id byte, contents string) string {
+		return string([]byte{id, byte(len(contents))}) + contents
+	}
+	body := "\x00" +
+		"\x41\x00\x41\x07\x41\x04\xfc\x0b\x80\x00" + // (memory.fill 0 (i32.const 0) (i32.const 7) (i32.const 4))
+		"\x41\x04\x41\x00\x41\x04\xfc\x0a\x80\x00\x80\x80\x00" + // (memory.copy 0 0 (i32.const 4) (i32.const 0) (i32.const 4))
+		"\x41\x08\x41\x00\x41\x01\xfc\x08\x00\x80\x00" + // (memory.init 0 0 (i32.const 8) (i32.const 0) (i32.const 1))
+		"\x20\x00\x40\x80\x00" + // (memory.grow 0 (local.get 0))
+		"\x3f\x80\x00\x6a" + // (memory.size 0)
+		"\x41\x00\x28\x02\x05\x6a" + // (i32.load offset=5 (i32.const 0))
+		"\xd0\x02\xd2\x00\x20\x00\x1c\x01\x63\x02\xd1\x6a" + // (ref.is_null (select (result (ref null 2)) (ref.null 2) (ref.func 0) (local.get 0)))
+		"\x0f" + // (return), and what is never reached
+		"\x02\x63\x02\xd0\x02\x0b\x1a" + // (drop (block (result (ref null 2)) (ref.null 2)))
+		"\x1f\x63\x02\x00\xd0\x02\x0b\x1a" + // (drop (try_table (result (ref null 2)) (ref.null 2)))
+		"\xd0\x02\xd0\x02\x41\x00\x1c\x01\x63\x02\x1a" + // (drop (select (result (ref null 2)) (ref.null 2) (ref.null 2) (i32.const 0)))
+		"\x00\x0b"
+	bin := []byte("\x00asm\x01\x00\x00\x00" +
+		// The index 2 is the opcode of a block.
+		section(1, "\x03\x60\x00\x00\x60\x00\x00\x60\x01\x7f\x01\x7f") + // (type (func)) (type (func)) (type (func (param i32) (result i32)))
+		section(3, "\x01\x02") +
+		section(5, "\x01\x00\x01") + // (memory 1)
+		section(7, "\x01\x01f\x00\x00") +
+		section(12, "\x01") +
+		section(10, section(1, body)) + // one body
+		section(11, "\x01\x01\x01a")) // (data "a")
+	const src = `package main
+
+import (
+	"fmt"
+
+	"m64test/pkg"
+)
+
+func main() {
+	fmt.Printf("%#x", pkg.F(pkg.New(), 1))
+}
+`
+	requireOfEachLayout(t, bin, src, "0x6107070b")
+}

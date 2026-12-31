@@ -260,7 +260,7 @@ func (v *bodyValidator) elemAt(idx uint32) ValType {
 
 // memory reads the index of the memory that an instruction uses.
 func (v *bodyValidator) memory() {
-	if idx := v.byte(); idx != 0 {
+	if idx := v.u32(); idx != 0 {
 		v.failf("the module has no memory %d", idx)
 	}
 	v.needMemory()
