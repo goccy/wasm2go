@@ -2,6 +2,7 @@ package transpile_test
 
 import (
 	"bytes"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -261,6 +262,175 @@ func main() {
 `, c.opts)
 			if got := runMem64(t, dir); got != "100000 true" {
 				t.Fatalf("got %q, want \"100000 true\"", got)
+			}
+		})
+	}
+}
+
+// stopThreadsMain stops cg_step_budget_threads while two of its threads run,
+// one in a loop and one in a wait. The program ends once they have ended.
+const stopThreadsMain = `package main
+
+import (
+	"errors"
+	"fmt"
+	"runtime"
+	"time"
+
+	"m64test/pkg"
+	"m64test/pkg/base"
+)
+
+type host struct{ running chan bool }
+
+func (h host) Running(*base.Module) { h.running <- true }
+
+// end runs f and returns the error of the package it panics with.
+func end(f func()) (end string) {
+	defer func() {
+		err, _ := recover().(error)
+		end = fmt.Sprint(errors.Is(err, base.ErrInterrupted), errors.Is(err, base.ErrStepLimit))
+	}()
+	f()
+	return ""
+}
+
+func waitForThreads() {
+	for runtime.NumGoroutine() > 1 {
+		runtime.Gosched()
+	}
+}
+
+func main() {
+	time.AfterFunc(time.Minute, func() { panic("a thread that should have ended runs") })
+	interrupt := (*base.Module).Interrupt
+	for _, c := range []struct {
+		name          string
+		before        func(m *base.Module)
+		call          func(m *base.Module)
+		threads       int
+		whileTheseRun func(m *base.Module)
+	}{
+		{"loop, interrupted:", nil, func(m *base.Module) { pkg.Spin(m) }, 2, interrupt},
+		{"loop, interrupted after the end of the waits:", nil, func(m *base.Module) { pkg.Spin(m) }, 2, func(m *base.Module) {
+			base.EndAgents(m, base.ErrStepLimit)
+			m.Interrupt()
+		}},
+		{"wait, interrupted:", nil, func(m *base.Module) { pkg.Join(m) }, 2, interrupt},
+		{"wait, interrupted before the first thread:", interrupt, func(m *base.Module) { pkg.Early(m) }, 1, nil},
+		{"wait, limited:", func(m *base.Module) { m.SetStepLimit(1 << 20) }, func(m *base.Module) { pkg.Join(m) }, 2, nil},
+	} {
+		h := host{make(chan bool)}
+		m := pkg.New(h)
+		if c.before != nil {
+			c.before(m)
+		}
+		ended := make(chan string)
+		go func() { ended <- end(func() { c.call(m) }) }()
+		for range c.threads {
+			<-h.running
+		}
+		if c.whileTheseRun != nil {
+			c.whileTheseRun(m)
+		}
+		fmt.Println(c.name, <-ended)
+		waitForThreads()
+		m.SetStepLimit(0)
+		fmt.Println("later calls:", end(func() { pkg.Pause(m) }), end(func() { pkg.Count(m, 1<<20) }))
+	}
+
+	// Nothing is over for an instance without a thread, also if it had some.
+	for threads := range 2 {
+		h := host{make(chan bool)}
+		m := pkg.New(h)
+		for range threads {
+			pkg.Short(m)
+			<-h.running
+		}
+		waitForThreads()
+		m.Interrupt()
+		fmt.Println("alone:", end(func() { pkg.Alone(m) }))
+		pkg.Pause(m)
+		fmt.Println(pkg.Count(m, 1<<20))
+	}
+}
+`
+
+const stopThreadsWant = `loop, interrupted: true false
+later calls: true false true false
+loop, interrupted after the end of the waits: true false
+later calls: false true true false
+wait, interrupted: true false
+later calls: true false true false
+wait, interrupted before the first thread: true false
+later calls: true false true false
+wait, limited: false true
+later calls: false true false true
+alone: true false
+1048576
+alone: true false
+1048576`
+
+// An Interrupt and the step limit end an instance that has threads with all of
+// them, also those that wait, and not the process.
+func TestStepBudgetStopsEveryThread(t *testing.T) {
+	bin := testfixture.Wasm(t, "cg_step_budget_threads.wasm")
+	for _, pure := range []bool{true, false} {
+		for _, l := range layouts {
+			t.Run(fmt.Sprintf("%s, pure %v", l.name, pure), func(t *testing.T) {
+				src := stopThreadsMain
+				if l.module == "pkg" { // the exports are methods
+					src = strings.NewReplacer("\t\"m64test/pkg/base\"\n", "", "base.", "pkg.", "pkg.New", "pkg.New", "pkg.", "(*pkg.Module).").Replace(src)
+				}
+				dir := buildWithPackageBytes(l.packageBytes, func() string {
+					return buildMem64Bin(t, bin, src, transpile.Options{PureOnly: pure, StepBudget: true})
+				})
+				t.Parallel()
+				if got := runMem64(t, dir); got != stopThreadsWant {
+					t.Errorf("got:\n%s\nwant:\n%s", got, stopThreadsWant)
+				}
+			})
+		}
+	}
+}
+
+// An instance of a module that cannot start the threads it asks for, or never
+// does, takes calls again after an Interrupt.
+func TestStepBudgetWithoutThreadStart(t *testing.T) {
+	const count = `(func (export "count") (param i32) (result i32) (local i32)
+		(loop $l
+		  (local.set 1 (i32.add (local.get 1) (i32.const 1)))
+		  (br_if $l (i32.lt_u (local.get 1) (local.get 0))))
+		(local.get 1))`
+	for name, wat := range map[string]string{
+		"without a memory": `(module (import "wasi" "thread-spawn" (func (param i32) (result i32)))
+			(func (export "start") (result i32) (i32.const -1))` + count + `)`,
+		"without wasi_thread_start": `(module (import "wasi" "thread-spawn" (func $spawn (param i32) (result i32)))
+			(memory 1 1 shared) (func (export "start") (result i32) (call $spawn (i32.const 0)))` + count + `)`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dir := buildMem64Bin(t, testfixture.WasmOf(t, wat), `package main
+
+import (
+	"fmt"
+
+	"m64test/pkg"
+)
+
+func main() {
+	m := pkg.New()
+	fmt.Println(m.Start())
+	m.Interrupt()
+	func() {
+		defer func() { fmt.Println(recover()) }()
+		m.Count(1)
+	}()
+	fmt.Println(m.Count(1 << 20))
+}
+`, transpile.Options{PureOnly: true, StepBudget: true})
+			if got, want := runMem64(t, dir), "-1\nwasm: interrupted\n1048576"; got != want {
+				t.Errorf("got:\n%s\nwant:\n%s", got, want)
 			}
 		})
 	}
