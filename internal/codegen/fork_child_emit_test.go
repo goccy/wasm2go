@@ -53,9 +53,16 @@ import (
 	rt "gentest/pkg%[1]s"
 )
 
-type env struct{}
+type env struct{ variable, constant int32 }
 
-func (env) Base(*rt.Module) int32 { return 4 }
+func (*env) Base(*rt.Module) int32        { return 4 }
+func (e *env) Variable(*rt.Module) *int32 { return &e.variable }
+
+// Constant returns another number each time.
+func (e *env) Constant(*rt.Module) int32 {
+	e.constant++
+	return e.constant
+}
 
 func trapped(f func()) (trap bool) {
 	defer func() { trap = recover() != nil }()
@@ -64,28 +71,30 @@ func trapped(f func()) (trap bool) {
 }
 
 func main() {
-	m := gen.NewWithWASI(rt.NewWASI(rt.WASIConfig{Args: []string{"p"}}), env{})
+	e := &env{}
+	m := gen.NewWithWASI(rt.NewWASI(rt.WASIConfig{Args: []string{"p"}}), e)
 	%[2]s
 	%[3]s
 	%[4]s
 	rt.SetRef(m, "r")
 	c, status := rt.RunFork(m, rt.NewWASI(rt.WASIConfig{Args: []string{"c", "d"}}))
-	fmt.Println(status, %[5]s, %[6]s, %[7]s, %[8]s, %[9]s, %[9]s, %[9]s, trapped(func() { %[10]s }), rt.DataEnd(c), rt.Ref(c), rt.HasFork(c))
+	fmt.Println(status, %[5]s, %[6]s, %[7]s, %[8]s, %[9]s, %[9]s, %[9]s, trapped(func() { %[10]s }), rt.DataEnd(c), rt.Ref(c), rt.HasFork(c), e.variable)
 }
 `
 
 // A module with the fork child export carries what a fork runs: the child
 // instance is built from a copy of the parent's memory, with the parent's
-// globals (a reference-typed one too), memory ceiling, dropped data segments
-// and data end, the wasi import it is given and the parent's other imports,
-// and runs the export, in the single- and the multi-package output. The
-// export is a DCE root even when EntryExports does not name it.
+// globals (a reference-typed one and imported ones too), memory ceiling,
+// dropped data segments and data end, the wasi import it is given and the
+// parent's other imports, and runs the export, in the single- and the
+// multi-package output. The export is a DCE root even when EntryExports does
+// not name it.
 func TestForkChildExport(t *testing.T) {
-	// argc 2, cell 3, g 6 and base 4 in the child; the child's changes stay
-	// in the child; the child grows to the parent's maximum of 3 pages, its
-	// segment 0 is dropped, its data ends where the parent's does and its
-	// $r is the parent's.
-	const want = "4632 3 6 -1 9 1 2 -1 true 40004 r true\n"
+	// argc 2, cell 3, g 6, base 4, variable 5 and the parent's constant 1 in
+	// the child; the child's changes stay in the child; the child grows to the
+	// parent's maximum of 3 pages, its segment 0 is dropped, its data ends
+	// where the parent's does and its $r is the parent's.
+	const want = "1164632 3 6 -1 9 1 2 -1 true 40004 r true 5\n"
 	opts := codegen.Options{Package: "pkg", OutputImportPath: "gentest/pkg"}
 	entry := opts
 	entry.EntryExports = []string{"set", "cell", "g", "grow", "drop", "init0", "init1"}
@@ -98,7 +107,7 @@ func TestForkChildExport(t *testing.T) {
 			}
 			aux := map[string][]byte{
 				"fork_aux.go":     fmt.Appendf(nil, forkAux, "pkg", "memSize", "memory", "forkModule", "forkChild", "dataEnd"),
-				"fork_ref_aux.go": fmt.Appendf(nil, forkRefAux, "pkg", "g1"),
+				"fork_ref_aux.go": fmt.Appendf(nil, forkRefAux, "pkg", "g4"),
 			}
 			for k, v := range res.AuxFiles {
 				aux[k] = v
@@ -113,7 +122,7 @@ func TestForkChildExport(t *testing.T) {
 		res := translateMulti(t, readFixture(t, "cg_wasi_fork_child.wasm"), 0, opts)
 		aux := map[string][]byte{
 			"base/fork_aux.go":     fmt.Appendf(nil, forkAux, "base", "MemSize", "Memory", "ForkModule", "ForkChild", "DataEnd"),
-			"base/fork_ref_aux.go": fmt.Appendf(nil, forkRefAux, "base", "G1"),
+			"base/fork_ref_aux.go": fmt.Appendf(nil, forkRefAux, "base", "G4"),
 		}
 		for k, v := range res.AuxFiles {
 			aux[k] = v

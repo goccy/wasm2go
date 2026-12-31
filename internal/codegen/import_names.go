@@ -40,15 +40,18 @@ type importNames struct {
 	methods map[importKey]string
 }
 
-// importKey is what makes two function imports the same: a module can import
-// a function more than once, and may give it another type then.
+// importKey is what makes two imports the same: a module can import a function
+// or a global more than once, and may give it another type then.
 type importKey struct {
-	module, name, params, results string
+	module, name    string
+	kind            wasm.ImportKind
+	params, results string          // of a function
+	global          wasm.GlobalType // of a global
 }
 
 func (t *translator) importKey(imp wasm.Import) importKey {
-	key := importKey{module: servingModule(imp.Module), name: imp.Name}
-	if !servedByWASI(imp.Module) { // whose functions have one type each
+	key := importKey{module: servingModule(imp.Module), name: imp.Name, kind: imp.Kind, global: imp.Global}
+	if imp.Kind == wasm.ImportFunc && !servedByWASI(imp.Module) { // whose functions have one type each
 		ft := t.mod.Types[imp.TypeIdx]
 		key.params, key.results = string(ft.Params), string(ft.Results)
 	}
@@ -66,16 +69,35 @@ func (t *translator) nameImports() {
 		n.fields[mod], n.params[mod] = newID(t.fieldName(id)), newID(id)
 		methods[mod] = nameSpace{}
 	}
-	for _, imp := range t.mod.Imports {
-		if imp.Kind != wasm.ImportFunc || importHandledInternally(imp) {
-			continue
-		}
+	for _, imp := range t.hostImports() {
 		key := t.importKey(imp)
 		if _, ok := n.methods[key]; !ok {
 			n.methods[key] = methods[key.module].unique(t.importMethodStem(imp))
 		}
 	}
 	t.importNames = n
+}
+
+// hostImports returns the imports that are methods of the host's
+// implementations: the functions other than those handled internally, and the
+// globals that the module uses.
+func (t *translator) hostImports() []wasm.Import {
+	var out []wasm.Import
+	globals := uint32(0)
+	for _, imp := range t.mod.Imports {
+		switch imp.Kind {
+		case wasm.ImportFunc:
+			if !importHandledInternally(imp) {
+				out = append(out, imp)
+			}
+		case wasm.ImportGlobal:
+			if _, ok := t.importedGlobals[globals]; ok {
+				out = append(out, imp)
+			}
+			globals++
+		}
+	}
+	return out
 }
 
 // addVariable adds to idents those in scope that are the variable v, which

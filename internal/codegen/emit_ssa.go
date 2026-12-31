@@ -1134,7 +1134,7 @@ func (em *ssaEmitter) emitOp(v *ssa.Value, emit func(*ssa.Value) (ast.Expr, erro
 	case ssa.OpTableGet, ssa.OpTableSize, ssa.OpTableGrow:
 		return em.emitTableOp(v, emit)
 	case ssa.OpGlobalGet:
-		return em.fieldRef(fmt.Sprintf("g%d", v.AuxInt)), nil
+		return em.t.globalRef(uint32(v.AuxInt)), nil
 	case ssa.OpCallDirect:
 		return em.emitCallDirect(v, emit)
 	case ssa.OpCallImport:
@@ -1496,8 +1496,8 @@ func (em *ssaEmitter) emitSideEffectStmt(v *ssa.Value, emit func(*ssa.Value) (as
 	return &ast.ExprStmt{X: expr}, nil
 }
 
-// emitGlobalSetStmt handles OpGlobalSet as a statement (assigns to
-// `m.gN`).
+// emitGlobalSetStmt handles OpGlobalSet as a statement (assigns to the
+// global's globalRef).
 func (em *ssaEmitter) emitGlobalSetStmt(v *ssa.Value, emit func(*ssa.Value) (ast.Expr, error)) (ast.Stmt, error) {
 	val, err := emit(v.Args[0])
 	if err != nil {
@@ -1505,7 +1505,7 @@ func (em *ssaEmitter) emitGlobalSetStmt(v *ssa.Value, emit func(*ssa.Value) (ast
 	}
 	return &ast.AssignStmt{
 		Tok: token.ASSIGN,
-		Lhs: []ast.Expr{em.fieldRef(fmt.Sprintf("g%d", v.AuxInt))},
+		Lhs: []ast.Expr{em.t.globalRef(uint32(v.AuxInt))},
 		Rhs: []ast.Expr{em.untypedInt(v.Args[0], val)},
 	}, nil
 }

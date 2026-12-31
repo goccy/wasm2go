@@ -172,6 +172,17 @@ func constFunc(expr []byte) (uint32, bool) {
 	return idx, err == nil
 }
 
+// InitGlobal returns the index of the imported global whose value g has
+// initially, if it has the value of one.
+func (g Global) InitGlobal() (uint32, bool) {
+	r := NewInstrReader(g.Init)
+	if op, err := r.ReadByte(); err != nil || op != OpGlobalGet {
+		return 0, false
+	}
+	idx, err := r.ReadU32()
+	return idx, err == nil
+}
+
 // Function is a defined wasm function. Body is the raw bytes of the function's
 // "code" entry: locals declarations followed by the instruction stream and the
 // terminating 0x0b. Codegen decodes on demand.
@@ -252,15 +263,25 @@ func (m *Module) FuncImport(idx uint32) (imp Import, ok bool) {
 	if idx >= m.NumImportedFuncs {
 		return Import{}, false
 	}
-	var i uint32
+	return m.importAt(ImportFunc, idx)
+}
+
+// GlobalImport returns the import of the global at the given global index; ok
+// is false when the index is not an imported global's.
+func (m *Module) GlobalImport(idx uint32) (imp Import, ok bool) {
+	return m.importAt(ImportGlobal, idx)
+}
+
+// importAt returns the import that has idx imports of its kind before it.
+func (m *Module) importAt(kind ImportKind, idx uint32) (imp Import, ok bool) {
 	for _, imp := range m.Imports {
-		if imp.Kind != ImportFunc {
+		if imp.Kind != kind {
 			continue
 		}
-		if i == idx {
+		if idx == 0 {
 			return imp, true
 		}
-		i++
+		idx--
 	}
 	return Import{}, false
 }
