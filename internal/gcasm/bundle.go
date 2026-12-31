@@ -432,8 +432,20 @@ func pkgOrRoot(rel string) string {
 	return rel
 }
 
+// goTypeOf returns the Go type that values of type v have in the output.
+func goTypeOf(v wasm.ValType) string {
+	if v.IsRef() {
+		return "any"
+	}
+	return goTypeName(wasmKind(v))
+}
+
+// wasmKind returns the kind of an argument of type v in the assembly. No
+// assembly has a reference: a function with one keeps its Go body.
 func wasmKind(v wasm.ValType) ArgKind {
 	switch v {
+	case wasm.ValI32:
+		return ArgI32
 	case wasm.ValI64:
 		return ArgI64
 	case wasm.ValF32:
@@ -442,17 +454,16 @@ func wasmKind(v wasm.ValType) ArgKind {
 		return ArgF64
 	case wasm.ValV128:
 		return ArgV128
-	default:
-		return ArgI32
 	}
+	panic(fmt.Sprintf("gcasm: an argument of the type %v", v))
 }
 
 // abi0ArgBytes is the ABI0 stack-argument byte count of a wasm
 // signature carried behind the module pointer: m at +0, then each
 // parameter at its natural size and alignment (4 for i32/f32, 8 for
-// i64/f64 and each half of a v128), then — when there is a result — the
-// result section at the next pointer-aligned offset. This is the "-N"
-// the TEXT directive of the fn's own asm body carries, which the gc
+// i64/f64 and each half of a v128 or of a reference), then — when there is
+// a result — the result section at the next pointer-aligned offset. This is
+// the "-N" the TEXT directive of the fn's own asm body carries, which the gc
 // toolchain checks against the Go declaration.
 func abi0ArgBytes(ft wasm.FuncType) int {
 	off := 8
@@ -463,7 +474,7 @@ func abi0ArgBytes(ft wasm.FuncType) int {
 		}
 		off = (off + sz - 1) &^ (sz - 1)
 		off += sz
-		if v == wasm.ValV128 {
+		if v == wasm.ValV128 || v.IsRef() {
 			off += sz
 		}
 	}
@@ -1450,12 +1461,12 @@ func buildPkg(
 		var sb strings.Builder
 		fmt.Fprintf(&sb, "func %s(m %s", k, moduleTypeName(rel))
 		for i, pk := range ft.Params {
-			fmt.Fprintf(&sb, ", l%d %s", i, goTypeName(wasmKind(pk)))
+			fmt.Fprintf(&sb, ", l%d %s", i, goTypeOf(pk))
 		}
 		sb.WriteString(")")
 		var results []string
 		for i, r := range ft.Results {
-			results = append(results, fmt.Sprintf("r%d %s", i, goTypeName(wasmKind(r))))
+			results = append(results, fmt.Sprintf("r%d %s", i, goTypeOf(r)))
 		}
 		if len(results) > 0 {
 			fmt.Fprintf(&sb, " (%s)", strings.Join(results, ", "))

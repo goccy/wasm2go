@@ -315,8 +315,8 @@ type Result struct {
 	// function.
 	OutlinedSigs map[string]OutlinedSig
 	// GoBodies has the indexes of the functions that call one with several
-	// results, and of those in a cycle of tail calls: the asm bundle keeps
-	// their Go bodies on every GOARCH.
+	// results, of those that use references, and of those in a cycle of tail
+	// calls: the asm bundle keeps their Go bodies on every GOARCH.
 	GoBodies map[uint32]bool
 	// DirectAsmSSA maps function names listed in Options.DirectAsmFuncs
 	// to their retained finalized SSA, for the asm bundle to emit via
@@ -1430,7 +1430,8 @@ func (t *translator) callFunc(funcIdx uint32, args []ast.Expr) ast.Expr {
 // cross-chunk calls are emitted as bare names — the chunk-file assembler
 // later adds //go:linkname forward declarations registered by this call.
 // For an imported function it is a function literal of the import's type
-// that calls the import.
+// that calls the import. One that hasFuncref may be in a table, and only a
+// call of it panics.
 func (t *translator) funcRef(funcIdx uint32) ast.Expr {
 	if imp, ok := t.mod.FuncImport(funcIdx); ok {
 		ft := t.mod.Types[imp.TypeIdx]
@@ -1442,6 +1443,11 @@ func (t *translator) funcRef(funcIdx uint32) ast.Expr {
 		var stmt ast.Stmt = &ast.ExprStmt{X: call}
 		if len(ft.Results) > 0 {
 			stmt = &ast.ReturnStmt{Results: []ast.Expr{call}}
+		}
+		if hasFuncref(ft) {
+			stmt = &ast.ExprStmt{X: &ast.CallExpr{
+				Fun: newID("panic"), Args: []ast.Expr{stringLit("wasm2go: " + funcrefImportError(imp).Error())},
+			}}
 		}
 		body := []ast.Stmt{stmt}
 		if t.tailNodes() != nil {
@@ -2928,6 +2934,12 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 			} else {
 				rhs = floatInitExpr(fv, false)
 			}
+		case wasm.ValFuncref:
+			fn, ok := g.InitFunc()
+			if !ok {
+				continue // null
+			}
+			rhs = t.funcRef(fn)
 		case wasm.ValV128:
 			v, err := evalConstExprV128(g.Init)
 			if err != nil {
@@ -2938,8 +2950,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) []ast.Decl {
 				continue
 			}
 			rhs = &ast.CompositeLit{Type: goTypeOf(g.Type.Type), Elts: []ast.Expr{uintLit(v[0]), uintLit(v[1])}}
-		default:
-			// funcref — skip for now; zero is fine for most uses.
+		default: // an externref begins as null
 			continue
 		}
 		body.List = append(body.List, &ast.AssignStmt{
@@ -3688,10 +3699,14 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32, fn wasm.Function) (*ast.B
 	if err := ssa.Verify(ssaFn); err != nil {
 		return nil, fmt.Errorf("%w: post-opt verify: %w", lower.ErrSSAUnsupported, err)
 	}
+	// Assembly has neither a call with several results nor references.
 	for _, b := range ssaFn.Blocks {
-		if slices.ContainsFunc(b.Values, func(v *ssa.Value) bool { return v.Type == ssa.TypeTuple }) {
+		if slices.ContainsFunc(b.Values, func(v *ssa.Value) bool { return v.Type == ssa.TypeTuple || v.Type == ssa.TypeRef }) {
 			t.goBodies[funcIdx] = true
 		}
+	}
+	if slices.ContainsFunc(slices.Concat(ssaFn.Sig.Params, ssaFn.Sig.Results), func(typ ssa.Type) bool { return typ == ssa.TypeRef }) {
+		t.goBodies[funcIdx] = true
 	}
 	if lower.TailCallsOf(t.mod).Cycle[funcIdx-t.mod.NumImportedFuncs] != 0 {
 		t.goBodies[funcIdx] = true // it calls the loop of the recorded calls
@@ -4248,6 +4263,9 @@ func (t *translator) emitExportWrappers() ([]exportFunc, []ast.Decl, error) {
 			continue
 		}
 		ft := t.mod.FuncTypeOf(exp.Index)
+		if exp.Index >= t.mod.NumImportedFuncs && hasFuncref(ft) {
+			return nil, nil, fmt.Errorf("wasm2go: export %q: a funcref as parameter or result is not supported", exp.Name)
+		}
 		callArgs := []ast.Expr{newID("m")}
 		for i := range ft.Params {
 			callArgs = append(callArgs, newID(fmt.Sprintf("l%d", i)))
@@ -4408,6 +4426,9 @@ func (t *translator) emitGlobalExportAccessor(exp wasm.Export) (*ast.FuncDecl, e
 		return nil, fmt.Errorf("wasm2go: entry export %q is an imported global, which is not supported", exp.Name)
 	}
 	global := t.mod.Globals[exp.Index-t.mod.NumImportedGlobals]
+	if global.Type.Type == wasm.ValFuncref { // see hasFuncref
+		return nil, fmt.Errorf("wasm2go: entry export %q is a global with a funcref, which is not supported", exp.Name)
+	}
 	params := &ast.FieldList{}
 	var recv *ast.FieldList
 	receiver := &ast.Field{Names: []*ast.Ident{newID("m")}, Type: t.moduleType()}

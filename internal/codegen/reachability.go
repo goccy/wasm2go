@@ -70,6 +70,11 @@ func computeReachableFuncs(mod *wasm.Module, entryExports map[string]bool, calle
 			addGlobal(fi)
 		}
 	}
+	for _, g := range mod.Globals {
+		if fi, ok := g.InitFunc(); ok {
+			addGlobal(fi)
+		}
+	}
 	for _, e := range mod.Exports {
 		if e.Kind != wasm.ExportFunc {
 			continue

@@ -892,6 +892,13 @@ func (em *ssaEmitter) emitBoolCond(v *ssa.Value, emitExpr func(*ssa.Value) (ast.
 		lhs, rhs = em.untypedOperands(v.Args[0], v.Args[1], lhs, rhs)
 		return &ast.BinaryExpr{X: lhs, Op: tok, Y: rhs}, nil
 	}
+	if v.Op == ssa.OpRefIsNull {
+		ref, err := emitExpr(v.Args[0])
+		if err != nil {
+			return nil, err
+		}
+		return &ast.BinaryExpr{X: ref, Op: token.EQL, Y: newID("nil")}, nil
+	}
 	// Fallback: compare value's i32 form to 0.
 	expr, err := emitExpr(v)
 	if err != nil {
@@ -1049,6 +1056,8 @@ func goTypeForSSAType(t ssa.Type) ast.Expr {
 	case ssa.TypeV128:
 		// v128 lanes, little-endian: [0] = lanes 0-7, [1] = lanes 8-15.
 		return &ast.ArrayType{Len: intLit(2), Elt: newID("uint64")}
+	case ssa.TypeRef:
+		return newID("any")
 	}
 	return newID("int32")
 }
@@ -1115,6 +1124,16 @@ func (em *ssaEmitter) emitOp(v *ssa.Value, emit func(*ssa.Value) (ast.Expr, erro
 		return em.narrowExcSlot(slot, v.Type), nil
 	}
 	switch v.Op {
+	case ssa.OpRefNull:
+		return &ast.CallExpr{Fun: newID("any"), Args: []ast.Expr{newID("nil")}}, nil
+	case ssa.OpRefFunc:
+		return &ast.CallExpr{Fun: newID("any"), Args: []ast.Expr{em.t.funcRef(uint32(v.AuxInt))}}, nil
+	case ssa.OpRefIsNull:
+		cond, err := em.emitBoolCond(v, emit)
+		if err != nil {
+			return nil, err
+		}
+		return em.boolToI32(cond), nil
 	case ssa.OpGlobalGet:
 		return em.fieldRef(fmt.Sprintf("g%d", v.AuxInt)), nil
 	case ssa.OpCallDirect:
@@ -1567,6 +1586,9 @@ func (em *ssaEmitter) emitCallImport(v *ssa.Value, emit func(*ssa.Value) (ast.Ex
 	imp, ok := em.t.Module().FuncImport(uint32(v.AuxInt))
 	if !ok {
 		return nil, fmt.Errorf("ssa emit: CallImport v%d: function %d is not an imported function", v.ID, v.AuxInt)
+	}
+	if hasFuncref(em.t.mod.Types[imp.TypeIdx]) {
+		return nil, funcrefImportError(imp)
 	}
 	args := []ast.Expr{newID("m")}
 	for _, a := range v.Args {

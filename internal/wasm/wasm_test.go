@@ -1099,6 +1099,24 @@ func TestParseElementFlag0x02(t *testing.T) {
 	}
 }
 
+// A declarative segment fills no table: the others are where they were.
+func TestParseDeclarativeElements(t *testing.T) {
+	m := mustParseBytes(t, testfixture.WasmOf(t, `(module
+  (table 2 funcref)
+  (elem (i32.const 0) $a)
+  (elem declare func $b $a)
+  (elem (i32.const 1) $b)
+  (func $a (drop (ref.func $b)))
+  (func $b))`))
+	var got [][]uint32
+	for _, seg := range m.Elements {
+		got = append(got, seg.FuncIdxs)
+	}
+	if want := [][]uint32{{0}, {1}}; !slices.EqualFunc(got, want, slices.Equal[[]uint32]) {
+		t.Errorf("elements: got %v, want %v", got, want)
+	}
+}
+
 // TestParseDataFlag0x02 verifies parsing of a data segment with flag=0x02 (explicit memidx).
 func TestParseDataFlag0x02(t *testing.T) {
 	var payload []byte

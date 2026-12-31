@@ -140,6 +140,11 @@ const (
 	// OpSelect projects element i of a tuple. AuxInt = i.
 	OpSelect
 
+	// --- References ---
+	OpRefNull   // the null reference
+	OpRefFunc   // AuxInt = function index: a reference to the function
+	OpRefIsNull // args = [ref]
+
 	// --- Control auxiliary (rare) ---
 	OpUnreachable
 
@@ -338,6 +343,9 @@ var opNames = [...]string{
 	OpTailCall:     "OpTailCall",
 
 	OpSelect:      "OpSelect",
+	OpRefNull:     "OpRefNull",
+	OpRefFunc:     "OpRefFunc",
+	OpRefIsNull:   "OpRefIsNull",
 	OpUnreachable: "OpUnreachable",
 
 	OpHelperCall: "OpHelperCall",
@@ -398,7 +406,7 @@ func (op Op) UsesAuxInt() bool {
 		OpStore8, OpStore16, OpStore32, OpStore64, OpStoreF32, OpStoreF64,
 		OpGlobalGet, OpGlobalSet,
 		OpLocalGet, OpLocalSet,
-		OpSelect,
+		OpSelect, OpRefFunc,
 		OpMemoryInit, OpDataDrop,
 		OpCatchArg, OpExcVal:
 		return true
