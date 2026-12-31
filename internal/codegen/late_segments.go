@@ -46,7 +46,7 @@ func (t *translator) placeLateSegments(mode newMode) ([]ast.Stmt, error) {
 		}
 		off, err := t.segmentOffset(seg.Offset, "uint32")
 		if t.mod.Tables[seg.TableIdx-t.mod.NumImportedTables].Limits.Is64 {
-			err = errors.New("elements of a 64-bit table at the value of an imported global, or after such elements, are not supported")
+			err = errors.New("elements of a 64-bit table at the value of an imported global, past the end of the table, or after such elements, are not supported")
 		}
 		if err != nil {
 			return nil, fmt.Errorf("wasm2go: element segment %d: %w", i, err)

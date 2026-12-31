@@ -101,12 +101,13 @@ func parse(r io.Reader, m *Module) (*Module, error) {
 
 // markLateSegments makes a segment passive whose place is the value of an
 // imported global, and the active ones that follow it: it may overlap them, and
-// the last one counts.
+// the last one counts. So it does with elements that do not fit their table:
+// the constructor traps when it copies them.
 func (m *Module) markLateSegments() {
 	late := false
 	for i := range m.Elements {
 		seg := &m.Elements[i]
-		late = late || isGlobal(seg.Offset)
+		late = late || isGlobal(seg.Offset) || !m.fitsTable(*seg)
 		seg.Passive = seg.Passive || late
 	}
 	late = false
@@ -115,6 +116,22 @@ func (m *Module) markLateSegments() {
 		late = late || isGlobal(seg.Offset)
 		seg.Passive = seg.Passive || late
 	}
+}
+
+// fitsTable reports whether the elements of s, if it is active, are within
+// their table. A module with elements in a table that it does not define is
+// refused later.
+func (m *Module) fitsTable(s ElementSegment) bool {
+	if s.Passive || m.UsableTable(s.TableIdx) != nil {
+		return true
+	}
+	table := m.Tables[s.TableIdx-m.NumImportedTables].Limits
+	off, err := NewInstrReader(s.Offset[1:]).ReadS64()
+	at, n := uint64(off), uint64(len(s.FuncIdxs))
+	if !table.Is64 {
+		at = uint64(uint32(off))
+	}
+	return err == nil && at <= table.Min && n <= table.Min-at
 }
 
 func isGlobal(expr []byte) bool {

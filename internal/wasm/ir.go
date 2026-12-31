@@ -256,8 +256,9 @@ type Function struct {
 // one waits for table.init and elem.drop. A declarative one only names
 // functions for ref.func: it is a passive one without elements here.
 //
-// An active one whose place is only known when the module is instantiated is a
-// passive one with an Offset: the constructor copies it there and drops it.
+// An active one whose place is only known when the module is instantiated, or
+// that does not fit its table, is a passive one with an Offset: the constructor
+// copies it there, or traps, and drops it.
 type ElementSegment struct {
 	Passive  bool
 	TableIdx uint32   // of a segment with an offset
