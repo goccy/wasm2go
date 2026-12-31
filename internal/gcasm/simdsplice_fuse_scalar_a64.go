@@ -208,14 +208,56 @@ func (p *a64ScalarPre) takeFpr(a simdfuse.Arg) (int, error) {
 	return f, nil
 }
 
+// takeLoad consumes the operands of a load and returns the memory operand and
+// a GPR the caller may clobber with the load. The offsets go to the memory
+// base, at 64 bits, where they do not wrap.
+func (p *a64ScalarPre) takeLoad(args []simdfuse.Arg) (mem, g string, err error) {
+	addr, offs := args[0], args[1:]
+	index := ""
+	if len(offs) != 0 && addr.Kind == simdfuse.ArgScalar {
+		// The parameter itself is the index, which saves the instruction
+		// that adding the offset costs.
+		g, err = p.allocGpr()
+		index = p.scalarReg(addr) + ".UXTW"
+	} else {
+		g, err = p.takeGpr(addr)
+		index = g
+	}
+	if err != nil {
+		return "", "", err
+	}
+	base, c := "R20", int64(0)
+	for _, off := range offs {
+		if off.Kind == simdfuse.ArgConst {
+			c += int64(uint32(off.Const))
+		}
+	}
+	switch {
+	case c == 0:
+	case c < 4096:
+		fmt.Fprintf(p.b, "\tADD $%d, R20, R22\n", c)
+		base = "R22"
+	default:
+		fmt.Fprintf(p.b, "\tMOVD $%d, R22\n\tADD R20, R22, R22\n", c)
+		base = "R22"
+	}
+	for _, off := range offs {
+		if off.Kind != simdfuse.ArgConst {
+			fmt.Fprintf(p.b, "\tADD %s.UXTW, %s, R22\n", p.scalarReg(off), base)
+			base = "R22"
+		}
+	}
+	return fmt.Sprintf("(%s)(%s)", base, index), g, nil
+}
+
 func (p *a64ScalarPre) emit(i int, n *simdfuse.Node) error {
 	switch n.Op {
 	case "scalar_i32_load16_u":
-		g, err := p.takeGpr(n.Args[0])
+		mem, g, err := p.takeLoad(n.Args)
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(p.b, "\tMOVHU (R20)(%s), %s\n", g, g)
+		fmt.Fprintf(p.b, "\tMOVHU %s, %s\n", mem, g)
 		p.gprOf[i] = g
 	case "scalar_i32_shl":
 		g, err := p.takeGpr(n.Args[0])
@@ -254,7 +296,7 @@ func (p *a64ScalarPre) emit(i int, n *simdfuse.Node) error {
 		}
 		p.gprOf[i] = g
 	case "scalar_f32_load":
-		g, err := p.takeGpr(n.Args[0])
+		mem, g, err := p.takeLoad(n.Args)
 		if err != nil {
 			return err
 		}
@@ -262,7 +304,7 @@ func (p *a64ScalarPre) emit(i int, n *simdfuse.Node) error {
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(p.b, "\tFMOVS (R20)(%s), F%d\n", g, f)
+		fmt.Fprintf(p.b, "\tFMOVS %s, F%d\n", mem, f)
 		p.freeGpr = append(p.freeGpr, g)
 		p.fprOf[i] = f
 	case "scalar_f32_mul":

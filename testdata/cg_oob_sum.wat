@@ -42,4 +42,38 @@
   ;; w_1_8 — a load of one lane.
   (func (export "w_1_8") (param i32 i32) (result i64)
     (i64.extend_i32_u (i32x4.extract_lane 1
-      (v128.load32_lane offset=8 1 (local.get 0) (v128.const i64x2 0 0))))))
+      (v128.load32_lane offset=8 1 (local.get 0) (v128.const i64x2 0 0)))))
+
+  ;; The rest scale the vector (1, 2, 0, 0) by an f32 from memory, which is
+  ;; loaded inside the fused region of the vector operations, but for the last.
+  (data (i32.const 80) "\01\00\00\00\02\00\00\00")
+  (data (i32.const 96) "\00\00\40\40\03\00")
+  (data (i32.const 70012) "\00\00\80\40")
+
+  ;; w_1_9 — a small offset.
+  (func (export "w_1_9") (param i32 i32) (result i64) (local v128)
+    (local.set 2 (f32x4.mul
+      (f32x4.convert_i32x4_s (v128.load offset=80 (local.get 1)))
+      (f32x4.splat (f32.load offset=96 (local.get 0)))))
+    (i64.trunc_sat_f32_s (f32x4.extract_lane 1 (f32x4.add (local.get 2) (local.get 2)))))
+
+  ;; w_1_10 — a large one, and an address that is a sum itself.
+  (func (export "w_1_10") (param i32 i32) (result i64) (local v128)
+    (local.set 2 (f32x4.mul
+      (f32x4.convert_i32x4_s (v128.load offset=80 (local.get 1)))
+      (f32x4.splat (f32.load offset=70000 (i32.add (local.get 0) (i32.const 112))))))
+    (i64.trunc_sat_f32_s (f32x4.extract_lane 1 (f32x4.add (local.get 2) (local.get 2)))))
+
+  ;; w_1_11 — an entry of a table, whose index is in memory.
+  (func (export "w_1_11") (param i32 i32) (result i64) (local v128)
+    (local.set 2 (f32x4.mul
+      (f32x4.convert_i32x4_s (v128.load offset=80 (local.get 1)))
+      (f32x4.splat (f32.load offset=70000 (i32.shl (i32.load16_u offset=100 (local.get 0)) (i32.const 2))))))
+    (i64.trunc_sat_f32_s (f32x4.extract_lane 1 (f32x4.add (local.get 2) (local.get 2)))))
+
+  ;; w_1_12 — a constant address, whose sum with the offset is 104.
+  (func (export "w_1_12") (param i32 i32) (result i64) (local v128)
+    (local.set 2 (f32x4.mul
+      (f32x4.convert_i32x4_s (v128.load offset=80 (local.get 1)))
+      (f32x4.splat (f32.load offset=112 (i32.const -8)))))
+    (i64.trunc_sat_f32_s (f32x4.extract_lane 1 (f32x4.add (local.get 2) (local.get 2))))))

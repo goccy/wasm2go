@@ -341,6 +341,69 @@ func TestX64SpliceFusedScalarChain(t *testing.T) {
 	}
 }
 
+// The offsets of a scalar load are added to the memory base at 64 bits: the
+// sum with the address does not wrap at 2^32.
+func TestSpliceFusedScalarLoadOffset(t *testing.T) {
+	address := simdfuse.Arg{Kind: simdfuse.ArgScalar, Index: 0}
+	sum := simdfuse.Arg{Kind: simdfuse.ArgSum, Index: 0, Const: 100}
+	param := simdfuse.Arg{Kind: simdfuse.ArgScalar, Index: 1}
+	konst := func(c int32) simdfuse.Arg { return simdfuse.Arg{Kind: simdfuse.ArgConst, Const: c} }
+	const x64Base = "MOVQ 32(R13), AX\n"
+	for _, tc := range []struct {
+		args     []simdfuse.Arg
+		a64, x64 string
+	}{
+		{[]simdfuse.Arg{address},
+			"MOVWU R1, R24\nFMOVS (R20)(R24), F1\n",
+			"MOVL BX, R12\n" + x64Base + "VMOVSS (AX)(R12*1), X1\n"},
+		{[]simdfuse.Arg{address, konst(8)},
+			"ADD $8, R20, R22\nFMOVS (R22)(R1.UXTW), F1\n",
+			"MOVL BX, R12\n" + x64Base + "VMOVSS 8(AX)(R12*1), X1\n"},
+		{[]simdfuse.Arg{sum, konst(8)},
+			"ADDW $100, R1, R24\nADD $8, R20, R22\nFMOVS (R22)(R24), F1\n",
+			"MOVL BX, R12\nADDL $100, R12\n" + x64Base + "VMOVSS 8(AX)(R12*1), X1\n"},
+		{[]simdfuse.Arg{address, konst(4100)},
+			"MOVD $4100, R22\nADD R20, R22, R22\nFMOVS (R22)(R1.UXTW), F1\n",
+			"MOVL BX, R12\n" + x64Base + "VMOVSS 4100(AX)(R12*1), X1\n"},
+		{[]simdfuse.Arg{address, param},
+			"ADD R2.UXTW, R20, R22\nFMOVS (R22)(R1.UXTW), F1\n",
+			"MOVL BX, R12\nMOVL CX, AX\nADDQ 32(R13), AX\nVMOVSS (AX)(R12*1), X1\n"},
+		{[]simdfuse.Arg{address, param, konst(2)},
+			"ADD $2, R20, R22\nADD R2.UXTW, R22, R22\nFMOVS (R22)(R1.UXTW), F1\n",
+			"MOVL BX, R12\nMOVL CX, AX\nADDQ 32(R13), AX\nVMOVSS 2(AX)(R12*1), X1\n"},
+	} {
+		tree := &simdfuse.Tree{
+			Name:       "simd_p_fxload",
+			NumScalars: 2,
+			NeedsMem:   true,
+			Nodes: []simdfuse.Node{
+				{Op: "scalar_f32_load", Args: tc.args},
+				{Op: "f32x4_splat", Args: []simdfuse.Arg{{Kind: simdfuse.ArgNode, Index: 0}}},
+			},
+		}
+		var a64, x64 strings.Builder
+		if spliced, _, err := a64SpliceFused(&a64, tree, nil, fuseTestOffs, false); err != nil || !spliced {
+			t.Fatalf("arm64 %v: spliced=%v err=%v", tc.args, spliced, err)
+		}
+		if spliced, _, err := x64SpliceFused(&x64, tree, nil, fuseTestOffs, false, 0); err != nil || !spliced {
+			t.Fatalf("amd64 %v: spliced=%v err=%v", tc.args, spliced, err)
+		}
+		for _, got := range []struct{ arch, body, want string }{{"arm64", a64.String(), tc.a64}, {"amd64", x64.String(), tc.x64}} {
+			if !strings.Contains(strings.ReplaceAll(got.body, "\t", ""), got.want) {
+				t.Errorf("%s %v: no\n%sin\n%s", got.arch, tc.args, got.want, got.body)
+			}
+		}
+	}
+	// The region holds the memory base in a register of its own.
+	var b strings.Builder
+	regs := func(a simdfuse.Arg) string { return x64FusedArgRegs[1+a.Index] }
+	chain := newX64ScalarChain(&b, &simdfuse.Tree{}, regs, &ModuleOffsets{M: 32, HoistM: "DI"}, nil)
+	mem, _, err := chain.takeLoad([]simdfuse.Arg{address, param})
+	if want := "\tMOVL BX, R12\n\tMOVL CX, AX\n\tADDQ DI, AX\n"; err != nil || mem != "(AX)(R12*1)" || b.String() != want {
+		t.Errorf("a hoisted base: operand %s after\n%s(%v), want (AX)(R12*1) after\n%s", mem, b.String(), err, want)
+	}
+}
+
 func TestSpliceFusedErrors(t *testing.T) {
 	memTree := fuseChainTree()
 	var b strings.Builder

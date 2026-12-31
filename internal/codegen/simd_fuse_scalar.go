@@ -27,6 +27,8 @@ import (
 	"go/ast"
 	"go/printer"
 	"go/token"
+	"math"
+	"strconv"
 	"strings"
 	"sync/atomic"
 
@@ -136,18 +138,18 @@ func (fb *fusedTreeBuilder) chaseF32(e ast.Expr) (int, bool) {
 		}
 		return 0, false
 	case *ast.StarExpr:
-		addr, is64, ok := matchMemDeref(x, "float32")
+		addr, off, is64, ok := matchMemDeref(x, "float32")
 		if !ok {
 			return 0, false
 		}
 		if is64 {
 			fb.addr64 = true
 		}
-		aarg, ok := fb.chaseAddr(addr)
+		args, ok := fb.chaseLoadArgs(addr, off)
 		if !ok {
 			return 0, false
 		}
-		return fb.addScalarNode("scalar_f32_load", []simdfuse.Arg{aarg})
+		return fb.addScalarNode("scalar_f32_load", args)
 	case *ast.Ident:
 		// f32 chains are NOT cached across uses: their terminals live in
 		// low scratch registers only until the immediately-following
@@ -176,18 +178,18 @@ func (fb *fusedTreeBuilder) chaseF32(e ast.Expr) (int, bool) {
 // chaseLoad16Deref matches a `*(*uint16)(...)` linear-memory read and
 // registers it as a scalar_i32_load16_u node over the chased address.
 func (fb *fusedTreeBuilder) chaseLoad16Deref(inner *ast.StarExpr) (simdfuse.Arg, bool) {
-	addr, is64, mok := matchMemDeref(inner, "uint16")
+	addr, off, is64, mok := matchMemDeref(inner, "uint16")
 	if !mok {
 		return simdfuse.Arg{}, false
 	}
 	if is64 {
 		fb.addr64 = true
 	}
-	aarg, aok := fb.chaseAddr(addr)
+	args, aok := fb.chaseLoadArgs(addr, off)
 	if !aok {
 		return simdfuse.Arg{}, false
 	}
-	idx, nok := fb.addScalarNode("scalar_i32_load16_u", []simdfuse.Arg{aarg})
+	idx, nok := fb.addScalarNode("scalar_i32_load16_u", args)
 	if !nok {
 		return simdfuse.Arg{}, false
 	}
@@ -298,44 +300,48 @@ func (fb *fusedTreeBuilder) chaseNarrowExtract16(x *ast.BinaryExpr) (simdfuse.Ar
 		return simdfuse.Arg{}, false
 	}
 	var (
-		addr ast.Expr
-		is64 bool
-		bits int32
+		addr, off ast.Expr
+		is64      bool
+		bits      int32
 	)
 	for _, w := range []struct {
 		typ  string
 		bits int32
 	}{{"uint64", 64}, {"int64", 64}, {"uint32", 32}, {"int32", 32}} {
-		if a, i64, mok := matchMemDeref(star, w.typ); mok {
-			addr, is64, bits = a, i64, w.bits
+		if a, o, i64, mok := matchMemDeref(star, w.typ); mok {
+			addr, off, is64, bits = a, o, i64, w.bits
 			break
 		}
 	}
 	if addr == nil || shift+16 > bits {
 		return simdfuse.Arg{}, false
 	}
-	aarg, aok := fb.chaseAddr(addr)
+	args, aok := fb.chaseLoadArgs(addr, off)
 	if !aok {
 		return simdfuse.Arg{}, false
 	}
-	if off := shift / 8; off != 0 {
-		switch aarg.Kind {
-		case simdfuse.ArgConst, simdfuse.ArgSum:
-			aarg.Const += off
-		case simdfuse.ArgScalar:
-			aarg = simdfuse.Arg{Kind: simdfuse.ArgSum, Index: aarg.Index, Const: off}
+	if skip := shift / 8; skip != 0 {
+		// The bytes skipped are part of the offset, and of the address in a
+		// memory64 module.
+		switch last := &args[len(args)-1]; {
+		case !fb.mem64() && (len(args) == 1 || last.Kind != simdfuse.ArgConst):
+			args = append(args, simdfuse.Arg{Kind: simdfuse.ArgConst, Const: skip})
+		case last.Kind == simdfuse.ArgConst, last.Kind == simdfuse.ArgSum:
+			last.Const += skip
+		case last.Kind == simdfuse.ArgScalar:
+			*last = simdfuse.Arg{Kind: simdfuse.ArgSum, Index: last.Index, Const: skip}
 		default:
-			idx, ok := fb.addScalarNode("scalar_i32_add", []simdfuse.Arg{aarg, {Kind: simdfuse.ArgConst, Const: off}})
+			idx, ok := fb.addScalarNode("scalar_i32_add", []simdfuse.Arg{*last, {Kind: simdfuse.ArgConst, Const: skip}})
 			if !ok {
 				return simdfuse.Arg{}, false
 			}
-			aarg = simdfuse.Arg{Kind: simdfuse.ArgNode, Index: idx}
+			*last = simdfuse.Arg{Kind: simdfuse.ArgNode, Index: idx}
 		}
 	}
 	if is64 {
 		fb.addr64 = true
 	}
-	idx, nok := fb.addScalarNode("scalar_i32_load16_u", []simdfuse.Arg{aarg})
+	idx, nok := fb.addScalarNode("scalar_i32_load16_u", args)
 	if !nok {
 		return simdfuse.Arg{}, false
 	}
@@ -466,8 +472,17 @@ func (fb *fusedTreeBuilder) chaseI32(e ast.Expr) (simdfuse.Arg, bool) {
 		return simdfuse.Arg{}, false
 	case *ast.IndexExpr:
 		// A package-level constant-table read (`_consts[k]`).
-		if base, ok := x.X.(*ast.Ident); ok && strings.HasPrefix(base.Name, "_") {
-			if _, isLit := x.Index.(*ast.BasicLit); isLit {
+		if base, ok := x.X.(*ast.Ident); ok && base.Name == "_consts" {
+			if lit, isLit := x.Index.(*ast.BasicLit); isLit {
+				// The sum of a constant address and an offset may be no
+				// u32 in a wasm32 module, and then does not pass as one:
+				// the load stays outside the region, where it traps.
+				if !fb.mem64() && fb.sc != nil && fb.sc.em != nil && fb.sc.em.t != nil {
+					t := fb.sc.em.t
+					if idx, err := strconv.Atoi(lit.Value); err != nil || t.largeConsts[t.currentChunk].values[idx] > math.MaxUint32 {
+						return simdfuse.Arg{}, false
+					}
+				}
 				return fb.addConstArg(x)
 			}
 		}
@@ -552,6 +567,23 @@ func (fb *fusedTreeBuilder) chaseI32(e ast.Expr) (simdfuse.Arg, bool) {
 		return fb.addChaseScalarArg(x, x.Name)
 	}
 	return simdfuse.Arg{}, false
+}
+
+// chaseLoadArgs resolves the address of a load and its offset, nil if the load
+// has none, to the arguments of a scalar load node.
+func (fb *fusedTreeBuilder) chaseLoadArgs(addr, off ast.Expr) ([]simdfuse.Arg, bool) {
+	var args []simdfuse.Arg
+	for _, e := range []ast.Expr{addr, off} {
+		if e == nil {
+			continue
+		}
+		a, ok := fb.chaseAddr(e)
+		if !ok {
+			return nil, false
+		}
+		args = append(args, a)
+	}
+	return args, true
 }
 
 // chaseAddr resolves a scalar-load address expression. Same grammar
@@ -679,10 +711,15 @@ func (fb *fusedTreeBuilder) addScalarNode(op string, args []simdfuse.Arg) (int, 
 // more would come out sign-extended or without its high bits).
 func (fb *fusedTreeBuilder) addConstArg(e ast.Expr) (simdfuse.Arg, bool) {
 	conv := "int32"
-	if fb.sc != nil && fb.sc.em != nil && fb.sc.em.mem64 {
+	if fb.mem64() {
 		conv = "int64"
 	}
 	return fb.addChaseScalarArg(&ast.CallExpr{Fun: newID(conv), Args: []ast.Expr{e}}, "x:"+exprKeyString(e))
+}
+
+// mem64 reports whether the module has a 64-bit memory.
+func (fb *fusedTreeBuilder) mem64() bool {
+	return fb.sc != nil && fb.sc.em != nil && fb.sc.em.mem64
 }
 
 // addChaseScalarArg adds (or dedups) one scalar parameter sourced by a
@@ -740,36 +777,36 @@ func helperName(fun ast.Expr) string {
 }
 
 // matchMemDeref matches the emitter's unchecked scalar memory access
-// `*(*T)(unsafe.Add(mBase, ADDR))` and returns ADDR, or the sum of ADDR
-// and OFF for `*(*T)(unsafe.Add(unsafe.Add(mBase, ADDR), OFF))`. mBase is
-// the emitter's function-local cache of m.M; no call can intervene inside
+// `*(*T)(unsafe.Add(mBase, ADDR))` and returns ADDR, or ADDR and OFF for
+// `*(*T)(unsafe.Add(unsafe.Add(mBase, ADDR), OFF))`. mBase is the
+// emitter's function-local cache of m.M; no call can intervene inside
 // a window, so the cached pointer cannot go stale relative to the
 // fused call's own memory base.
-func matchMemDeref(star *ast.StarExpr, typ string) (addr ast.Expr, is64 bool, ok bool) {
+func matchMemDeref(star *ast.StarExpr, typ string) (addr, off ast.Expr, is64 bool, ok bool) {
 	conv, ok := star.X.(*ast.CallExpr)
 	if !ok || len(conv.Args) != 1 {
-		return nil, false, false
+		return nil, nil, false, false
 	}
 	paren, ok := conv.Fun.(*ast.ParenExpr)
 	if !ok {
-		return nil, false, false
+		return nil, nil, false, false
 	}
 	ptr, ok := paren.X.(*ast.StarExpr)
 	if !ok {
-		return nil, false, false
+		return nil, nil, false, false
 	}
 	if id, ok := ptr.X.(*ast.Ident); !ok || id.Name != typ {
-		return nil, false, false
+		return nil, nil, false, false
 	}
 	base, addr, ok := matchUnsafeAdd(conv.Args[0])
 	if !ok {
-		return nil, false, false
+		return nil, nil, false, false
 	}
 	if inner, a, ok := matchUnsafeAdd(base); ok {
-		base, addr = inner, &ast.BinaryExpr{X: a, Op: token.ADD, Y: addr}
+		base, addr, off = inner, a, addr
 	}
 	if id, ok := base.(*ast.Ident); !ok || id.Name != "mBase" {
-		return nil, false, false
+		return nil, nil, false, false
 	}
 	// memory64 wraps the address in uint64(...) before unsafe.Add;
 	// unwrap it so the address chase sees the raw arithmetic (wasm32
@@ -780,7 +817,7 @@ func matchMemDeref(star *ast.StarExpr, typ string) (addr ast.Expr, is64 bool, ok
 			addr, is64 = conv.Args[0], true
 		}
 	}
-	return addr, is64, true
+	return addr, off, is64, true
 }
 
 // matchUnsafeAdd matches unsafe.Add(ptr, n).

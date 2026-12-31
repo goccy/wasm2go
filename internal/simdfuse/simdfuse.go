@@ -53,11 +53,17 @@ const (
 // keeps every u32 offset inside the reserved region); the arithmetic
 // ops wrap mod 2^32 exactly like their wasm counterparts.
 //
-//	scalar_i32_load16_u  (addr)            -> i32   zero-extended
+//	scalar_i32_load16_u  (addr, off...)    -> i32   zero-extended
 //	scalar_i32_shl       (v, const)        -> i32
 //	scalar_i32_add       (a, b)            -> i32
-//	scalar_f32_load      (addr)            -> f32
+//	scalar_f32_load      (addr, off...)    -> f32
 //	scalar_f32_mul       (a, b)            -> f32
+//
+// The offsets of a load are u32 too, at most one scalar parameter and one
+// constant, but their sum with the address does not wrap: from 2^32 on it is
+// out of bounds. A load at the address itself has none. A memory64 module has
+// the offset in the address: the guard before the load keeps that sum from
+// wrapping.
 var scalarOpClass = map[string]NodeClass{
 	"scalar_i32_load16_u": ClassI32,
 	"scalar_i32_shl":      ClassI32,

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/goccy/wasm2go/internal/simdfuse"
 	"github.com/goccy/wasm2go/internal/testfixture"
 	"github.com/goccy/wasm2go/transpile"
 )
@@ -38,7 +39,19 @@ done`)
 // TestAddressPlusOffsetPast4GiBTraps: the sum of an address and the static
 // offset of an access does not wrap at 2^32, while the address itself does.
 func TestAddressPlusOffsetPast4GiBTraps(t *testing.T) {
-	runOOBPrograms(t, "cg_oob_sum.wasm", oobSumMain, []int{0, 1, 2, 3, 4, 5, 6, 7, 8}, false, `load 1 false
+	loads := 0
+	for _, tree := range translateFused(t, "cg_oob_sum.wasm", transpile.Options{}).FusedSimd {
+		for _, n := range tree.Nodes {
+			if simdfuse.ScalarMemOp(n.Op) {
+				loads++
+			}
+		}
+	}
+	// The load at the constant address stays outside.
+	if loads != 4 {
+		t.Errorf("%d scalar loads are in fused regions, want 4", loads)
+	}
+	runOOBPrograms(t, "cg_oob_sum.wasm", oobSumMain, []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, false, `load 1 false
 load past 0 true
 large offset 0 false
 large offset past 0 true
@@ -55,7 +68,14 @@ vector load past 0 true
 vector store 3 false
 vector store past 0 true
 lane 1 false
-lane past 0 true`)
+lane past 0 true
+fused load 12 false
+fused load past 0 true
+fused wrapped address 16 false
+fused wrapped address past 0 true
+fused index 16 false
+fused index past 0 true
+fused constant address 0 true`)
 }
 
 const oobSumMain = `package main
@@ -92,6 +112,13 @@ func main() {
 		{"vector store past", pkg.Inv_1_7, -16},
 		{"lane", pkg.Inv_1_8, 0},
 		{"lane past", pkg.Inv_1_8, -8},
+		{"fused load", pkg.Inv_1_9, 0},
+		{"fused load past", pkg.Inv_1_9, -96},
+		{"fused wrapped address", pkg.Inv_1_10, 12 - 112},
+		{"fused wrapped address past", pkg.Inv_1_10, -65536 - 112},
+		{"fused index", pkg.Inv_1_11, 0},
+		{"fused index past", pkg.Inv_1_11, -8},
+		{"fused constant address", pkg.Inv_1_12, 0},
 	} {
 		v, err := c.f(m, c.addr, 0)
 		fmt.Println(c.name, v, isOOBTrap(err))
