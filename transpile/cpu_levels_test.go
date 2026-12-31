@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -123,7 +124,10 @@ func writeProgram(t *testing.T, bin []byte, opts transpile.Options, multi bool, 
 	if buf.Len() > 0 {
 		write("pkg/gen.go", buf.Bytes())
 	}
-	files := mergeFiles(res.Files, res.Sidecars, res.AuxFiles)
+	files := map[string][]byte{}
+	for _, set := range []map[string][]byte{res.Files, res.Sidecars, res.AuxFiles} {
+		maps.Copy(files, set)
+	}
 	asm = map[string]string{}
 	for name, data := range files {
 		write("pkg/"+name, data)

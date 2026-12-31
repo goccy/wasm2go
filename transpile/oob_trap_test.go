@@ -22,7 +22,7 @@ import (
 // both ways an instance gets its memory: the constructor's own allocation and
 // a copy-on-write snapshot mapping.
 func TestOutOfBoundsAccessTraps(t *testing.T) {
-	runOOBPrograms(t, "cg_oob.wasm", oobMain, []int{0, 1, 2, 4}, false, `inbounds ok 0
+	runOOBPrograms(t, "cg_oob.wasm", oobMain, []int{0, 1, 2, 4}, `inbounds ok 0
 pastsize trap
 wrapped trap
 store trap
@@ -51,7 +51,7 @@ func TestAddressPlusOffsetPast4GiBTraps(t *testing.T) {
 	if loads != 4 {
 		t.Errorf("%d scalar loads are in fused regions, want 4", loads)
 	}
-	runOOBPrograms(t, "cg_oob_sum.wasm", oobSumMain, []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, false, `load 1 false
+	runOOBPrograms(t, "cg_oob_sum.wasm", oobSumMain, []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, `load 1 false
 load past 0 true
 large offset 0 false
 large offset past 0 true
@@ -129,15 +129,13 @@ func main() {
 // TestOutOfBoundsStartSectionTraps requires a start section's out-of-bounds
 // access to reach the constructor's caller as the wasm trap.
 func TestOutOfBoundsStartSectionTraps(t *testing.T) {
-	runOOBPrograms(t, "cg_oob_start.wasm", oobStartMain, []int{0}, false, "new trap")
+	runOOBPrograms(t, "cg_oob_start.wasm", oobStartMain, []int{0}, "new trap")
 }
 
 // runOOBPrograms translates the fixture with both backends into both output
 // layouts, runs mainSrc against each, and compares the output with want. The
-// gcasm builds must carry an asm body for each function index in fns: with
-// direct, one the direct-asm path emitted (and no pure build runs);
-// otherwise one the listing transform made.
-func runOOBPrograms(t *testing.T, fixture, mainSrc string, fns []int, direct bool, want string) {
+// gcasm builds must carry an asm body for each function index in fns.
+func runOOBPrograms(t *testing.T, fixture, mainSrc string, fns []int, want string) {
 	if runtime.GOOS == "js" || runtime.GOOS == "wasip1" {
 		t.Skip("linear memories are not confined in WebAssembly")
 	}
@@ -148,9 +146,6 @@ func runOOBPrograms(t *testing.T, fixture, mainSrc string, fns []int, direct boo
 	bin := testfixture.Wasm(t, fixture)
 	for _, multi := range []bool{false, true} {
 		for _, pure := range []bool{false, true} {
-			if pure && direct {
-				continue
-			}
 			name := "single"
 			format := "fn%d"
 			if multi {
@@ -162,17 +157,14 @@ func runOOBPrograms(t *testing.T, fixture, mainSrc string, fns []int, direct boo
 				name += "/gcasm"
 			}
 			t.Run(name, func(t *testing.T) {
-				var names, directNames []string
+				var names []string
 				for _, fn := range fns {
 					names = append(names, fmt.Sprintf(format, fn))
 				}
-				if direct {
-					directNames = names
-				}
-				dir := buildOOBProgram(t, bin, multi, pure, mainSrc, directNames)
+				dir := buildOOBProgram(t, bin, multi, pure, mainSrc)
 				t.Parallel()
 				if !pure {
-					requireAsmBodies(t, dir, names, direct)
+					requireAsmBodies(t, dir, names)
 				}
 				for level, out := range goRunAtCPULevels(t, dir) {
 					if got := strings.TrimSpace(out); got != want {
@@ -185,9 +177,8 @@ func runOOBPrograms(t *testing.T, fixture, mainSrc string, fns []int, direct boo
 }
 
 // requireAsmBodies requires the asm files under dir to hold a body for each
-// of names on both arches: a direct-asm one with direct, a transformed one
-// otherwise.
-func requireAsmBodies(t *testing.T, dir string, names []string, direct bool) {
+// of names on both arches.
+func requireAsmBodies(t *testing.T, dir string, names []string) {
 	t.Helper()
 	var asm strings.Builder
 	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
@@ -203,19 +194,16 @@ func requireAsmBodies(t *testing.T, dir string, names []string, direct bool) {
 	}
 	for _, name := range names {
 		marker := "TEXT ·" + name + "(SB)"
-		if direct {
-			marker = "// direct-asm: " + name + "\n"
-		}
 		if got := strings.Count(asm.String(), marker); got != 2 {
 			t.Errorf("%q appears %d times in the asm, want 2 (both arches)", marker, got)
 		}
 	}
 }
 
-// buildOOBProgram translates bin, with direct as Options.DirectAsmFuncs, and
-// writes it with mainSrc as a runnable program. A hook file exports the
-// helpers' out-of-bounds trap value as OOBTrap.
-func buildOOBProgram(t *testing.T, bin []byte, multi, pure bool, mainSrc string, direct []string) string {
+// buildOOBProgram translates bin and writes it with mainSrc as a runnable
+// program. A hook file exports the helpers' out-of-bounds trap value as
+// OOBTrap.
+func buildOOBProgram(t *testing.T, bin []byte, multi, pure bool, mainSrc string) string {
 	t.Helper()
 	if multi {
 		defer transpile.SetMultiPackageThreshold(0)()
@@ -230,7 +218,6 @@ func buildOOBProgram(t *testing.T, bin []byte, multi, pure bool, mainSrc string,
 		OutputImportPath: "oobtest/pkg",
 		BulkExportPrefix: "w_",
 		PureOnly:         pure,
-		DirectAsmFuncs:   direct,
 		// The memory64 fixture declares no maximum: its limit is raised
 		// past a wasm32 reservation, so that its image's ceiling can be
 		// longer than one. A wasm32 module is unaffected.
@@ -397,10 +384,7 @@ var _ = $RT.UnmapMemory
 // limit of the module, which declares no maximum, to 16 GiB), before and
 // after it grows to that ceiling. memory.size bounds every access.
 func TestMemory64OutOfBoundsAccessTraps(t *testing.T) {
-	runOOBPrograms(t, "cg_oob64.wasm", oob64Main, []int{0, 1, 2, 4, 5, 6}, false, oob64Want)
-}
-
-const oob64Want = `inbounds ok 0
+	runOOBPrograms(t, "cg_oob64.wasm", oob64Main, []int{0, 1, 2, 4, 5, 6}, `inbounds ok 0
 pastsize trap
 high trap
 top trap
@@ -418,13 +402,7 @@ snap-top trap
 snap-grow ok 1
 snap-grown-top ok 0
 snap-pastceiling trap
-done`
-
-// TestMemory64DirectAsmOutOfBoundsTraps runs TestMemory64OutOfBoundsAccessTraps
-// with the loads and stores emitted by the direct-asm path, whose bounds
-// checks branch to the bundle's bounds trap.
-func TestMemory64DirectAsmOutOfBoundsTraps(t *testing.T) {
-	runOOBPrograms(t, "cg_oob64.wasm", oob64Main, []int{0, 1, 2, 5, 6}, true, oob64Want)
+done`)
 }
 
 const oob64Main = `package main

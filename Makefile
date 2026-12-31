@@ -16,13 +16,6 @@ TOOL     := GOTOOLCHAIN=go$(TOOLS_GO)+auto go tool -n -modfile=tools/go.mod
 # as a per-function fallback has been deleted; every emitted body now
 # goes through SSA, so the threshold tracks the real per-statement
 # coverage of the live codegen.
-#
-# Recalibrated 85 -> 84 when the own-emitter asm backend (internal/asmgen,
-# ~20k lines) and its codegen+asmgen integration test were removed in
-# favour of the gcasm backend: that integration test contributed broad
-# cross-package coverage which the deleted code no longer needs, leaving
-# live-code coverage at ~84.7%. The gcasm path is instead covered by its
-# own gates plus the transpile end-to-end test and the consumer e2e.
 COVERAGE_THRESHOLD ?= 83
 
 .PHONY: build test test-race test-cover lint vet release release/check install/wat2wasm clean
@@ -54,8 +47,8 @@ test-race:
 # package A is counted as covered when any test (in A or anywhere
 # else) executes it. The default per-package mode would only credit
 # tests inside the package itself, which under-reports packages like
-# internal/asmgen and internal/lower that are exercised primarily
-# through integration tests in internal/codegen.
+# internal/lower that are exercised primarily through integration tests
+# in internal/codegen.
 #
 # `-count=1` forces fresh execution: a CACHED package result merges
 # incomplete coverage data into the -coverpkg profile, silently

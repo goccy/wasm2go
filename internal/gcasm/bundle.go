@@ -17,7 +17,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/goccy/wasm2go/internal/asmgen"
 	"github.com/goccy/wasm2go/internal/asmhost"
 	"github.com/goccy/wasm2go/internal/simdfuse"
 	"github.com/goccy/wasm2go/internal/wasm"
@@ -46,15 +45,9 @@ type BuildStats struct {
 	// inline vs left as marshalled calls (no table entry for the op).
 	SimdSpliced int
 	SimdKept    int
-	// DirectAsm counts functions whose asm body came straight from
-	// the retained SSA (internal/asmgen) instead of the listing
-	// transform; DirectAsmFallback counts retained functions the
-	// direct emitter declined (they took the transform path).
-	DirectAsm int
 	// AsmOverrides counts functions whose feature bodies came from
 	// the project's assembly-override manifest (see asmoverride.go).
-	AsmOverrides      int
-	DirectAsmFallback int
+	AsmOverrides int
 }
 
 // fnSym matches generated function symbols: fn0 (single-package,
@@ -670,9 +663,8 @@ var archSpecs = []archSpec{
 var textArgBytesRe = regexp.MustCompile(`(?m)^TEXT [^,]+, (?:[^$,]+, )?\$-?\d+-(\d+)`)
 
 // declSig renders the Go declaration signature shared by the plain
-// decl, the gated stub decls, and the direct-asm path. Packed
-// boundaries carry only the module pointer; their values ride the
-// per-module scratch.
+// decl and the gated stub decls. Packed boundaries carry only the
+// module pointer; their values ride the per-module scratch.
 func declSig(rel, name string, declParams []wasm.ValType, hasRes bool, res ArgKind, synth map[string]SynthSig) string {
 	var sigB strings.Builder
 	fmt.Fprintf(&sigB, "(m %s", moduleTypeName(rel))
@@ -711,7 +703,6 @@ func buildPkg(
 	ovr map[string]*AsmOverride,
 	cfg Config,
 ) (map[string][]byte, *pkgDecls, error) {
-	directSSA := cfg.DirectAsm
 	selfPath := importPath
 	if rel != "" {
 		selfPath = importPath + "/" + rel
@@ -739,9 +730,9 @@ func buildPkg(
 	spelledRemote := map[string]bool{}
 	pulledRemote := map[string]bool{}
 	// textNames records every captured fn that emitted a TEXT body
-	// (transformed, gated-split, or direct-asm). Together with
-	// fallbackNames it must cover the whole capture — the invariant
-	// the post-loop check below enforces.
+	// (transformed or gated-split). Together with fallbackNames it must
+	// cover the whole capture — the invariant the post-loop check below
+	// enforces.
 	textNames := map[string]bool{}
 	pool := &ConstPool{}
 	types := &TypeTable{}
@@ -866,7 +857,7 @@ func buildPkg(
 			// A path plan 9 cannot spell (e.g. a hyphenated host repo)
 			// or a callee outside the capture keeps the historical
 			// Go-wrapper hop.
-			if fnOwner[cname] == cpkg && asmgen.Plan9AsmPathSafe(cpkg) {
+			if fnOwner[cname] == cpkg && asmhost.Plan9AsmPathSafe(cpkg) {
 				spelledRemote[sym] = true
 				return params, hasRes, res, remoteName(cpkg, cname, m[1], callRefs[sym]), true
 			}
@@ -1015,49 +1006,23 @@ func buildPkg(
 			_, isSynth := synth[name]
 			return !isSynth && (errors.Is(err, errUnsupportedDuff) || errors.Is(err, errUnsupportedJumpTable) || errors.Is(err, errSimdPairUnspliced))
 		}
-		// Direct-asm body: emitted straight from the retained SSA by
-		// internal/asmgen (see emitDirectAsmBody); replaces the
-		// listing transform for this function. The decl matches the
-		// transformed path's shape, so callers see no difference.
-		// Emission shares this package's ConstPool so spliced bodies'
-		// constants intern alongside the transform's.
-		body, isDirect := "", false
-		if df, ok := directSSA[name]; ok {
-			body, isDirect = emitDirectAsmBody(mod, name, df, arch.name, cfg, modOffs, pool, macros, importPath, rel, calleeSig, fnOwner, stats)
-			if !isDirect {
-				stats.DirectAsmFallback++
-			}
+		body, st, err := transformAs(name, false, false)
+		if fallsBack(err) {
+			useGoBody(name)
+			continue
 		}
-		// usesSimd: the body holds instructions of arch.simdVar's level. A
-		// direct-asm one counts population and rounds without testing the
-		// CPU.
-		usesSimd := isDirect
-		if !isDirect {
-			var st SpliceStats
-			var terr error
-			body, st, terr = transformAs(name, false, false)
-			if fallsBack(terr) {
-				useGoBody(name)
-				continue
-			}
-			if terr != nil {
-				return nil, nil, fmt.Errorf("transform %s: %w", f.Name, terr)
-			}
-			splices.Spliced += st.Spliced
-			splices.Kept += st.Kept
-			usesSimd = st.Spliced > 0
+		if err != nil {
+			return nil, nil, fmt.Errorf("transform %s: %w", f.Name, err)
 		}
+		splices.Spliced += st.Spliced
+		splices.Kept += st.Kept
 		sig := declSig(rel, name, declParams, hasRes, res, synth)
 		// emitted records that the function has its assembly.
 		emitted := func() {
 			if strings.Contains(body, arch.jtMarker) {
 				stats.JumpTables++
 			}
-			if isDirect {
-				stats.DirectAsm++
-			} else {
-				stats.Transformed++
-			}
+			stats.Transformed++
 			textNames[name] = true
 			declFunc(name, sig)
 		}
@@ -1068,7 +1033,7 @@ func buildPkg(
 			return nil, nil, fmt.Errorf("transform %s: assembly override %s: the lowered body carries a jump table, which the override split does not support", f.Name, ov.Export)
 		}
 		gated := strings.Contains(body, arch.gatedMarker)
-		if ov == nil && !gated && (!usesSimd || arch.simdVar == "") {
+		if ov == nil && !gated && (st.Spliced == 0 || arch.simdVar == "") {
 			asmB.WriteString(body)
 			asmB.WriteString("\n")
 			emitted()
@@ -1086,14 +1051,6 @@ func buildPkg(
 		argBytes := m[1]
 		type levelBody struct{ featureVar, sym, text string }
 		var levels []levelBody
-		// bodyAs returns the body above under the name sym.
-		bodyAs := func(sym string) (string, error) {
-			if isDirect {
-				return strings.Replace(body, "TEXT ·"+name+"(SB)", "TEXT ·"+sym+"(SB)", 1), nil
-			}
-			text, _, err := transformAs(sym, false, false)
-			return text, err
-		}
 		switch {
 		case ov != nil:
 			if want := abi0ArgBytes(mod.FuncTypeOf(ov.FuncIdx)); argBytes != strconv.Itoa(want) {
@@ -1119,7 +1076,7 @@ func buildPkg(
 			}
 		case gated:
 			sym := name + arch.gatedSuffix
-			text, err := bodyAs(sym)
+			text, _, err := transformAs(sym, false, false)
 			if err != nil {
 				// The same transform succeeded under the function's name.
 				return nil, nil, fmt.Errorf("transform %s (%s): %w", f.Name, sym, err)
@@ -1129,15 +1086,7 @@ func buildPkg(
 		// An override of the splices' own level replaces the lowered body.
 		if len(levels) == 0 || levels[len(levels)-1].featureVar != arch.simdVar {
 			sym := name + arch.portableSuffix
-			var text string
-			var err error
-			if ov == nil && !gated {
-				text, err = bodyAs(sym)
-			} else {
-				var st SpliceStats
-				text, st, err = transformAs(sym, true, false)
-				usesSimd = st.Spliced > 0
-			}
+			text, st, err := transformAs(sym, ov != nil || gated, false)
 			if fallsBack(err) {
 				useGoBody(name+arch.gatedSuffix, sym)
 				continue
@@ -1149,7 +1098,7 @@ func buildPkg(
 				return nil, nil, fmt.Errorf("transform %s: portable twin still contains gated instructions", f.Name)
 			}
 			featureVar := ""
-			if usesSimd {
+			if st.Spliced > 0 {
 				featureVar = arch.simdVar
 			}
 			levels = append(levels, levelBody{featureVar, sym, text})
@@ -1231,7 +1180,7 @@ func buildPkg(
 	// wrappers for every cross-chunk call, so no direct reference to a
 	// fallback fn is ever made and the anchor would be pure dead
 	// weight — skip it there.
-	if len(fallbackNames) > 0 && asmgen.Plan9AsmPathSafe(importPath) {
+	if len(fallbackNames) > 0 && asmhost.Plan9AsmPathSafe(importPath) {
 		var names []string
 		for n := range fallbackNames {
 			names = append(names, n)
@@ -1310,7 +1259,7 @@ func buildPkg(
 				if !known || owner == selfPath {
 					continue
 				}
-				if asmgen.Plan9AsmPathSafe(owner) {
+				if asmhost.Plan9AsmPathSafe(owner) {
 					remoteTramp[tok] = owner
 					continue
 				}
@@ -1417,10 +1366,10 @@ func buildPkg(
 		}
 	}
 	// Never-returning trap targets, one set per package. Messages match
-	// the pure trap helpers. gcasmTrapMemoryOOB, the direct-asm memory64
-	// access trap, panics with the helpers' out-of-bounds trap value
-	// itself, through wasm_trap_memory_oob (base's Wasm_trap_memory_oob
-	// in multi-package output). Only the asm calls them, through their
+	// the pure trap helpers. gcasmTrapMemoryOOB, the trap of a memory64
+	// access, panics with the helpers' out-of-bounds trap value itself,
+	// through wasm_trap_memory_oob (base's Wasm_trap_memory_oob in
+	// multi-package output). Only the asm calls them, through their
 	// macros: a package declares those its asm calls, or every one when
 	// its asm has no macros to tell.
 	trapOOB := "wasm_trap_memory_oob"
@@ -1527,8 +1476,7 @@ func buildPkg(
 	// arch filenames (amd64.s/arm64.s), which — having no prefix
 	// before the arch — get NO implicit GOARCH constraint from the
 	// name (Go 1.4+ only auto-tags files with a non-empty prefix).
-	// This is exactly the header the own-asm backend emitted, and
-	// matches the plain `//go:build <arch>` tag on the decls and
+	// The tag matches the plain `//go:build <arch>` one on the decls and
 	// keepalive files below. The file's body, with the macros before
 	// the text that uses them, goes into the file it includes (see
 	// asmhost.Stub).

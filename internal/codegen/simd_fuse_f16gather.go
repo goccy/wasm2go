@@ -193,7 +193,6 @@ func (fb *fusedTreeBuilder) rewriteF16GatherGroup(tailIdx int, chain [4]int, tab
 	// The offset is 0 if the scalar loads have none.
 	ldArgs := append(slices.Clone(ldBase), simdfuse.Arg{Kind: simdfuse.ArgConst, Const: 0})[:2]
 	fb.nodes = append(fb.nodes, simdfuse.Node{Op: "v128_load16x4_u", Args: ldArgs})
-	fb.nodeVals = append(fb.nodeVals, nil)
 	nl := len(fb.nodes) - 1
 	fb.nodes[tailIdx] = simdfuse.Node{Op: "f16x4_cvt", Args: []simdfuse.Arg{{Kind: simdfuse.ArgNode, Index: nl}}}
 	return true
@@ -556,7 +555,6 @@ func (fb *fusedTreeBuilder) compactDeadNodes(roots []int) []int {
 		remap[i] = -1
 	}
 	var newNodes []simdfuse.Node
-	newNodeVals := fb.nodeVals[:0:0]
 	var place func(i int)
 	place = func(i int) {
 		if remap[i] >= 0 || !live[i] {
@@ -569,7 +567,6 @@ func (fb *fusedTreeBuilder) compactDeadNodes(roots []int) []int {
 		}
 		remap[i] = len(newNodes)
 		newNodes = append(newNodes, fb.nodes[i])
-		newNodeVals = append(newNodeVals, fb.nodeVals[i])
 	}
 	for i := 0; i < n; i++ {
 		place(i)
@@ -582,7 +579,6 @@ func (fb *fusedTreeBuilder) compactDeadNodes(roots []int) []int {
 		}
 	}
 	fb.nodes = newNodes
-	fb.nodeVals = newNodeVals
 	newRoots := make([]int, len(roots))
 	for i, r := range roots {
 		newRoots[i] = remap[r]
@@ -601,7 +597,6 @@ func (fb *fusedTreeBuilder) compactDeadNodes(roots []int) []int {
 	sremap := make([]int, len(fb.scalars))
 	newScalars := fb.scalars[:0:0]
 	newOwner := fb.scalarOwner[:0:0]
-	newSrc := fb.scalarSrc[:0:0]
 	for i := range fb.scalars {
 		if !usedScalar[i] {
 			sremap[i] = -1
@@ -610,7 +605,6 @@ func (fb *fusedTreeBuilder) compactDeadNodes(roots []int) []int {
 		sremap[i] = len(newScalars)
 		newScalars = append(newScalars, fb.scalars[i])
 		newOwner = append(newOwner, fb.scalarOwner[i])
-		newSrc = append(newSrc, fb.scalarSrc[i])
 	}
 	for i := range fb.nodes {
 		for ai := range fb.nodes[i].Args {
@@ -622,7 +616,6 @@ func (fb *fusedTreeBuilder) compactDeadNodes(roots []int) []int {
 	}
 	fb.scalars = newScalars
 	fb.scalarOwner = newOwner
-	fb.scalarSrc = newSrc
 	// The dedup maps hold stale indices now; the rewrite runs after
 	// every walk, so nothing consults them again.
 	fb.scalarDedup = nil

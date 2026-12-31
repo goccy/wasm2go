@@ -1,4 +1,4 @@
-package asmgen
+package asmhost
 
 import "testing"
 

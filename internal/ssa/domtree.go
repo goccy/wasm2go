@@ -178,16 +178,6 @@ func BackEdges(f *Func) [][2]*Block {
 	return edges
 }
 
-// LoopHeaders returns the set of blocks that are the target of at
-// least one back-edge.
-func LoopHeaders(f *Func) map[BlockID]bool {
-	hdrs := map[BlockID]bool{}
-	for _, e := range BackEdges(f) {
-		hdrs[e[1].ID] = true
-	}
-	return hdrs
-}
-
 // IsReducible reports whether f's CFG is reducible — every retreating
 // edge (an edge to an ancestor in the DFS tree) is a back-edge (target
 // dominates source). Structured-control wasm always lowers to a
