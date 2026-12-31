@@ -85,5 +85,32 @@ defer func() {
 m.Run()
 ```
 
+A `context.Context` stops the code through `Interrupt`:
+
+```go
+release := context.AfterFunc(ctx, m.Interrupt)
+defer func() {
+	if !release() {
+		// ctx is done: Run was stopped, or a later call will be. Drop m.
+	}
+}()
+m.Run() // panics with ErrInterrupted after ctx is done
+```
+
+- **Steps, not time**: the stop comes within about 65536 more steps of
+  the code. A host function, `memory.atomic.wait` and a bulk memory
+  instruction such as `memory.fill` take no steps of their own, however
+  long they run.
+- **It stays until it stops a call**: the steps count across calls, so an
+  interrupt that comes too late for one call stops a later one, not
+  always the next.
+- **In the middle of the work**: the instance takes calls again, but its
+  memory and globals are as the stop left them, possibly in the middle
+  of the guest's `malloc`. Use a new instance unless the guest is made
+  for this.
+- **Not with threads**: an interrupt stops only one thread of a guest. If
+  that is one the guest spawned, its panic ends the process, as it does
+  when such a thread reaches the step limit.
+
 Not available together with `-fuse-loops`; a function replaced by an
 [assembly override](asm-overrides.md) takes no steps.

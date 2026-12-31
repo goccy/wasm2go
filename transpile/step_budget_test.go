@@ -14,6 +14,7 @@ import (
 const stepBudgetMain = `package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"runtime"
@@ -113,9 +114,11 @@ func main() {
 		fmt.Println("recursion within ok")
 	}
 
-	// An Interrupt from another goroutine stops an endless loop, while
-	// the garbage collector, which has to stop the loop's goroutine too,
-	// still completes.
+	// The end of a context, which calls Interrupt from another goroutine,
+	// stops an endless loop, while the garbage collector, which has to stop
+	// the loop's goroutine too, still completes.
+	ctx, cancel := context.WithCancel(context.Background())
+	release := context.AfterFunc(ctx, m.Interrupt)
 	go func() {
 		time.Sleep(20 * time.Millisecond)
 		start := time.Now()
@@ -124,9 +127,10 @@ func main() {
 			fmt.Println("gc took", took)
 		}
 		time.Sleep(20 * time.Millisecond)
-		m.Interrupt()
+		cancel()
 	}()
 	r = stopped(func() { m.Spin() })
+	release()
 	if err, ok := r.(error); ok && errors.Is(err, pkg.ErrInterrupted) {
 		fmt.Println("interrupt ok")
 	} else {
