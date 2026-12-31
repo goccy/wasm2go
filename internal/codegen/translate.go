@@ -18,6 +18,7 @@ import (
 
 	"github.com/goccy/wasm2go/internal/asmhost"
 	"github.com/goccy/wasm2go/internal/codegen/sharedimage"
+	"github.com/goccy/wasm2go/internal/defect"
 	"github.com/goccy/wasm2go/internal/lower"
 	"github.com/goccy/wasm2go/internal/simdfuse"
 	"github.com/goccy/wasm2go/internal/ssa"
@@ -3391,7 +3392,7 @@ func (t *translator) emitOneDefinedFunction(funcIdx uint32) ([]ast.Decl, error) 
 	localIdx := funcIdx - t.mod.NumImportedFuncs
 	fn := t.mod.Functions[localIdx]
 	ft := t.mod.Types[fn.TypeIdx]
-	body, err := t.compileBodyViaSSA(funcIdx, fn)
+	body, err := t.compileBodyViaSSA(funcIdx)
 	if err != nil {
 		return nil, fmt.Errorf("ssa: function %d (%s): %w", funcIdx, t.funcName(funcIdx), err)
 	}
@@ -3458,8 +3459,8 @@ func (t *translator) memoryIsShared() bool {
 	return false
 }
 
-func (t *translator) compileBodyViaSSA(funcIdx uint32, fn wasm.Function) (*ast.BlockStmt, error) {
-	_ = fn // body bytes live on the *wasm.Module; kept for API symmetry.
+func (t *translator) compileBodyViaSSA(funcIdx uint32) (body *ast.BlockStmt, err error) {
+	defer defect.Recover(&err) // here, too, for an error that names the function
 	ssaFn, err := lower.LowerFunction(t.mod, funcIdx, t.funcName(funcIdx), t.throwSet)
 	if err != nil {
 		return nil, err
@@ -3604,8 +3605,7 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32, fn wasm.Function) (*ast.B
 	if lower.TailCallsOf(t.mod).Cycle[funcIdx-t.mod.NumImportedFuncs] != 0 {
 		t.goBodies[funcIdx] = true // it calls the loop of the recorded calls
 	}
-	body, err := newSSAEmitter(t).emitFuncBody(ssaFn)
-	if err != nil {
+	if body, err = newSSAEmitter(t).emitFuncBody(ssaFn); err != nil {
 		return nil, fmt.Errorf("%w: emit: %w", lower.ErrSSAUnsupported, err)
 	}
 	if t.memMetrics != nil {

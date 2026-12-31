@@ -2,6 +2,7 @@ package codegen
 
 import (
 	"bytes"
+	"os"
 	"testing"
 
 	"github.com/goccy/wasm2go/internal/testfixture"
@@ -12,8 +13,13 @@ import (
 // fixture's two store loops: one covering a full f16-table range
 // (verifies) and one covering half of it (must not).
 func TestDetectRuntimeTables(t *testing.T) {
-	bin := testfixture.Wasm(t, "f16_init_loop.wat")
-	mod, err := wasm.Parse(bytes.NewReader(bin))
+	src, err := os.ReadFile("../../testdata/f16_init_loop.wat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An import that is not a function has no index among the functions.
+	src = bytes.Replace(src, []byte("(module"), []byte(`(module (import "env" "g" (global i32))`), 1)
+	mod, err := wasm.Parse(bytes.NewReader(testfixture.WasmOf(t, string(src))))
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}

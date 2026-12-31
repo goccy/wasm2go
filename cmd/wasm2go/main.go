@@ -20,7 +20,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/goccy/wasm2go/internal/wasm"
 	"github.com/goccy/wasm2go/transpile"
 )
 
@@ -68,9 +67,9 @@ func main() {
 		r = bufio.NewReader(f)
 	}
 
-	parse := wasm.Parse
+	parse := transpile.Parse
 	if *dwarfLines {
-		parse = wasm.ParseDWARF
+		parse = transpile.ParseDWARF
 	}
 	mod, err := parse(r)
 	if err != nil {
@@ -260,7 +259,7 @@ func (ew *errWriter) Fprintf(format string, args ...any) {
 	_, ew.err = fmt.Fprintf(ew.w, format, args...)
 }
 
-func printSummary(w io.Writer, m *wasm.Module) error {
+func printSummary(w io.Writer, m *transpile.Module) error {
 	ew := &errWriter{w: w}
 	ew.Fprintf("types:    %d\n", len(m.Types))
 	ew.Fprintf("imports:  %d (funcs %d, tables %d, mems %d, globals %d)\n",

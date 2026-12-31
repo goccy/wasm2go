@@ -88,15 +88,10 @@ type structEmitter struct {
 
 // emitStructured renders f as structured Go when the CFG permits.
 // Returns ok=false to signal a fallback to emitMultiBlock.
-func (em *ssaEmitter) emitStructured(f *ssa.Func) (body *ast.BlockStmt, ok bool) {
+func (em *ssaEmitter) emitStructured(f *ssa.Func) (*ast.BlockStmt, bool) {
 	if f.Entry == nil || !ssa.IsReducible(f) {
 		return nil, false
 	}
-	defer func() {
-		if r := recover(); r != nil {
-			body, ok = nil, false
-		}
-	}()
 
 	usage := emit.ComputeValueUsage(f)
 	hoist := emit.ComputeHoist(f, usage)
