@@ -168,6 +168,9 @@ func (r *InstrReader) ReadVecU32() ([]uint32, error) {
 	if err != nil {
 		return nil, err
 	}
+	if int64(n) > int64(len(r.src)-r.pos) { // each has a byte at least
+		return nil, fmt.Errorf("unexpected EOF in a vector of %d", n)
+	}
 	out := make([]uint32, n)
 	for i := range out {
 		v, err := r.ReadU32()
@@ -364,8 +367,8 @@ func (r *InstrReader) SkipImmediates(op byte) error {
 		}
 		return nil
 	case OpRefNull:
-		// reftype byte.
-		if _, err := r.ReadByte(); err != nil {
+		// The heap type, which can be the index of a type.
+		if _, err := r.ReadS33(); err != nil {
 			return err
 		}
 		return nil

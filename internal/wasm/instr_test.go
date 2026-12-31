@@ -147,6 +147,8 @@ func TestInstrReaderMemArgAndVec(t *testing.T) {
 		{0xfd, 0x00, 0x44, 0x00, 0x10},       // v128.load
 		{0xfd, 0x56, 0x42, 0x00, 0x10, 0x01}, // v128.load32_lane
 		{0xfd, 0x5c, 0x42, 0x00, 0x10},       // v128.load32_zero
+		{0xd0, 0x70},                         // ref.null func
+		{0xd0, 0xc0, 0x00},                   // ref.null 64
 	} {
 		r := NewInstrReader(code[1:])
 		if err := r.SkipImmediates(code[0]); err != nil || !r.EOF() {

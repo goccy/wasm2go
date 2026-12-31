@@ -48,6 +48,7 @@ func TestLowerSwitch3(t *testing.T) {
 //	      local.get 0
 //	      br_table 1 0   ;; case0 -> $b (block), default -> $l (loop)
 //	    )
+//	    drop
 //	  )
 //	  i32.const 0)
 //
@@ -64,14 +65,15 @@ func TestLowerBrTableLoopArity(t *testing.T) {
 		// export section: "f" = func0
 		0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x00,
 		// code section
-		0x0a, 0x12, 0x01, // section id, size, func count
-		0x10,       // body size
+		0x0a, 0x13, 0x01, // section id, size, func count
+		0x11,       // body size
 		0x00,       // 0 local decls
 		0x02, 0x40, // block (empty blocktype)
 		0x03, 0x7f, // loop (result i32)
 		0x20, 0x00, // local.get 0
 		0x0e, 0x01, 0x01, 0x00, // br_table [1] default 0
 		0x0b,       // end loop
+		0x1a,       // drop
 		0x0b,       // end block
 		0x41, 0x00, // i32.const 0
 		0x0b, // end func
@@ -108,7 +110,7 @@ func TestLowerBrTableBlockKind(t *testing.T) {
 		0x12,       // body size
 		0x00,       // 0 local decls
 		0x02, 0x40, // block (empty blocktype)
-		0x03, 0x7f, // loop (result i32)
+		0x03, 0x40, // loop (empty blocktype)
 		0x20, 0x00, // local.get 0
 		0x0e, 0x03, 0x01, 0x01, 0x00, 0x00, // br_table [1 1 0] default 0
 		0x0b,       // end loop

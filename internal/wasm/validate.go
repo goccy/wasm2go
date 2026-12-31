@@ -18,9 +18,9 @@ type validator struct {
 	tags    []Tag
 }
 
-// validate returns an error if a declaration of the module, which is all that
-// the module has besides the bodies of its functions, breaks a rule of the
-// specification.
+// validate returns an error if the module breaks a rule of the specification.
+// The declarations, which are all that the module has besides the bodies of its
+// functions, come first: the validation of the bodies relies on them.
 func (m *Module) validate() error {
 	v := validator{Module: m}
 	for _, imp := range m.Imports {
@@ -111,7 +111,7 @@ func (v *validator) validate() error {
 			return fmt.Errorf("data segment %d: %w", i, err)
 		}
 	}
-	return nil
+	return v.validateBodies()
 }
 
 // has returns an error if the module, which has n of the kind, has none with
