@@ -3,6 +3,7 @@ package wasm
 import (
 	"encoding/binary"
 	"math"
+	"slices"
 	"testing"
 )
 
@@ -32,6 +33,29 @@ func TestInstrReaderPosAndSrc(t *testing.T) {
 	}
 	if got := r.Pos(); got != len(src) {
 		t.Errorf("Pos() after full read=%d, want %d", got, len(src))
+	}
+}
+
+// The clauses of a try_table are read by their kind, and skipped with it.
+func TestInstrReaderCatches(t *testing.T) {
+	clauses := []byte{4, 0x00, 5, 1, 0x01, 6, 0x80, 0x01, 0x02, 3, 0x03, 0}
+	r := NewInstrReader(clauses)
+	got, err := r.ReadCatches()
+	want := []Catch{{Tag: 5, Label: 1}, {Ref: true, Tag: 6, Label: 128}, {All: true, Label: 3}, {All: true, Ref: true}}
+	if err != nil || !slices.Equal(got, want) || !r.EOF() {
+		t.Errorf("got %v, %v with %d bytes read; want %v", got, err, r.Pos(), want)
+	}
+	r = NewInstrReader(append([]byte{0x40}, clauses...))
+	if err := r.SkipImmediates(OpTryTable); err != nil || !r.EOF() {
+		t.Errorf("skipped to byte %d: %v", r.Pos(), err)
+	}
+	for n := range clauses {
+		if got, err := NewInstrReader(clauses[:n]).ReadCatches(); err == nil {
+			t.Errorf("%v from the first %d bytes", got, n)
+		}
+	}
+	if got, err := NewInstrReader([]byte{1, 4, 0}).ReadCatches(); err == nil {
+		t.Errorf("%v from a clause of an unknown kind", got)
 	}
 }
 

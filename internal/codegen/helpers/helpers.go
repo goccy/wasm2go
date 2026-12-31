@@ -244,6 +244,22 @@ func wasm_catch(r any) *wasmExc {
 	panic(r)
 }
 
+// exc_ref returns a reference (exnref) to a caught exception: its tag and then
+// the slots of its operands, as the exception state of the module has them.
+func exc_ref(tag int32, vals ...int64) any { return append([]int64{int64(tag)}, vals...) }
+
+// exc_ref_slot returns element i of what exc_ref made, and traps for the null
+// reference.
+func exc_ref_slot(ref any, i int32) int64 {
+	if ref == nil {
+		panic("wasm: null exception reference")
+	}
+	return ref.([]int64)[i]
+}
+
+// They are only called from generated code.
+var _, _ = exc_ref, exc_ref_slot
+
 // wasm_trap_unreachable is only called from generated function bodies
 // (the SSA emitter's BlockUnreachable/OpUnreachable lowering), never
 // from the other helpers in this file.

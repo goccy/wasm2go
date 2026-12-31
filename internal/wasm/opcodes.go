@@ -21,6 +21,12 @@ const (
 	OpDelegate byte = 0x18
 	OpCatchAll byte = 0x19
 
+	// Exception handling as the specification has it (WebAssembly 3.0), with
+	// the throw above: the clauses of a try_table (see Catch) branch to
+	// labels, and throw_ref raises the exception of a reference.
+	OpThrowRef byte = 0x0a
+	OpTryTable byte = 0x1f
+
 	OpEnd          byte = 0x0b
 	OpBr           byte = 0x0c
 	OpBrIf         byte = 0x0d

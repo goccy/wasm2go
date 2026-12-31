@@ -315,6 +315,57 @@ func (ls *lowerState) beginClause(f *ctrlFrame, catchAll bool, tagIdx uint32) (*
 	return handler, nil
 }
 
+// branchToCatches lowers the clauses of f, the try_table whose `end` has just
+// popped it: each branches to its label with the operands of the exception, if
+// it is for one tag, and a reference to the exception, if it asks for one.
+func (ls *lowerState) branchToCatches(f *ctrlFrame) error {
+	if len(f.catches) == 0 || len(f.excDispatch.Preds) == 0 {
+		return nil
+	}
+	defer ls.detour()()
+	f.inHandler = true
+	for _, c := range f.catches {
+		if err := ls.openClause(f, c.All, c.Tag); err != nil {
+			return err
+		}
+		if c.Ref {
+			state := append([]*ssa.Value{f.excSavedTag}, f.excSavedVals...)
+			ls.push(ls.b.NewValueAux(ssa.OpHelperCall, ssa.TypeRef, "exc_ref", state...))
+		}
+		if err := ls.branch(c.Label); err != nil {
+			return err
+		}
+		if c.All {
+			break // nothing reaches a later clause
+		}
+	}
+	return nil
+}
+
+// handleThrowRef raises the exception of a reference again, and traps for a
+// null reference.
+func (ls *lowerState) handleThrowRef() error {
+	ref, err := ls.pop()
+	if err != nil {
+		return err
+	}
+	slot := func(i int) *ssa.Value {
+		return ls.b.NewValueAux(ssa.OpHelperCall, ssa.TypeI64, "exc_ref_slot", ref, ls.b.Const32(int32(i)))
+	}
+	tag := ls.b.NewValue(ssa.OpTrunc64To32, ssa.TypeI32, slot(0))
+	vals := make([]*ssa.Value, ls.excSlots)
+	for i := range vals {
+		vals[i] = slot(1 + i)
+	}
+	if len(vals) == 0 { // no tag, so no exception: the reference was null
+		ls.b.Trap()
+		ls.unreachable = true
+		return nil
+	}
+	ls.raiseAndGo(tag, vals...)
+	return nil
+}
+
 // closeChain finishes a try's clause chain at its `end`: if no catch_all
 // swallowed everything, the fall-through of the last tag test re-arms the
 // flag and forwards the exception outward.
@@ -360,11 +411,7 @@ func (ls *lowerState) forwardExceptions(f *ctrlFrame, target *ssa.Block) error {
 	if len(f.excDispatch.Preds) == 0 {
 		return nil
 	}
-	saved, savedUnreachable, savedStack, savedLocals := ls.b.Current(), ls.unreachable, ls.stack, ls.locals
-	defer func() {
-		ls.b.SetCurrent(saved)
-		ls.unreachable, ls.stack, ls.locals = savedUnreachable, savedStack, savedLocals
-	}()
+	defer ls.detour()()
 	ls.b.SetCurrent(f.excDispatch)
 	ls.unreachable = false
 	if err := ls.resolveIncoming(f.excDispatch, 0, f.stackHeightAtEntry); err != nil {
@@ -372,4 +419,15 @@ func (ls *lowerState) forwardExceptions(f *ctrlFrame, target *ssa.Block) error {
 	}
 	ls.gotoException(target)
 	return nil
+}
+
+// detour returns the function that brings the lowering back to where it is
+// now, after it lowered the dispatch of a try, whose operands and locals
+// resolveIncoming makes anew.
+func (ls *lowerState) detour() (back func()) {
+	block, unreachable, stack, locals := ls.b.Current(), ls.unreachable, ls.stack, ls.locals
+	return func() {
+		ls.b.SetCurrent(block)
+		ls.unreachable, ls.stack, ls.locals = unreachable, stack, locals
+	}
 }

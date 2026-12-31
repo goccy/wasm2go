@@ -267,6 +267,8 @@ type ctrlFrame struct {
 	// `delegate l` targeting one keeps searching outward (a try whose
 	// handler is already running cannot catch again).
 	inHandler bool
+	// catches, for the ctrlTry frame of a try_table, are its clauses.
+	catches []wasm.Catch
 }
 
 type ctrlKind uint8
@@ -329,7 +331,7 @@ func (ls *lowerState) lowerBodyUntil(r *wasm.InstrReader, offset uint32, baseCtr
 			// (which would pop the wrong ctrlFrame and corrupt the
 			// control stack).
 			switch op {
-			case wasm.OpBlock, wasm.OpLoop, wasm.OpIf, wasm.OpTry:
+			case wasm.OpBlock, wasm.OpLoop, wasm.OpIf, wasm.OpTry, wasm.OpTryTable:
 				ls.unreachableDepth++
 				if err := r.SkipImmediates(op); err != nil {
 					return fmt.Errorf("%w: skipping unreachable block-open 0x%02x: %w", ErrSSAUnsupported, op, err)
@@ -458,6 +460,10 @@ func (ls *lowerState) handleOp(op byte, r *wasm.InstrReader) error {
 		return ls.handleDelegate(r)
 	case op == wasm.OpRethrow:
 		return ls.handleRethrow(r)
+	case op == wasm.OpTryTable:
+		return ls.handleTryTable(r)
+	case op == wasm.OpThrowRef:
+		return ls.handleThrowRef()
 	case op == wasm.OpLocalGet:
 		idx, err := r.ReadU32()
 		if err != nil {
@@ -1125,6 +1131,8 @@ func (ls *lowerState) blockType(r *wasm.InstrReader) (bt wasm.FuncType, params [
 		bt.Results = []wasm.ValType{wasm.ValFuncref}
 	case -0x11: // externref (0x6f)
 		bt.Results = []wasm.ValType{wasm.ValExternref}
+	case -0x17: // exnref (0x69)
+		bt.Results = []wasm.ValType{wasm.ValExnref}
 	default: // the index of a function type
 		if t < 0 || t >= int64(len(ls.mod.Types)) {
 			return bt, nil, fmt.Errorf("%w: block type %d", ErrSSAUnsupported, t)
@@ -1148,6 +1156,17 @@ func (ls *lowerState) handleTry(r *wasm.InstrReader) error {
 	}
 	ls.handleTryBranch(len(params), len(bt.Results))
 	return nil
+}
+
+// handleTryTable opens the body of a try_table. Its clauses are lowered at its
+// `end`, by branchToCatches.
+func (ls *lowerState) handleTryTable(r *wasm.InstrReader) error {
+	if err := ls.handleTry(r); err != nil {
+		return err
+	}
+	catches, err := r.ReadCatches()
+	ls.ctrl[len(ls.ctrl)-1].catches = catches
+	return err
 }
 
 // handleDelegate closes a `try ... delegate N` — a try whose protected body
@@ -1279,7 +1298,12 @@ func (ls *lowerState) beginHandler(catchAll bool, tagIdx uint32) error {
 		ssa.AddEdge(cur, f.target)
 	}
 	f.inHandler = true
+	return ls.openClause(f, catchAll, tagIdx)
+}
 
+// openClause makes the block of the next clause of the try f the current one,
+// with the operands of the exception on the stack if it is not a catch_all.
+func (ls *lowerState) openClause(f *ctrlFrame, catchAll bool, tagIdx uint32) error {
 	hBlk, err := ls.beginClause(f, catchAll, tagIdx)
 	if err != nil {
 		return err
@@ -2133,6 +2157,9 @@ func (ls *lowerState) handleEnd() (bool, error) {
 		// The `end` closes the LAST clause into post (the body and earlier
 		// clauses were closed at each catch).
 		ls.captureTryBody(f) // no-op unless this is a handler-less try..end
+		if err := ls.branchToCatches(f); err != nil {
+			return false, err
+		}
 		// No clause matched ⇒ keep propagating. The frame is already popped,
 		// so this resolves to the ENCLOSING context.
 		ls.closeChain(f)
@@ -2345,7 +2372,7 @@ func toSSAType(t wasm.ValType) ssa.Type {
 		return ssa.TypeF64
 	case wasm.ValV128:
 		return ssa.TypeV128
-	case wasm.ValFuncref, wasm.ValExternref:
+	case wasm.ValFuncref, wasm.ValExternref, wasm.ValExnref:
 		return ssa.TypeRef
 	}
 	return ssa.TypeInvalid
