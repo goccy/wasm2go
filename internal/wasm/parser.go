@@ -79,6 +79,10 @@ func parse(r io.Reader, m *Module) (*Module, error) {
 			return nil, fmt.Errorf("section %d: %w", id, err)
 		}
 	}
+	// The translation has no notion of the memory an instruction names.
+	if n := len(m.MemorySpace()); n > 1 {
+		return nil, fmt.Errorf("the module has %d memories; only one is supported", n)
+	}
 	return m, nil
 }
 

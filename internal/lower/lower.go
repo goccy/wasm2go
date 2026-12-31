@@ -841,7 +841,8 @@ func (ls *lowerState) handleFEOp(r *wasm.InstrReader) error {
 	if !ok {
 		return fmt.Errorf("%w: 0xfe sub-opcode 0x%02x not implemented", ErrSSAUnsupported, sub)
 	}
-	if _, err := r.ReadU32(); err != nil { // memarg align (validated upstream)
+	offset, err := ls.memOffset(r)
+	if err != nil {
 		return err
 	}
 	// On a memory64 module the memarg offset is a u64, the address operand
@@ -851,17 +852,9 @@ func (ls *lowerState) handleFEOp(r *wasm.InstrReader) error {
 	helper := spec.helper
 	var offVal *ssa.Value
 	if ls.mem64 {
-		offset, err := r.ReadU64()
-		if err != nil {
-			return err
-		}
 		offVal = ls.b.Const64(int64(offset))
 		helper += "_m64"
 	} else {
-		offset, err := r.ReadU32()
-		if err != nil {
-			return err
-		}
 		offVal = ls.b.Const32(int32(offset))
 	}
 	extras := make([]*ssa.Value, spec.extra)

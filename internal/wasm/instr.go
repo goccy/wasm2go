@@ -140,11 +140,23 @@ func (r *InstrReader) ReadF64() (float64, error) {
 // ReadMemArg reads (align: u32, offset: u64). Both are unsigned
 // LEB128; the offset is 64-bit so memory64 memargs decode losslessly.
 // That one of a 32-bit memory has no more than 32 bits is for the caller
-// to verify.
+// to verify. The index of the memory, which may stand between them, can only
+// be that of the one memory a module has.
 func (r *InstrReader) ReadMemArg() (align uint32, offset uint64, err error) {
 	align, err = r.ReadU32()
 	if err != nil {
 		return
+	}
+	const hasIndex = 0x40
+	if align&hasIndex != 0 {
+		align &^= hasIndex
+		var idx uint32
+		if idx, err = r.ReadU32(); err == nil && idx != 0 {
+			err = fmt.Errorf("access to memory %d", idx)
+		}
+		if err != nil {
+			return
+		}
 	}
 	offset, err = r.ReadU64()
 	return
@@ -185,11 +197,8 @@ func (r *InstrReader) SkipImmediates(op byte) error {
 			_, err := r.ReadByte()
 			return err
 		}
-		if sub <= 0x4e { // wait/notify/loads/stores/RMWs: memarg (align, offset)
-			if _, err := r.ReadU32(); err != nil {
-				return err
-			}
-			_, err := r.ReadU64()
+		if sub <= 0x4e { // wait/notify/loads/stores/RMWs: memarg
+			_, _, err := r.ReadMemArg()
 			return err
 		}
 		return fmt.Errorf("unknown 0xfe sub-opcode 0x%02x", sub)
@@ -203,17 +212,10 @@ func (r *InstrReader) SkipImmediates(op byte) error {
 		if err != nil {
 			return err
 		}
-		skipMemarg := func() error {
-			if _, err := r.ReadU32(); err != nil {
-				return err
-			}
-			// The offset is u64 so memory64 memargs skip losslessly.
-			_, err := r.ReadU64()
-			return err
-		}
 		switch {
 		case sub <= 0x0b: // v128.load*, v128.store
-			return skipMemarg()
+			_, _, err := r.ReadMemArg()
+			return err
 		case sub == 0x0c || sub == 0x0d: // v128.const, i8x16.shuffle
 			for i := 0; i < 16; i++ {
 				if _, err := r.ReadByte(); err != nil {
@@ -225,13 +227,14 @@ func (r *InstrReader) SkipImmediates(op byte) error {
 			_, err := r.ReadByte()
 			return err
 		case sub >= 0x54 && sub <= 0x5b: // v128.load/store N_lane
-			if err := skipMemarg(); err != nil {
+			if _, _, err := r.ReadMemArg(); err != nil {
 				return err
 			}
 			_, err := r.ReadByte()
 			return err
 		case sub == 0x5c || sub == 0x5d: // v128.load32_zero / load64_zero
-			return skipMemarg()
+			_, _, err := r.ReadMemArg()
+			return err
 		case sub <= 0xff: // plain lane / arithmetic ops
 			return nil
 		}
@@ -393,19 +396,12 @@ func (r *InstrReader) SkipImmediates(op byte) error {
 		}
 		return nil
 	}
-	// Memory ops: align (u32) + offset (u64, so memory64 memargs skip
-	// losslessly). Range covers 0x28..0x40 (loads, stores, memory.size,
-	// memory.grow). The MemSize/MemGrow cases above handle 0x3f/0x40
+	// Loads and stores. The MemSize/MemGrow cases above handle 0x3f/0x40
 	// explicitly with the single reserved byte; the switch returns
 	// before we reach here for those opcodes.
 	if op >= 0x28 && op <= 0x3e {
-		if _, err := r.ReadU32(); err != nil {
-			return err
-		}
-		if _, err := r.ReadU64(); err != nil {
-			return err
-		}
-		return nil
+		_, _, err := r.ReadMemArg()
+		return err
 	}
 	// Numeric ops have no immediates (they all read from the stack).
 	if op >= 0x45 && op <= 0xC4 {

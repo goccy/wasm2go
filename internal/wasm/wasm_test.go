@@ -668,6 +668,26 @@ func TestParseSectionOrder(t *testing.T) {
 	}
 }
 
+// A module with more than one memory is refused.
+func TestParseSeveralMemories(t *testing.T) {
+	imported := func(n byte) []byte {
+		payload := []byte{n}
+		for range n {
+			payload = append(payload, 1, 'm', 1, 'm', byte(wasm.ImportMemory), 0, 1)
+		}
+		return encodeSection(2, payload)
+	}
+	defined := func(n byte) []byte {
+		return encodeSection(5, append([]byte{n}, bytes.Repeat([]byte{0, 1}, int(n))...))
+	}
+	for _, tc := range []struct{ imported, defined byte }{{0, 0}, {1, 0}, {0, 1}, {2, 0}, {1, 1}, {0, 2}} {
+		_, err := parseBytes(buildModule(imported(tc.imported), defined(tc.defined)))
+		if refused, want := err != nil, tc.imported+tc.defined > 1; refused != want {
+			t.Errorf("%d imported and %d defined memories: %v", tc.imported, tc.defined, err)
+		}
+	}
+}
+
 // A constant expression is read as the one constant it gives.
 func TestParseFoldsConstExprs(t *testing.T) {
 	const i32, i64, f64, v128 = 0x7f, 0x7e, 0x7c, 0x7b

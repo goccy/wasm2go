@@ -109,6 +109,26 @@ func TestInstrReaderMemArgAndVec(t *testing.T) {
 	if err != nil || align != 2 || offset != 16 {
 		t.Errorf("ReadMemArg=(%d,%d,%v) want (2,16,nil)", align, offset, err)
 	}
+	// The same with the index of the memory, 0 and 1.
+	align, offset, err = NewInstrReader([]byte{0x42, 0x00, 0x10}).ReadMemArg()
+	if err != nil || align != 2 || offset != 16 {
+		t.Errorf("with the memory 0, ReadMemArg=(%d,%d,%v) want (2,16,nil)", align, offset, err)
+	}
+	if _, _, err = NewInstrReader([]byte{0x42, 0x01, 0x10}).ReadMemArg(); err == nil {
+		t.Error("ReadMemArg takes an access to the memory 1")
+	}
+	for _, code := range [][]byte{
+		{0x28, 0x42, 0x00, 0x10},             // i32.load
+		{0xfe, 0x10, 0x42, 0x00, 0x10},       // i32.atomic.load
+		{0xfd, 0x00, 0x44, 0x00, 0x10},       // v128.load
+		{0xfd, 0x56, 0x42, 0x00, 0x10, 0x01}, // v128.load32_lane
+		{0xfd, 0x5c, 0x42, 0x00, 0x10},       // v128.load32_zero
+	} {
+		r := NewInstrReader(code[1:])
+		if err := r.SkipImmediates(code[0]); err != nil || !r.EOF() {
+			t.Errorf("SkipImmediates of % x stops at %d: %v", code, r.Pos()+1, err)
+		}
+	}
 	// vec of u32: count=3, then 10,20,30.
 	rv := NewInstrReader([]byte{0x03, 0x0a, 0x14, 0x1e})
 	vec, err := rv.ReadVecU32()
