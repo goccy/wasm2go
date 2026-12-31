@@ -1,5 +1,5 @@
 // Package ssa — additional tests to raise statement coverage to ≥85%.
-// Covers: Type methods, Op methods, FuncBuilder panics, Compact/CountValues,
+// Covers: Type methods, Op methods, FuncBuilder errors, Compact/CountValues,
 // Verify invariants, PruneDeadBlocks, domtree functions, MemMetrics helpers,
 // print edge cases, memclass helpers.
 package ssa
@@ -217,14 +217,11 @@ func TestValueHasSideEffectHelper(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// FuncBuilder panics and uncovered paths
+// FuncBuilder errors and uncovered paths
 // ---------------------------------------------------------------------------
 
 func TestFuncBuilderCurrent(t *testing.T) {
 	b := NewFuncBuilder("f", FuncSig{})
-	if b.Current() != nil {
-		t.Error("Current() should be nil initially")
-	}
 	blk := b.NewBlock(BlockPlain)
 	b.SetCurrent(blk)
 	if b.Current() != blk {
@@ -258,67 +255,43 @@ func TestFuncBuilderLinkPlain(t *testing.T) {
 	}
 }
 
-func TestFuncBuilderNewValuePanic(t *testing.T) {
-	defer func() {
-		if r := recover(); r == nil {
-			t.Error("NewValue with no current block should panic")
-		}
-	}()
-	b := NewFuncBuilder("panic", FuncSig{})
-	b.NewValue(OpConst32, TypeI32)
-}
-
-func TestFuncBuilderNewValueAuxIntPanic(t *testing.T) {
-	defer func() {
-		if r := recover(); r == nil {
-			t.Error("NewValueAuxInt with no current block should panic")
-		}
-	}()
-	b := NewFuncBuilder("panic2", FuncSig{})
-	b.NewValueAuxInt(OpConst32, TypeI32, 0)
-}
-
-func TestFuncBuilderNewValueAuxPanic(t *testing.T) {
-	defer func() {
-		if r := recover(); r == nil {
-			t.Error("NewValueAux with no current block should panic")
-		}
-	}()
-	b := NewFuncBuilder("panic3", FuncSig{})
-	b.NewValueAux(OpCallDirect, TypeI32, "fn")
-}
-
-func TestFuncBuilderLinkPlainPanic(t *testing.T) {
-	defer func() {
-		if r := recover(); r == nil {
-			t.Error("LinkPlain with no current block should panic")
-		}
-	}()
-	b := NewFuncBuilder("panic4", FuncSig{})
-	dummy := b.NewBlock(BlockRet)
-	b.LinkPlain(dummy)
-}
-
-func TestFuncBuilderLinkIfPanic(t *testing.T) {
-	defer func() {
-		if r := recover(); r == nil {
-			t.Error("LinkIf with no current block should panic")
-		}
-	}()
-	b := NewFuncBuilder("panic5", FuncSig{})
-	thenB := b.NewBlock(BlockRet)
-	elseB := b.NewBlock(BlockRet)
-	b.LinkIf(nil, thenB, elseB)
-}
-
-func TestFuncBuilderFinishRetPanic(t *testing.T) {
-	defer func() {
-		if r := recover(); r == nil {
-			t.Error("FinishRet with no current block should panic")
-		}
-	}()
-	b := NewFuncBuilder("panic6", FuncSig{})
-	b.FinishRet()
+// TestFuncBuilderErr adds to a function that has no current block, which is an
+// error, and stays one.
+func TestFuncBuilderErr(t *testing.T) {
+	cond := &Value{Op: OpConst32, Type: TypeI32}
+	for name, add := range map[string]func(*FuncBuilder){
+		"NewValue":       func(b *FuncBuilder) { b.NewValue(OpConst32, TypeI32) },
+		"NewValueAuxInt": func(b *FuncBuilder) { b.NewValueAuxInt(OpConst32, TypeI32, 1) },
+		"NewValueAux":    func(b *FuncBuilder) { b.NewValueAux(OpCallDirect, TypeI32, "fn") },
+		"LinkPlain":      func(b *FuncBuilder) { b.LinkPlain(&Block{}) },
+		"LinkIf":         func(b *FuncBuilder) { b.LinkIf(cond, &Block{}, &Block{}) },
+		"FinishRet":      func(b *FuncBuilder) { b.FinishRet() },
+		"FinishThrow":    func(b *FuncBuilder) { b.FinishThrow(0) },
+		"FinishRethrow":  func(b *FuncBuilder) { b.FinishRethrow() },
+		"Trap":           func(b *FuncBuilder) { b.Trap() },
+		"Current":        func(b *FuncBuilder) { b.Current() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := NewFuncBuilder("f", FuncSig{})
+			blk := b.NewBlock(BlockPlain)
+			b.SetCurrent(blk)
+			add(b)
+			if err := b.Err(); err != nil {
+				t.Errorf("with a current block: %v", err)
+			}
+			b = NewFuncBuilder("f", FuncSig{})
+			add(b)
+			add(b)
+			if b.Err() == nil {
+				t.Error("without a current block: no error")
+			}
+			b.SetCurrent(b.NewBlock(BlockPlain))
+			add(b)
+			if b.Err() == nil {
+				t.Error("a later block drops the error")
+			}
+		})
+	}
 }
 
 // ---------------------------------------------------------------------------

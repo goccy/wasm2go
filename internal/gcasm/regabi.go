@@ -25,6 +25,9 @@ const (
 	// register-assigns arrays, so v128 params and results are always
 	// stack-assigned on both sides — the call marshal copies 16 bytes.
 	ArgV128
+	// ArgRef is a reference, an interface value. No assembly has one: a
+	// function with one keeps its Go body.
+	ArgRef
 )
 
 // amd64 ABIInternal register sequences (go/src/cmd/compile/abi-internal.md).

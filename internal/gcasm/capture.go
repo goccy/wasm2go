@@ -90,6 +90,8 @@ var (
 	dataRe  = regexp.MustCompile(`^([^\s]+) SRODATA (?:static )?(?:dupok )?size=(\d+)(?: align=0x[0-9a-f]+)?$`)
 	hexRe   = regexp.MustCompile(`^\t0x[0-9a-f]+ ((?:[0-9a-f]{2} )+)`)
 	relocRe = regexp.MustCompile(`^\trel (\d+)\+(\d+) t=R_ADDR ([^\s]+)\+(\d+)$`)
+	// A message of the compiler or the assembler, with its position.
+	errLineRe = regexp.MustCompile(`^[^\s#].*\.(go|s):[0-9]+(:[0-9]+)?: `)
 )
 
 // ParseListing parses `go tool compile -S` output (as produced via
@@ -202,7 +204,6 @@ func ParseListing(listing string) ([]*Fn, []*DataSym, error) {
 // file:line:col messages, go's own tool complaints) instead of trying to
 // enumerate every listing shape there is.
 func diagnostics(b []byte) string {
-	errLine := regexp.MustCompile(`^[^\s#].*\.(go|s):[0-9]+(:[0-9]+)?: `)
 	var diag []string
 	for _, ln := range strings.Split(string(b), "\n") {
 		switch {
@@ -212,7 +213,7 @@ func diagnostics(b []byte) string {
 			strings.HasPrefix(ln, "compile: "),
 			strings.HasPrefix(ln, "asm: "),
 			strings.HasPrefix(ln, "link: "),
-			errLine.MatchString(ln):
+			errLineRe.MatchString(ln):
 			diag = append(diag, ln)
 		}
 	}

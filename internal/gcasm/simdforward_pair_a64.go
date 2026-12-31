@@ -145,12 +145,14 @@ func a64ForwardPairTransfers(body string) string {
 							// register (the previous op's result that
 							// gc round-tripped through GPRs): one
 							// vector copy replaces both transfers.
-							if src, ok := p.findVreg(want, wantHi, vk); ok && vk >= 0 {
-								out = append(out, fmt.Sprintf("	WORD $0x%08x // mov v%d.16b, v%d.16b (pair fwd)", a64VregMovEnc(vk, src), vk, src))
-								p.vlo[vk] = want
-								p.vhi[vk] = wantHi
-								i++
-								continue
+							if src, ok := p.findVreg(want, wantHi, vk); ok {
+								if enc, ok := a64VregMovEnc(vk, src); ok {
+									out = append(out, fmt.Sprintf("	WORD $0x%08x // mov v%d.16b, v%d.16b (pair fwd)", enc, vk, src))
+									p.vlo[vk] = want
+									p.vhi[vk] = wantHi
+									i++
+									continue
+								}
 							}
 							p.vlo[vk] = want
 							p.vhi[vk] = wantHi

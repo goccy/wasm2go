@@ -255,9 +255,11 @@ func a64ForwardSimdSlots(body string) string {
 			if srcReg, ok := fwdFindFreg(st, v, freg); ok {
 				// mov v<freg>.16b, v<src>.16b (ORR): value is in
 				// another V register.
-				out = append(out, fmt.Sprintf("\tWORD $0x%08x // mov v%d.16b, v%d.16b (fwd)", a64VregMovEnc(freg, srcReg), freg, srcReg))
-				st.fregVal[freg] = v
-				continue
+				if enc, ok := a64VregMovEnc(freg, srcReg); ok {
+					out = append(out, fmt.Sprintf("\tWORD $0x%08x // mov v%d.16b, v%d.16b (fwd)", enc, freg, srcReg))
+					st.fregVal[freg] = v
+					continue
+				}
 			}
 			st.fregVal[freg] = v
 			out = append(out, l)

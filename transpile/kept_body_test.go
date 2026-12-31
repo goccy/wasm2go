@@ -42,3 +42,27 @@ func main() {
 `
 	requireOfEachLayout(t, bin, src, "8 4\n3\n43")
 }
+
+// A function that returns a reference stays Go, too, even if it has none in its
+// body and nothing else supports the type of the reference.
+func TestKeptBodyReturnsReference(t *testing.T) {
+	bin := []byte("\x00asm\x01\x00\x00\x00" +
+		"\x01\x05\x01\x60\x00\x01\x6e" + // type [] -> [anyref]
+		"\x03\x02\x01\x00" +
+		"\x07\x05\x01\x01f\x00\x00" +
+		"\x0a\x05\x01\x03\x00\x00\x0b") // unreachable
+	const src = `package main
+
+import (
+	"fmt"
+
+	"m64test/pkg"
+)
+
+func main() {
+	defer func() { fmt.Println(recover()) }()
+	pkg.F(pkg.New())
+}
+`
+	requireOfEachLayout(t, bin, src, "wasm: unreachable")
+}

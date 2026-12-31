@@ -44,21 +44,21 @@ func TestLoadSpec(t *testing.T) {
 	type tc struct {
 		op   ssa.Op
 		typ  ssa.Type
-		elem string
+		elem memElem
 		cast string
 	}
 	cases := []tc{
-		{ssa.OpLoad8U, ssa.TypeI32, "uint8", "int32"},
-		{ssa.OpLoad8S, ssa.TypeI32, "int8", "int32"},
-		{ssa.OpLoad8U, ssa.TypeI64, "uint8", "int64"},
-		{ssa.OpLoad16U, ssa.TypeI32, "uint16", "int32"},
-		{ssa.OpLoad16S, ssa.TypeI32, "int16", "int32"},
-		{ssa.OpLoad32, ssa.TypeI32, "int32", ""},
-		{ssa.OpLoad32U, ssa.TypeI64, "uint32", "int64"},
-		{ssa.OpLoad32S, ssa.TypeI64, "int32", "int64"},
-		{ssa.OpLoad64, ssa.TypeI64, "int64", ""},
-		{ssa.OpLoadF32, ssa.TypeF32, "float32", ""},
-		{ssa.OpLoadF64, ssa.TypeF64, "float64", ""},
+		{ssa.OpLoad8U, ssa.TypeI32, memElem{"uint8", 1}, "int32"},
+		{ssa.OpLoad8S, ssa.TypeI32, memElem{"int8", 1}, "int32"},
+		{ssa.OpLoad8U, ssa.TypeI64, memElem{"uint8", 1}, "int64"},
+		{ssa.OpLoad16U, ssa.TypeI32, memElem{"uint16", 2}, "int32"},
+		{ssa.OpLoad16S, ssa.TypeI32, memElem{"int16", 2}, "int32"},
+		{ssa.OpLoad32, ssa.TypeI32, memElem{"int32", 4}, ""},
+		{ssa.OpLoad32U, ssa.TypeI64, memElem{"uint32", 4}, "int64"},
+		{ssa.OpLoad32S, ssa.TypeI64, memElem{"int32", 4}, "int64"},
+		{ssa.OpLoad64, ssa.TypeI64, memElem{"int64", 8}, ""},
+		{ssa.OpLoadF32, ssa.TypeF32, memElem{"float32", 4}, ""},
+		{ssa.OpLoadF64, ssa.TypeF64, memElem{"float64", 8}, ""},
 	}
 	for _, c := range cases {
 		t.Run(c.op.String(), func(t *testing.T) {
@@ -72,7 +72,7 @@ func TestLoadSpec(t *testing.T) {
 				t.Fatalf("loadSpec returned !ok for %v", c.op)
 			}
 			if spec.elemType != c.elem {
-				t.Errorf("elemType = %q, want %q", spec.elemType, c.elem)
+				t.Errorf("elemType = %v, want %v", spec.elemType, c.elem)
 			}
 			if spec.outerCast != c.cast {
 				t.Errorf("outerCast = %q, want %q", spec.outerCast, c.cast)
@@ -89,19 +89,19 @@ func TestStoreSpec(t *testing.T) {
 	type tc struct {
 		op     ssa.Op
 		valTyp ssa.Type
-		elem   string
+		elem   memElem
 		valSrc string
 	}
 	cases := []tc{
-		{ssa.OpStore8, ssa.TypeI32, "uint8", "int32"},
-		{ssa.OpStore8, ssa.TypeI64, "uint8", "int64"},
-		{ssa.OpStore16, ssa.TypeI32, "uint16", "int32"},
-		{ssa.OpStore16, ssa.TypeI64, "uint16", "int64"},
-		{ssa.OpStore32, ssa.TypeI32, "int32", "int32"},  // i32.store: no cast
-		{ssa.OpStore32, ssa.TypeI64, "uint32", "int64"}, // i64.store32: narrowing
-		{ssa.OpStore64, ssa.TypeI64, "int64", "int64"},
-		{ssa.OpStoreF32, ssa.TypeF32, "float32", "float32"},
-		{ssa.OpStoreF64, ssa.TypeF64, "float64", "float64"},
+		{ssa.OpStore8, ssa.TypeI32, memElem{"uint8", 1}, "int32"},
+		{ssa.OpStore8, ssa.TypeI64, memElem{"uint8", 1}, "int64"},
+		{ssa.OpStore16, ssa.TypeI32, memElem{"uint16", 2}, "int32"},
+		{ssa.OpStore16, ssa.TypeI64, memElem{"uint16", 2}, "int64"},
+		{ssa.OpStore32, ssa.TypeI32, memElem{"int32", 4}, "int32"},  // i32.store: no cast
+		{ssa.OpStore32, ssa.TypeI64, memElem{"uint32", 4}, "int64"}, // i64.store32: narrowing
+		{ssa.OpStore64, ssa.TypeI64, memElem{"int64", 8}, "int64"},
+		{ssa.OpStoreF32, ssa.TypeF32, memElem{"float32", 4}, "float32"},
+		{ssa.OpStoreF64, ssa.TypeF64, memElem{"float64", 8}, "float64"},
 	}
 	for _, c := range cases {
 		t.Run(c.op.String()+"/"+c.valTyp.String(), func(t *testing.T) {
@@ -126,7 +126,7 @@ func TestStoreSpec(t *testing.T) {
 				t.Fatalf("storeSpec returned !ok for %v", c.op)
 			}
 			if spec.elemType != c.elem {
-				t.Errorf("elemType = %q, want %q", spec.elemType, c.elem)
+				t.Errorf("elemType = %v, want %v", spec.elemType, c.elem)
 			}
 			if spec.valSrcType != c.valSrc {
 				t.Errorf("valSrcType = %q, want %q", spec.valSrcType, c.valSrc)

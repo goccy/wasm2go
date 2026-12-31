@@ -63,7 +63,7 @@ func (ls *lowerState) propagateBlock() *ssa.Block {
 // The operand stack at the branch is whatever the call left; the exception
 // edge carries no operands (they unwind), so only the locals are recorded
 // for the dispatch block's phis.
-func (ls *lowerState) emitExcCheck() {
+func (ls *lowerState) emitExcCheck() error {
 	excBlk := ls.excTarget(0)
 	if excBlk != nil {
 		ls.recordIncoming(excBlk, 0)
@@ -84,12 +84,7 @@ func (ls *lowerState) emitExcCheck() {
 	// The continuation inherits the pre-branch state verbatim; resolving
 	// its single incoming edge keeps the phi bookkeeping uniform.
 	base := 0 // the continuation consumes no operands; resolve from the full stack
-	if err := ls.resolveIncoming(cont, len(ls.stack), base); err != nil {
-		// resolveIncoming only fails on inconsistent bookkeeping, which
-		// would be a lowering bug; surface it through the recover in
-		// LowerFunction rather than silently continuing.
-		panic(err)
-	}
+	return ls.resolveIncoming(cont, len(ls.stack), base)
 }
 
 // mayThrowCall reports whether a direct call to funcIdx needs a post-call

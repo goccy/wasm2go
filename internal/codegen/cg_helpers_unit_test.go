@@ -61,16 +61,16 @@ func TestParseFnDeclName(t *testing.T) {
 	}
 }
 
-// TestIsChunkPkgName covers the `pN` chunk-package-name predicate.
-func TestIsChunkPkgName(t *testing.T) {
-	for _, in := range []string{"p0", "p12", "p999"} {
-		if !isChunkPkgName(in) {
-			t.Errorf("isChunkPkgName(%q) should be true", in)
+// TestChunkPkgIndex covers the index in the name `pN` of a chunk's package.
+func TestChunkPkgIndex(t *testing.T) {
+	for in, want := range map[string]int{"p0": 0, "p12": 12, "p999": 999} {
+		if got, ok := chunkPkgIndex(in); !ok || got != want {
+			t.Errorf("chunkPkgIndex(%q) = %d, %v, want %d", in, got, ok, want)
 		}
 	}
-	for _, in := range []string{"p", "px", "base", "0p", "", "P3"} {
-		if isChunkPkgName(in) {
-			t.Errorf("isChunkPkgName(%q) should be false", in)
+	for _, in := range []string{"p", "px", "p-1", "p+1", "p1_0", "base", "0p", "", "P3", "p99999999999999999999"} {
+		if _, ok := chunkPkgIndex(in); ok {
+			t.Errorf("chunkPkgIndex(%q) should be no index", in)
 		}
 	}
 }

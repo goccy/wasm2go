@@ -107,6 +107,29 @@ func TestX64FusedPoolCapacity(t *testing.T) {
 	}
 }
 
+// So must a tree with more float arguments than there are registers for them on
+// arm64, and a copy from or to a register that does not exist.
+func TestA64FusedRegisterCapacity(t *testing.T) {
+	tree := &simdfuse.Tree{
+		Name:      "simd_p_fx4",
+		NumFloats: 17,
+		Nodes:     []simdfuse.Node{{Op: "f32x4_splat", Args: []simdfuse.Arg{{Kind: simdfuse.ArgFloat, Index: 16}}}},
+	}
+	spliced, _, err := a64SpliceFused(&strings.Builder{}, tree, &ConstPool{}, fuseTestOffs, false)
+	if spliced || !errors.Is(err, errFusedCapacity) {
+		t.Errorf("17 float arguments: %v, %v, want errFusedCapacity", spliced, err)
+	}
+	for _, regs := range [][2]int{{32, 0}, {0, 32}, {-1, 0}, {0, -1}} {
+		if err := a64VecCopy(&strings.Builder{}, regs[0], regs[1]); !errors.Is(err, errFusedCapacity) {
+			t.Errorf("a copy of v%d to v%d: %v, want errFusedCapacity", regs[1], regs[0], err)
+		}
+	}
+	var b strings.Builder
+	if err := a64VecCopy(&b, 31, 30); err != nil || !strings.Contains(b.String(), "WORD $0x4ebe1fdf") {
+		t.Errorf("a copy of v30 to v31: %v, %q", err, b.String())
+	}
+}
+
 // Registrations from a transform attempt that later fell back must
 // leave the jump-table spec set: their stubs are absent from the
 // emitted asm, and a stale spec sends the generated init's signature

@@ -12,6 +12,9 @@ linters:
     # instead of %w, and returning nil while err is non-nil.
     - errcheck
     - errorlint
+    # The translator is a library: what goes wrong in it is an error, never a
+    # panic of the program that uses it.
+    - forbidigo
     - govet
     - ineffassign
     - nilerr
@@ -28,7 +31,16 @@ linters:
       errorf: true
       asserts: true
       comparison: true
+    forbidigo:
+      forbid:
+        - pattern: ^panic$
+          msg: return an error
   exclusions:
+    rules:
+      # A panic is the trap of a translated module, whose code these files
+      # are, and the failure of a test.
+      - linters: [forbidigo]
+        path: ^internal/codegen/(helpers/|wasip1_native)|^internal/testfixture/|_test\.go$
     presets:
       - comments
       - common-false-positives

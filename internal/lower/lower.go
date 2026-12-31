@@ -108,6 +108,9 @@ func LowerFunction(mod *wasm.Module, funcIdx uint32, name string, throwSet *Thro
 	if err := ls.lowerBody(r, fn.Offset); err != nil {
 		return nil, err
 	}
+	if err := b.Err(); err != nil {
+		return nil, fmt.Errorf("%w: fn%d: %w", ErrSSAUnsupported, funcIdx, err)
+	}
 	if mutableLocals {
 		b.Func().MutableLocals = true
 		b.Func().LocalTypes = localTypes
@@ -641,36 +644,6 @@ func (ls *lowerState) handleOp(op byte, r *wasm.InstrReader) error {
 		}
 		ls.push(ls.b.NewValueAuxInt(ssa.OpConstF64, ssa.TypeF64, int64(math.Float64bits(v))))
 		return nil
-	case isSimpleBinary(op):
-		rhs, err := ls.pop()
-		if err != nil {
-			return err
-		}
-		lhs, err := ls.pop()
-		if err != nil {
-			return err
-		}
-		ssaOp, ssaType := simpleBinaryOp(op)
-		// gt / ge wasm ops compile to the same SSA op as lt / le with
-		// swapped arguments. simpleBinaryOp signals this via the
-		// inverted mapping; we swap here.
-		if isGtGe(op) {
-			lhs, rhs = rhs, lhs
-		}
-		ls.push(ls.b.NewValue(ssaOp, ssaType, lhs, rhs))
-		return nil
-	case isHelperBinary(op):
-		rhs, err := ls.pop()
-		if err != nil {
-			return err
-		}
-		lhs, err := ls.pop()
-		if err != nil {
-			return err
-		}
-		spec := helperBinarySpec(op)
-		ls.push(ls.b.NewValueAux(ssa.OpHelperCall, spec.resType, spec.helper, lhs, rhs))
-		return nil
 	case op == wasm.OpI32Eqz || op == wasm.OpI64Eqz:
 		// eqz is a first-class comparison against zero, not a helper
 		// call: OpEq{32,64}(x, 0) with a TypeBool result. This lets a
@@ -690,20 +663,50 @@ func (ls *lowerState) handleOp(op byte, r *wasm.InstrReader) error {
 			ls.push(ls.b.NewValue(ssa.OpEq64, ssa.TypeBool, x, ls.b.Const64(0)))
 		}
 		return nil
-	case isHelperUnary(op):
-		x, err := ls.pop()
-		if err != nil {
-			return err
-		}
-		spec := helperUnarySpec(op)
-		ls.push(ls.b.NewValueAux(ssa.OpHelperCall, spec.resType, spec.helper, x))
-		return nil
 	case op == wasm.OpPrefixFC:
 		return ls.handleFCOp(r)
 	case op == wasm.OpPrefixFD:
 		return ls.handleFDOp(r)
 	case op == wasm.OpPrefixFE:
 		return ls.handleFEOp(r)
+	}
+	if ssaOp, ssaType := simpleBinaryOp(op); ssaOp != ssa.OpInvalid {
+		rhs, err := ls.pop()
+		if err != nil {
+			return err
+		}
+		lhs, err := ls.pop()
+		if err != nil {
+			return err
+		}
+		// gt / ge wasm ops compile to the same SSA op as lt / le with
+		// swapped arguments. simpleBinaryOp signals this via the
+		// inverted mapping; we swap here.
+		if isGtGe(op) {
+			lhs, rhs = rhs, lhs
+		}
+		ls.push(ls.b.NewValue(ssaOp, ssaType, lhs, rhs))
+		return nil
+	}
+	if spec := helperBinarySpec(op); spec.helper != "" {
+		rhs, err := ls.pop()
+		if err != nil {
+			return err
+		}
+		lhs, err := ls.pop()
+		if err != nil {
+			return err
+		}
+		ls.push(ls.b.NewValueAux(ssa.OpHelperCall, spec.resType, spec.helper, lhs, rhs))
+		return nil
+	}
+	if spec := helperUnarySpec(op); spec.helper != "" {
+		x, err := ls.pop()
+		if err != nil {
+			return err
+		}
+		ls.push(ls.b.NewValueAux(ssa.OpHelperCall, spec.resType, spec.helper, x))
+		return nil
 	}
 	return fmt.Errorf("%w: opcode 0x%02x not implemented", ErrSSAUnsupported, op)
 }
@@ -1790,7 +1793,7 @@ func (ls *lowerState) handleCall(r *wasm.InstrReader) error {
 	// branch right here, before the result is consumed: on the exception
 	// path the result is undefined. Host imports never raise.
 	if funcIdx >= ls.mod.NumImportedFuncs && ls.mayThrowCall(funcIdx) {
-		ls.emitExcCheck()
+		return ls.emitExcCheck()
 	}
 	return nil
 }
@@ -1853,7 +1856,7 @@ func (ls *lowerState) handleCallIndirect(r *wasm.InstrReader) error {
 		return err
 	}
 	if ls.mayThrowIndirect(call.Type) {
-		ls.emitExcCheck()
+		return ls.emitExcCheck()
 	}
 	return nil
 }
@@ -2432,25 +2435,8 @@ func isGtGe(op byte) bool {
 	return false
 }
 
-// isSimpleBinary reports whether op is a stack-consuming binary op
-// supported by the current lowering directly via simpleBinaryOp (no
-// helper-call indirection).
-func isSimpleBinary(op byte) bool {
-	switch op {
-	case wasm.OpI32Add, wasm.OpI32Sub, wasm.OpI32Mul, wasm.OpI32And, wasm.OpI32Or, wasm.OpI32Xor,
-		wasm.OpI32Shl, wasm.OpI32ShrS, wasm.OpI32ShrU,
-		wasm.OpI64Add, wasm.OpI64Sub, wasm.OpI64Mul, wasm.OpI64And, wasm.OpI64Or, wasm.OpI64Xor,
-		wasm.OpI64Shl, wasm.OpI64ShrS, wasm.OpI64ShrU,
-		wasm.OpI32Eq, wasm.OpI32Ne, wasm.OpI32LtS, wasm.OpI32LtU, wasm.OpI32LeS, wasm.OpI32LeU,
-		wasm.OpI32GtS, wasm.OpI32GtU, wasm.OpI32GeS, wasm.OpI32GeU,
-		wasm.OpI64Eq, wasm.OpI64Ne, wasm.OpI64LtS, wasm.OpI64LtU, wasm.OpI64LeS, wasm.OpI64LeU,
-		wasm.OpI64GtS, wasm.OpI64GtU, wasm.OpI64GeS, wasm.OpI64GeU:
-		return true
-	}
-	return false
-}
-
-// simpleBinaryOp maps a wasm opcode to (ssa.Op, result type).
+// simpleBinaryOp maps the opcode of a wasm binary op that needs no helper
+// call to (ssa.Op, result type), and any other to ssa.OpInvalid.
 func simpleBinaryOp(op byte) (ssa.Op, ssa.Type) {
 	switch op {
 	case wasm.OpI32Add:
@@ -2531,7 +2517,7 @@ func simpleBinaryOp(op byte) (ssa.Op, ssa.Type) {
 	case wasm.OpI64GeU:
 		return ssa.OpLeU64, ssa.TypeBool
 	}
-	panic("simpleBinaryOp: not a binary op")
+	return ssa.OpInvalid, ssa.TypeInvalid
 }
 
 // helperBinary describes a wasm binary op that lowers to a 2-arg call
@@ -2549,22 +2535,8 @@ type helperUnary struct {
 	resType ssa.Type
 }
 
-func isHelperBinary(op byte) bool {
-	switch op {
-	case wasm.OpI32Rotl, wasm.OpI32Rotr, wasm.OpI64Rotl, wasm.OpI64Rotr,
-		wasm.OpI32DivS, wasm.OpI32DivU, wasm.OpI32RemS, wasm.OpI32RemU,
-		wasm.OpI64DivS, wasm.OpI64DivU, wasm.OpI64RemS, wasm.OpI64RemU,
-		wasm.OpF32Add, wasm.OpF32Sub, wasm.OpF32Mul, wasm.OpF32Div,
-		wasm.OpF64Add, wasm.OpF64Sub, wasm.OpF64Mul, wasm.OpF64Div,
-		wasm.OpF32Min, wasm.OpF32Max, wasm.OpF32Copysign,
-		wasm.OpF64Min, wasm.OpF64Max, wasm.OpF64Copysign,
-		wasm.OpF32Eq, wasm.OpF32Ne, wasm.OpF32Lt, wasm.OpF32Gt, wasm.OpF32Le, wasm.OpF32Ge,
-		wasm.OpF64Eq, wasm.OpF64Ne, wasm.OpF64Lt, wasm.OpF64Gt, wasm.OpF64Le, wasm.OpF64Ge:
-		return true
-	}
-	return false
-}
-
+// helperBinarySpec returns the helper of op, or the zero value if op is no such
+// binary op.
 func helperBinarySpec(op byte) helperBinary {
 	switch op {
 	case wasm.OpI32Rotl:
@@ -2644,36 +2616,16 @@ func helperBinarySpec(op byte) helperBinary {
 	case wasm.OpF64Ge:
 		return helperBinary{"f64_ge", ssa.TypeI32}
 	}
-	panic(fmt.Sprintf("helperBinarySpec: unknown op 0x%02x", op))
+	return helperBinary{}
 }
 
-func isHelperUnary(op byte) bool {
+// helperUnarySpec returns the helper of op, or the zero value if op is no such
+// unary op.
+func helperUnarySpec(op byte) helperUnary {
 	switch op {
 	// i32.eqz / i64.eqz are NOT here: they lower to first-class
 	// OpEq{32,64}-against-zero comparisons (see the dedicated case in
 	// lowerOp) so branches on them fuse instead of calling a helper.
-	case wasm.OpI32Clz, wasm.OpI32Ctz, wasm.OpI32Popcnt,
-		wasm.OpI64Clz, wasm.OpI64Ctz, wasm.OpI64Popcnt,
-		wasm.OpF32Abs, wasm.OpF32Neg, wasm.OpF32Ceil, wasm.OpF32Floor, wasm.OpF32Trunc, wasm.OpF32Nearest, wasm.OpF32Sqrt,
-		wasm.OpF64Abs, wasm.OpF64Neg, wasm.OpF64Ceil, wasm.OpF64Floor, wasm.OpF64Trunc, wasm.OpF64Nearest, wasm.OpF64Sqrt,
-		wasm.OpI32WrapI64,
-		wasm.OpI32TruncF32S, wasm.OpI32TruncF32U, wasm.OpI32TruncF64S, wasm.OpI32TruncF64U,
-		wasm.OpI64ExtendI32S, wasm.OpI64ExtendI32U,
-		wasm.OpI64TruncF32S, wasm.OpI64TruncF32U, wasm.OpI64TruncF64S, wasm.OpI64TruncF64U,
-		wasm.OpF32ConvertI32S, wasm.OpF32ConvertI32U, wasm.OpF32ConvertI64S, wasm.OpF32ConvertI64U,
-		wasm.OpF32DemoteF64,
-		wasm.OpF64ConvertI32S, wasm.OpF64ConvertI32U, wasm.OpF64ConvertI64S, wasm.OpF64ConvertI64U,
-		wasm.OpF64PromoteF32,
-		wasm.OpI32ReinterpretF32, wasm.OpI64ReinterpretF64, wasm.OpF32ReinterpretI32, wasm.OpF64ReinterpretI64,
-		wasm.OpI32Extend8S, wasm.OpI32Extend16S,
-		wasm.OpI64Extend8S, wasm.OpI64Extend16S, wasm.OpI64Extend32S:
-		return true
-	}
-	return false
-}
-
-func helperUnarySpec(op byte) helperUnary {
-	switch op {
 	case wasm.OpI32Clz:
 		return helperUnary{"i32_clz", ssa.TypeI32}
 	case wasm.OpI32Ctz:
@@ -2775,5 +2727,5 @@ func helperUnarySpec(op byte) helperUnary {
 	case wasm.OpI64Extend32S:
 		return helperUnary{"i64_extend32_s", ssa.TypeI64}
 	}
-	panic(fmt.Sprintf("helperUnarySpec: unknown op 0x%02x", op))
+	return helperUnary{}
 }

@@ -111,14 +111,14 @@ func (em *ssaEmitter) memAccessShape(v *ssa.Value) (size, off uint64, atomic, ok
 		return 0, 0, false, false
 	}
 	if spec, sok := loadSpec(v); sok {
-		return memElemSize(spec.elemType), uint64(v.AuxInt), false, true
+		return spec.elemType.size, uint64(v.AuxInt), false, true
 	}
 	if spec, sok := storeSpec(v); sok {
-		return memElemSize(spec.elemType), uint64(v.AuxInt), false, true
+		return spec.elemType.size, uint64(v.AuxInt), false, true
 	}
 	if v.Op == ssa.OpAtomicCall {
 		if spec, o, aok := em.atomicInlineAccess(v); aok {
-			return memElemSize(spec.elemType), o, true, true
+			return spec.elemType.size, o, true, true
 		}
 	}
 	return 0, 0, false, false
