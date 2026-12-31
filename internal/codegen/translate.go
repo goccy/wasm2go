@@ -455,10 +455,10 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	}
 	t.callees = callees
 
-	// Widest exception-tag arity in the module: the operand-slot count the
-	// Module's exception state needs. Zero when the module declares no
-	// tags, which also switches the whole EH machinery off.
-	t.excSlots = maxTagArity(m)
+	// The operand-slot count the Module's exception state needs. Zero when
+	// the module declares no tags, which also switches the whole EH
+	// machinery off.
+	t.excSlots = lower.ExceptionSlots(m)
 	if t.excSlots > 0 {
 		// Which functions can leave an exception pending — the set the
 		// lowering consults to decide where a post-call check is needed.
@@ -690,35 +690,6 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 		return Result{}, err
 	}
 	return res, nil
-}
-
-// maxTagArity returns the largest operand count over every tag the module
-// declares or imports, or 0 when it has none.
-func maxTagArity(m *wasm.Module) int {
-	n := 0
-	consider := func(typeIdx uint32) {
-		if int(typeIdx) >= len(m.Types) {
-			return
-		}
-		if c := len(m.Types[typeIdx].Params); c > n {
-			n = c
-		}
-	}
-	for _, imp := range m.Imports {
-		if imp.Kind == wasm.ImportTag {
-			consider(imp.Tag.TypeIdx)
-		}
-	}
-	for _, tg := range m.Tags {
-		consider(tg.TypeIdx)
-	}
-	// A module can declare a tag with no operands (`(tag)`), which still
-	// needs the flag and tag fields — give it a single unused slot rather
-	// than special-casing an empty array type.
-	if n == 0 && (m.NumImportedTags > 0 || len(m.Tags) > 0) {
-		n = 1
-	}
-	return n
 }
 
 // emitGlobalsSnapshot emits SaveGlobals/RestoreGlobals over the module's
@@ -1053,7 +1024,7 @@ type translator struct {
 	// first use; empty map = scanned, nothing found).
 	segPlacements map[int]int64
 	// excSlots is the operand-slot count the module's exception state
-	// needs: the widest tag arity, or 0 when the module has no EH (the
+	// needs (lower.ExceptionSlots), or 0 when the module has no EH (the
 	// state fields are then omitted entirely). See emitModuleStruct.
 	excSlots int
 	// throwSet answers "can a call to this function leave an exception

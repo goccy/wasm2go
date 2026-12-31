@@ -168,3 +168,70 @@ func main() {
 func TestTranspileEHTryExitFlag(t *testing.T) {
 	runEHFixture(t, "eh_try_exit_flag", "222")
 }
+
+// TestTranspileEHVectorOperands: the operands of an exception reach the catch
+// as they were thrown when some are vectors, also after another exception was
+// thrown and caught on the way.
+func TestTranspileEHVectorOperands(t *testing.T) {
+	const wat = `(module
+  (tag $one (param i32 v128 i64))
+  (tag $two (param v128 f64 v128))
+  (func $throw_one (param i32 v128 i64) (throw $one (local.get 0) (local.get 1) (local.get 2)))
+  (func $throw_two (param v128 f64 v128) (throw $two (local.get 0) (local.get 1) (local.get 2)))
+  (func (export "same_function") (param i32 v128 i64) (result i32 v128 i64)
+    (try (result i32 v128 i64)
+      (do (throw $one (local.get 0) (local.get 1) (local.get 2)))
+      (catch $one)))
+  (func (export "across_call") (param v128 f64 v128) (result v128 f64 v128)
+    (try (result v128 f64 v128)
+      (do (call $throw_two (local.get 0) (local.get 1) (local.get 2)) (unreachable))
+      (catch $one (unreachable))
+      (catch $two)))
+  (func $rethrows (param i32 v128 i64)
+    (try
+      (do (call $throw_one (local.get 0) (local.get 1) (local.get 2)))
+      (catch_all
+        (try
+          (do (call $throw_two (v128.const i64x2 91 92) (f64.const 93) (v128.const i64x2 94 95)))
+          (catch $two (drop) (drop) (drop)))
+        (rethrow 0))))
+  (func (export "rethrown") (param i32 v128 i64) (result i32 v128 i64)
+    (try (result i32 v128 i64)
+      (do (call $rethrows (local.get 0) (local.get 1) (local.get 2)) (unreachable))
+      (catch $one)))
+  (func (export "delegated") (param v128 f64 v128) (result v128 f64 v128)
+    (try (result v128 f64 v128)
+      (do
+        (try
+          (do
+            (try
+              (do (call $throw_two (local.get 0) (local.get 1) (local.get 2)))
+              (delegate 1)))
+          (catch_all))
+        (unreachable))
+      (catch $two))))`
+	const src = `package main
+
+import (
+	"fmt"
+
+	"m64test/pkg"
+	"m64test/pkg/base"
+)
+
+func main() {
+	var m *base.Module = pkg.New()
+	v := [2]uint64{1<<63 + 2, 1<<62 + 3}
+	w := [2]uint64{1<<63 + 4, 1<<62 + 5}
+	fmt.Println(pkg.SameFunction(m, 1, v, 6))
+	fmt.Println(pkg.AcrossCall(m, v, 1.5, w))
+	fmt.Println(pkg.Rethrown(m, 1, v, 6))
+	fmt.Println(pkg.Delegated(m, v, 1.5, w))
+}
+`
+	const want = `1 [9223372036854775810 4611686018427387907] 6
+[9223372036854775810 4611686018427387907] 1.5 [9223372036854775812 4611686018427387909]
+1 [9223372036854775810 4611686018427387907] 6
+[9223372036854775810 4611686018427387907] 1.5 [9223372036854775812 4611686018427387909]`
+	requireOfEachLayout(t, testfixture.WasmOf(t, wat), src, want)
+}
