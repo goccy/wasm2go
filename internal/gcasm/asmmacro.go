@@ -197,6 +197,7 @@ type gcasmTrap struct{ fn, macro string }
 // The trap helpers every package's decls file can define (see buildPkg).
 var (
 	trapMemoryOOB   = gcasmTrap{"gcasmTrapMemoryOOB", "Toob"}
+	trapUnaligned   = gcasmTrap{"gcasmTrapUnaligned", "Tuna"}
 	trapBounds      = gcasmTrap{"gcasmTrapBounds", "Tbnd"}
 	trapIndirectSig = gcasmTrap{"gcasmTrapIndirectSig", "Tsig"}
 	trapDivZero     = gcasmTrap{"gcasmTrapDivZero", "Tdiv"}

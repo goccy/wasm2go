@@ -34,14 +34,15 @@ func testBranchTarget(txt string) (int, bool) {
 	return t, err == nil
 }
 
-// TestFindMemTraps pins which instructions of a listing make an
-// out-of-bounds trap block: the call of gopanic with the loads of its
-// arguments, memoryOutOfBounds's type and runtime.zerobase, the padding
-// before and between them, and the no-op after the call unless a branch
-// names it; and that no other panic makes one.
+// TestFindMemTraps pins which instructions of a listing make a trap block:
+// the call of gopanic with the loads of its arguments, the type of a trap
+// value and runtime.zerobase, the padding before and between them, and the
+// no-op after the call unless a branch names it; and that no other panic
+// makes one.
 func TestFindMemTraps(t *testing.T) {
 	const (
 		typ   = "LEAQ\ttype:m/pkg.memoryOutOfBounds(SB), AX"
+		una   = "LEAQ\ttype:m/pkg.unalignedAtomic(SB), AX"
 		zero  = "LEAQ\truntime.zerobase(SB), BX"
 		call  = "CALL\truntime.gopanic(SB)"
 		typ64 = "MOVD\t$type:m/pkg/base.memoryOutOfBounds(SB), R0"
@@ -53,7 +54,8 @@ func TestFindMemTraps(t *testing.T) {
 		insns  []Insn
 		tables map[int]bool
 		last   map[int]int
-		starts map[int]bool
+		starts map[int]bool // the offsets of the out-of-bounds blocks
+		una    map[int]bool // the offsets of the other type's blocks
 	}{
 		{
 			name: "a trap after a return",
@@ -75,6 +77,12 @@ func TestFindMemTraps(t *testing.T) {
 			name:  "two blocks in a row",
 			insns: listing("0 "+typ, "7 "+zero, "14 "+call, "19 "+typ, "26 "+zero, "33 "+call, "38 "+nopAMD64),
 			last:  map[int]int{0: 2, 3: 6}, starts: map[int]bool{0: true, 7: true, 14: true, 19: true, 26: true, 33: true},
+		},
+		{
+			name:  "a block of each type",
+			insns: listing("0 "+typ, "7 "+zero, "14 "+call, "19 "+una, "26 "+zero, "33 "+call, "38 "+nopAMD64),
+			last:  map[int]int{0: 2, 3: 6}, starts: map[int]bool{0: true, 7: true, 14: true},
+			una: map[int]bool{19: true, 26: true, 33: true},
 		},
 		{
 			name:  "arm64, with the base package's type",
@@ -141,9 +149,16 @@ func TestFindMemTraps(t *testing.T) {
 			if arch.nop == "" {
 				arch = memTrapAMD64
 			}
+			labels := map[int]string{}
+			for off := range tc.starts {
+				labels[off] = "T"
+			}
+			for off := range tc.una {
+				labels[off] = "U"
+			}
 			got := findMemTraps(tc.insns, arch, testBranchTarget, tc.tables)
-			if !reflect.DeepEqual(got.last, tc.last) || !reflect.DeepEqual(got.starts, tc.starts) {
-				t.Errorf("got last %v starts %v, want last %v starts %v", got.last, got.starts, tc.last, tc.starts)
+			if !reflect.DeepEqual(got.last, tc.last) || !reflect.DeepEqual(got.labels, labels) {
+				t.Errorf("got last %v labels %v, want last %v labels %v", got.last, got.labels, tc.last, labels)
 			}
 		})
 	}

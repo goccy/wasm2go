@@ -47,8 +47,8 @@ func TestAtomicEA64(t *testing.T) {
 		atomicEA64(m, 0, -1, 8)
 	})
 	// Misalignment traps AFTER the bounds check, like atomicEA.
-	mustPanic(t, "wasm: unaligned atomic access", func() { atomicEA64(m, (1<<32)+2, 0, 4) })
-	mustPanic(t, "wasm: unaligned atomic access", func() { atomicEA64(m, 1, 0, 2) })
+	mustPanicWith(t, unalignedAtomic{}, func() { atomicEA64(m, (1<<32)+2, 0, 4) })
+	mustPanicWith(t, unalignedAtomic{}, func() { atomicEA64(m, 1, 0, 2) })
 }
 
 // TestAtomicM64FullWidth drives the full-width _m64 load/store/RMW helpers
@@ -126,7 +126,7 @@ func TestAtomicM64FullWidth(t *testing.T) {
 	// Out-of-bounds and misaligned addresses trap through atomicEA64.
 	mustTrapOOB(t, func() { atomicLoad32_m64(m, 64, 0) })
 	mustTrapOOB(t, func() { atomicStore64_m64(m, -8, 0, 1) })
-	mustPanic(t, "wasm: unaligned atomic access", func() { atomicRmwAdd32_m64(m, 2, 0, 1) })
+	mustPanicWith(t, unalignedAtomic{}, func() { atomicRmwAdd32_m64(m, 2, 0, 1) })
 }
 
 // TestAtomicM64Subword drives the sub-word lane forms (8/16-bit lanes of

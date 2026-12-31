@@ -505,12 +505,8 @@ func storeSpec(v *ssa.Value) (memOpSpec, bool) {
 // seq-cst ordering the wasm threads proposal requires.
 //
 // Bounds are enforced as for plain loads and stores (see the top of
-// this file). The alignment check is dropped: validated wasm from a
-// C/C++/Rust toolchain only issues ABI-aligned atomics, so a
-// misaligned atomic indicates a bug in the input, not a runtime
-// condition. (A misaligned inline atomic fails loudly anyway:
-// LDAR/STLR fault, and Go's race-free unaligned 64-bit atomics panic on
-// 32-bit-aligned addresses.)
+// this file). A statement before the access traps where its address is not
+// aligned (atomicAlignmentGuard).
 //
 // Read-modify-write atomics (every family: add, sub, and, or, xor, xchg,
 // cmpxchg, at every width) are emitted as a call of a small helper that
@@ -525,11 +521,10 @@ func storeSpec(v *ssa.Value) (memOpSpec, bool) {
 // bits go through the ...Lane helpers, which work on the 32-bit word
 // holding the lane; the rmw32 forms of i64 are the 32-bit helpers with the
 // result zero-extended. Bounds and alignment are handled as for the inline
-// loads and stores above, which means two differences from the helpers
-// these replace: a misaligned access does not trap, and on a shared memory,
-// whose pages are committed up to its declared maximum, an access past
-// memory.size but within that maximum does not trap either (the helpers
-// compared every access with memory.size).
+// loads and stores above, which means one difference from the helpers
+// these replace: on a shared memory, whose pages are committed up to its
+// declared maximum, an access past memory.size but within that maximum does
+// not trap (the helpers compared every access with memory.size).
 //
 // Sub-word loads and stores, wait/notify and fence keep the helper form;
 // they are far off any hot path.
@@ -726,6 +721,103 @@ func (em *ssaEmitter) memExactBound(v *ssa.Value, emit func(*ssa.Value) (ast.Exp
 			Y:  &ast.BinaryExpr{X: memSize(), Op: token.SUB, Y: endExpr},
 		},
 	}, nil
+}
+
+// alignmentTest is the test of (base+off)&mask, the bits of an address that an
+// atomic access needs to be zero, in a block.
+type alignmentTest struct {
+	block     ssa.BlockID
+	base      ssa.ValueID
+	off, mask uint64
+}
+
+// alignmentTest returns the test that the inline atomic v of the block b needs,
+// and false for any other value.
+func (em *ssaEmitter) alignmentTest(b ssa.BlockID, v *ssa.Value) (alignmentTest, bool) {
+	if v.Op != ssa.OpAtomicCall {
+		return alignmentTest{}, false
+	}
+	spec, off, ok := em.atomicInlineAccess(v)
+	mask := spec.elemType.size - 1
+	if !ok || mask == 0 {
+		return alignmentTest{}, false
+	}
+	return alignmentTest{block: b, base: memPeelCopies(v.Args[0]).ID, off: off & mask, mask: mask}, true
+}
+
+// alignedAtomics returns the inline atomics of f that run only after the same
+// test of an earlier one. Functions with try regions keep every test, as in
+// memGuardCoverage.
+func (em *ssaEmitter) alignedAtomics(f *ssa.Func) map[ssa.ValueID]bool {
+	aligned := map[ssa.ValueID]bool{}
+	first := map[alignmentTest]ssa.ValueID{} // the first in the block
+	for _, b := range f.Blocks {
+		for _, v := range b.Values {
+			t, ok := em.alignmentTest(b.ID, v)
+			if !ok {
+				continue
+			}
+			if _, ok := first[t]; ok {
+				aligned[v.ID] = true
+			} else {
+				first[t] = v.ID
+			}
+		}
+	}
+	if len(first) == 0 || len(f.TryRegions) > 0 {
+		return nil
+	}
+	idom := ssa.Dominators(f)
+	for t, id := range first {
+		for b := idom[t.block]; b != nil && t.block != f.Entry.ID; b = idom[b.ID] {
+			t.block = b.ID
+			if _, ok := first[t]; ok {
+				aligned[id] = true
+				break
+			}
+		}
+	}
+	return aligned
+}
+
+// atomicAlignmentGuard returns the statement that traps where the address of
+// the inline atomic v is not a multiple of its width,
+//
+//	if (base+offset)&3 != 0 {
+//		panic(una{}) // trapStmt
+//	}
+//
+// and nil for any other value and where the translation knows that it is one.
+func (em *ssaEmitter) atomicAlignmentGuard(v *ssa.Value, emit func(*ssa.Value) (ast.Expr, error)) ([]ast.Stmt, error) {
+	t, ok := em.alignmentTest(0, v)
+	if !ok || em.aligned[v.ID] {
+		return nil, nil
+	}
+	c := ssaConstBase(v.Args[0])
+	if em.mem64 {
+		c = ssaConstBase64(v.Args[0])
+	}
+	var cond ast.Expr
+	if c != nil {
+		if (uint64(c.AuxInt)+t.off)&t.mask == 0 {
+			return nil, nil
+		}
+		cond = newID("true")
+	} else {
+		addr, err := emit(v.Args[0])
+		if err != nil {
+			return nil, err
+		}
+		if t.off != 0 {
+			addr = &ast.ParenExpr{X: &ast.BinaryExpr{X: addr, Op: token.ADD, Y: uintLit(t.off)}}
+		}
+		cond = &ast.BinaryExpr{X: &ast.BinaryExpr{X: addr, Op: token.AND, Y: uintLit(t.mask)}, Op: token.NEQ, Y: intLit(0)}
+	}
+	// The assembly's stub calls the helper, and the body packages declare a name
+	// for the type (memGuardDecls).
+	em.useHelper("trapUnaligned")
+	em.useHelper("unalignedAtomic")
+	return []ast.Stmt{em.trapStmt(cond, "unalignedAtomic")}, nil
 }
 
 // emitAtomicInline renders an OpAtomicCall as an inline sync/atomic

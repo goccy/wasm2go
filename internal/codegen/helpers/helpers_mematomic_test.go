@@ -176,7 +176,7 @@ func TestAtomicMemoryOps(t *testing.T) {
 	}
 
 	// atomicEA's bounds and alignment checks (reached through the ops above).
-	mustPanic(t, "wasm: unaligned atomic access", func() { atomicLoad32(m, 1, 0) })
+	mustPanicWith(t, unalignedAtomic{}, func() { atomicLoad32(m, 1, 0) })
 	mustTrapOOB(t, func() { atomicLoad32(m, 60, 8) })
 }
 
@@ -222,7 +222,10 @@ func TestWasmTrapHelpersPanic(t *testing.T) {
 	if got := (memoryOutOfBounds{}).Error(); got != "wasm: memory access out of bounds" {
 		t.Errorf("trap message = %q", got)
 	}
-	mustPanic(t, "wasm: unaligned atomic access", wasm_trap_atomic_unaligned)
+	mustPanicWith(t, unalignedAtomic{}, trapUnaligned)
+	if got := (unalignedAtomic{}).Error(); got != "wasm: unaligned atomic access" {
+		t.Errorf("trap message = %q", got)
+	}
 	mustPanic(t, "wasm: blocking atomic wait with no other agents (wasi-threads not enabled)",
 		wasm_trap_atomic_wait_forever)
 }

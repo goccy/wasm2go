@@ -449,7 +449,7 @@ func main() {
 	try("top", m, pkg.Inv_1_0, 1<<64-8)
 	try("store", m, pkg.Inv_1_1, 65536-4)
 	try("offset-wrap", m, pkg.Inv_1_2, 1<<64-16)
-	try("atomic", m, pkg.Inv_1_4, 65536-2)
+	try("atomic", m, pkg.Inv_1_4, 65536)
 	try("constoff", m, pkg.Inv_1_5, 0)
 	try("grow", m, pkg.Inv_1_3, 1)
 	try("grown", m, pkg.Inv_1_0, 2*65536-8)

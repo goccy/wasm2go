@@ -152,35 +152,39 @@ func (em *ssaEmitter) memConstExpr(c uint64) ast.Expr {
 	return uintLit(c)
 }
 
-// trapStmt is a check that raises the out-of-bounds trap where it fails:
+// trapStmt is a check that raises the trap of value typ, one of
+// trapTypeNames, where it fails:
 //
 //	if cond {
 //		panic(oob{})
 //	}
 //
-// It panics with the value wasm_trap_memory_oob panics with, a
-// memoryOutOfBounds (oobType names it). gc knows that panic does not
-// return: nothing after the check runs on this path, so the cold path
-// keeps none of the values the accesses need alive, and it ends in no
-// epilogue, which in the middle of the function would add two entries to
-// the function's table of stack pointer deltas. In the assembly bundle the
-// trap blocks of a function are one stub (see memtrap.go in
-// internal/gcasm).
-func (em *ssaEmitter) trapStmt(cond ast.Expr) ast.Stmt {
+// It panics with the value the trap's helper panics with. A package of
+// function bodies in the multi-package layout has a name of its own for
+// base's type (memGuardDecls), as it has for guardedLinearMemory
+// (guardedRef). gc knows that panic does not return: nothing after the check
+// runs on this path, so the cold path keeps none of the values the accesses
+// need alive, and it ends in no epilogue, which in the middle of the
+// function would add two entries to the function's table of stack pointer
+// deltas. A panic also costs the inliner next to nothing, where the call of
+// a helper costs most of what it allows a function to have. In the assembly
+// bundle the trap blocks of a function are one stub for each type (see
+// memtrap.go in internal/gcasm).
+func (em *ssaEmitter) trapStmt(cond ast.Expr, typ string) ast.Stmt {
+	value := em.helperRef(typ)
+	if em.t != nil && em.t.multiPackage && em.t.currentChunk >= 0 {
+		value = newID(trapTypeNames[typ])
+	}
 	return &ast.IfStmt{Cond: cond, Body: &ast.BlockStmt{List: []ast.Stmt{
-		&ast.ExprStmt{X: &ast.CallExpr{Fun: newID("panic"), Args: []ast.Expr{&ast.CompositeLit{Type: em.oobType()}}}},
+		&ast.ExprStmt{X: &ast.CallExpr{Fun: newID("panic"), Args: []ast.Expr{&ast.CompositeLit{Type: value}}}},
 	}}}
 }
 
-// oobType names memoryOutOfBounds where a check panics with it. A package
-// of function bodies in the multi-package layout has a name of its own
-// for base's, oob (memGuardDecls), as it has for guardedLinearMemory
-// (guardedRef).
-func (em *ssaEmitter) oobType() ast.Expr {
-	if em.t.multiPackage && em.t.currentChunk >= 0 {
-		return newID("oob")
-	}
-	return em.helperRef("memoryOutOfBounds")
+// trapTypeNames are the names a body package has for the types of the trap
+// values.
+var trapTypeNames = map[string]string{
+	"memoryOutOfBounds": "oob",
+	"unalignedAtomic":   "una",
 }
 
 // memAccessGuard returns the statements that bound the memory64 access v
@@ -229,7 +233,7 @@ func (em *ssaEmitter) memAccessGuard(v *ssa.Value, emit func(*ssa.Value) (ast.Ex
 	if cond == nil {
 		return nil, nil
 	}
-	return []ast.Stmt{em.trapStmt(cond)}, nil
+	return []ast.Stmt{em.trapStmt(cond, "memoryOutOfBounds")}, nil
 }
 
 // guardedRef names the constant guardedLinearMemory as a check tests it.
@@ -245,22 +249,31 @@ func (em *ssaEmitter) guardedRef() ast.Expr {
 }
 
 // memGuardDecls declares the names a body package's checks use for
-// base's: guarded (guardedRef) and oob (oobType). No other name of a body
-// package is either: its functions, variables and constants are FnN, vN,
-// lN, mBase, __steps, _consts and the like, and its imports base and the
-// standard library's.
+// base's: guarded (guardedRef) and those of the trap values' types
+// (trapTypeNames). No other name of a body package is one of them: its
+// functions, variables and constants are FnN, vN, lN, mBase, __steps,
+// _consts and the like, and its imports base and the standard library's.
+// Only the checks of a memory64 module use the first two, and only the
+// atomics of a function body the third.
 func (t *translator) memGuardDecls() []ast.Decl {
-	return []ast.Decl{
-		&ast.GenDecl{Tok: token.CONST, Specs: []ast.Spec{&ast.ValueSpec{
+	trapType := func(typ string) ast.Decl {
+		return &ast.GenDecl{Tok: token.TYPE, Specs: []ast.Spec{&ast.TypeSpec{
+			Name:   newID(trapTypeNames[typ]),
+			Assign: 1,
+			Type:   &ast.SelectorExpr{X: newID("base"), Sel: newID(capitalize(typ))},
+		}}}
+	}
+	var decls []ast.Decl
+	if t.mod.Memory64() && len(t.mod.MemorySpace()) > 0 {
+		decls = append(decls, &ast.GenDecl{Tok: token.CONST, Specs: []ast.Spec{&ast.ValueSpec{
 			Names:  []*ast.Ident{newID("guarded")},
 			Values: []ast.Expr{&ast.SelectorExpr{X: newID("base"), Sel: newID("GuardedLinearMemory")}},
-		}}},
-		&ast.GenDecl{Tok: token.TYPE, Specs: []ast.Spec{&ast.TypeSpec{
-			Name:   newID("oob"),
-			Assign: 1,
-			Type:   &ast.SelectorExpr{X: newID("base"), Sel: newID("MemoryOutOfBounds")},
-		}}},
+		}}}, trapType("memoryOutOfBounds"))
 	}
+	if t.helpers["unalignedAtomic"] {
+		decls = append(decls, trapType("unalignedAtomic"))
+	}
+	return decls
 }
 
 // memReservedBound is v's bound where memory is a reservation: the

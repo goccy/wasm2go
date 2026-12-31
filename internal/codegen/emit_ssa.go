@@ -41,6 +41,9 @@ type ssaEmitter struct {
 	// "did a covering check run on every path here" cannot be answered at
 	// the emission point.
 	memGuardPlan memPlans
+	// aligned (per function) is the result of alignedAtomics, computed once
+	// for the same reason.
+	aligned map[ssa.ValueID]bool
 
 	// spinHeaders maps the loop headers (per function) that need a
 	// spinRelax preemption guard to their guard mask (interval-1, see
@@ -162,6 +165,7 @@ func (em *ssaEmitter) emitFuncBody(f *ssa.Func) (*ast.BlockStmt, error) {
 	// only leave an unused local behind.
 	em.memBaseHoisted = funcTouchesMemory(f)
 	em.memGuardPlan = em.memGuardCoverage(f)
+	em.aligned = em.alignedAtomics(f)
 
 	// EH in multi-package output: the wasmExc type + wasm_catch helper live in
 	// the base package (exported as WasmExc / Wasm_catch); the generated body
@@ -1534,15 +1538,18 @@ func (em *ssaEmitter) emitCallDirect(v *ssa.Value, emit func(*ssa.Value) (ast.Ex
 
 // valuePrelude returns the statements a value's emission must be
 // preceded by: a memory64 access's bounds check (see memAccessGuard),
+// an inline atomic's test of the alignment (see atomicAlignmentGuard),
 // and the boundary values a packed outlined call fills the per-module
 // scratch slots with, immediately before the call statement, so nothing
 // can overwrite them in between.
 func (em *ssaEmitter) valuePrelude(v *ssa.Value, emit func(*ssa.Value) (ast.Expr, error)) ([]ast.Stmt, error) {
-	if guard, err := em.memAccessGuard(v, emit); err != nil || guard != nil {
-		return guard, err
+	guard, err := em.memAccessGuard(v, emit)
+	if err != nil {
+		return nil, err
 	}
 	if v.Op != ssa.OpCallDirect || em.t == nil {
-		return nil, nil
+		alignment, err := em.atomicAlignmentGuard(v, emit)
+		return append(guard, alignment...), err
 	}
 	name, _ := v.Aux.(string)
 	if name == "" || !em.t.outlinedSigs[name].Packed {

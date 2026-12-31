@@ -195,10 +195,7 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 		if decl := t.emitLargeConstsDecl(chunkIdx); decl != nil {
 			pkgFile.Decls = append(pkgFile.Decls, decl)
 		}
-		if t.mod.Memory64() && len(t.mod.MemorySpace()) > 0 {
-			// The names its memory64 checks use (memGuardDecls).
-			pkgFile.Decls = append(pkgFile.Decls, t.memGuardDecls()...)
-		}
+		pkgFile.Decls = append(pkgFile.Decls, t.memGuardDecls()...)
 		pkgFile.Decls = append(pkgFile.Decls, bodies...)
 
 		path := fmt.Sprintf("p%d/p%d.go", chunkIdx, chunkIdx)
