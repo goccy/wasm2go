@@ -1502,22 +1502,29 @@ func (t *translator) registerLinknameForward(callerChunk int, funcIdx uint32, ta
 	t.linknameForwards[callerChunk][funcIdx] = targetChunk
 }
 
-// largeConstThreshold is the smallest absolute offset that gets routed
-// through the package-level _consts table instead of being emitted
-// as an inline literal. Below the threshold, ARM64 LDR's 12-bit
-// scaled immediate (up to 16 KiB for 4-byte loads, smaller for LDP
-// pair loads) covers the value cleanly; the compiler folds the
-// literal into the instruction with no detour through the literal
-// pool. Above the threshold, the assembler would try to place the
-// constant in a PC-relative literal pool — which, inside very large
-// transpiled functions, can become unreachable. Routing through the
-// table forces a register-offset access that has no immediate
-// dependency on the constant magnitude.
+// The smallest constants that an access reads from the package-level _consts
+// table instead of spelling them.
 //
-// 4096 is the LDR-scaled cap for 4-byte loads; we keep the same cap
-// for pair / wider loads even though their immediates are smaller,
-// trading a few extra table entries for a single uniform threshold.
-const largeConstThreshold uint64 = 4096
+// On arm64, gc makes one instruction of two neighbouring loads or stores and
+// gives it their offset from the start of the memory, whatever its size. The
+// assembler adds an offset of up to 24 bits with two instructions; beyond
+// that it takes the offset from its constant pool, but fails for some pairs
+// (FLDPD, FLDPS, FSTPD, FSTPS, LDPSW): "constant is not in pool". Go 1.25,
+// 1.26 and 1.27 do so. A constant that comes from memory is never part of the
+// instruction.
+const (
+	// constAddrThreshold is that of an address that is a constant as a whole.
+	constAddrThreshold uint64 = 1 << 24
+
+	// largeConstThreshold is that of an offset from a run-time address, and
+	// of any other constant. gc can know a run-time address (it is 20000000
+	// where `p == 20000000` holds) and adds the offset to it, so that no
+	// bound of the offset is one of the sum. With small offsets only, few
+	// sums reach 24 bits, but those that do still fail: where
+	// `p == 16777000` holds, two f64 loads at p+4000 and p+4008 do not
+	// assemble.
+	largeConstThreshold uint64 = 4096
+)
 
 // useLargeConst registers a constant memory offset for the current
 // file's _consts table and returns the table index. Same value used

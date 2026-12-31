@@ -465,20 +465,10 @@ func (fb *fusedTreeBuilder) chaseI32(e ast.Expr) (simdfuse.Arg, bool) {
 		}
 		return simdfuse.Arg{}, false
 	case *ast.IndexExpr:
-		// A package-level constant-table read (`_consts[k]`): passes as
-		// one deduplicated scalar parameter, evaluated at the call site.
-		// A wasm32 module's table holds u32 offsets, which pass as int32;
-		// a memory64 module's holds u64 addresses and offsets
-		// (emitLargeConstsDecl), which pass whole, as the int64 its
-		// trees' scalars are (through an int32, an offset of 2 GiB or
-		// more would come out sign-extended or without its high bits).
+		// A package-level constant-table read (`_consts[k]`).
 		if base, ok := x.X.(*ast.Ident); ok && strings.HasPrefix(base.Name, "_") {
 			if _, isLit := x.Index.(*ast.BasicLit); isLit {
-				conv := "int32"
-				if fb.sc != nil && fb.sc.em != nil && fb.sc.em.mem64 {
-					conv = "int64"
-				}
-				return fb.addChaseScalarArg(&ast.CallExpr{Fun: newID(conv), Args: []ast.Expr{x}}, "x:"+exprKeyString(x))
+				return fb.addConstArg(x)
 			}
 		}
 		return simdfuse.Arg{}, false
@@ -568,8 +558,12 @@ func (fb *fusedTreeBuilder) chaseI32(e ast.Expr) (simdfuse.Arg, bool) {
 // as chaseI32, plus the base+const fold into ArgSum that keeps a
 // whole lookup chain at one scalar parameter. Each operand is chased
 // exactly once — a re-chase would double-count consumptions and
-// duplicate nodes.
+// duplicate nodes. A large constant address is a parameter, so that the
+// regions that differ in it only share one function.
 func (fb *fusedTreeBuilder) chaseAddr(e ast.Expr) (simdfuse.Arg, bool) {
+	if c, ok := intConstValue(e); ok && uint64(c) >= largeConstThreshold {
+		return fb.addConstArg(e)
+	}
 	// memory64 offsets often subtract a small struct-field constant
 	// (`ptr - int64(2)`); fold it as an ArgSum with a negated const.
 	// SUB never appears in a wasm32 address (the emitter folds negative
@@ -675,6 +669,20 @@ func (fb *fusedTreeBuilder) addScalarNode(op string, args []simdfuse.Arg) (int, 
 	fb.nodeVals = append(fb.nodeVals, nil) // synthesized scalar-chain node
 	fmt.Fprintf(&fb.key, "%s;", op)
 	return len(fb.nodes) - 1, true
+}
+
+// addConstArg passes the constant e, a literal or a read of the _consts
+// table, as one deduplicated scalar parameter, evaluated at the call site. A
+// wasm32 module's are u32 offsets, which pass as int32; a memory64 module's
+// are u64 addresses and offsets (emitLargeConstsDecl), which pass whole, as
+// the int64 its trees' scalars are (through an int32, an offset of 2 GiB or
+// more would come out sign-extended or without its high bits).
+func (fb *fusedTreeBuilder) addConstArg(e ast.Expr) (simdfuse.Arg, bool) {
+	conv := "int32"
+	if fb.sc != nil && fb.sc.em != nil && fb.sc.em.mem64 {
+		conv = "int64"
+	}
+	return fb.addChaseScalarArg(&ast.CallExpr{Fun: newID(conv), Args: []ast.Expr{e}}, "x:"+exprKeyString(e))
 }
 
 // addChaseScalarArg adds (or dedups) one scalar parameter sourced by a

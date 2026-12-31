@@ -339,3 +339,27 @@ func TestMemOffsetExpr_RuntimeBaseLargeOffset(t *testing.T) {
 		}
 	}
 }
+
+// TestMemOffsetExprConstantAddress: an address that is a constant as a whole
+// is spelled below constAddrThreshold and read from the table from there on;
+// a run-time address keeps the lower limit.
+func TestMemOffsetExprConstantAddress(t *testing.T) {
+	for _, tc := range []struct {
+		op     ssa.Op
+		offset uint64
+		want   string
+	}{
+		{ssa.OpConst32, 1<<24 - 9, "unsafe.Add(m.M, 16777215)"},
+		{ssa.OpConst32, 1<<24 - 8, "unsafe.Add(m.M, _consts[0])"},
+		{ssa.OpConst64, 1<<24 - 9, "unsafe.Add(m.M, 16777215)"},
+		{ssa.OpConst64, 1<<24 - 8, "unsafe.Add(m.M, _consts[0])"},
+		{ssa.OpParam, 4095, "unsafe.Add(unsafe.Add(m.M, uint32(v1)), 4095)"},
+		{ssa.OpParam, 4096, "unsafe.Add(unsafe.Add(m.M, uint32(v1)), _consts[0])"},
+	} {
+		em := newSSAEmitter(&translator{imports: map[string]string{}})
+		em.mem64 = tc.op == ssa.OpConst64
+		if got := formatExpr(t, em.memPtrExpr(newID("v1"), tc.offset, &ssa.Value{Op: tc.op, AuxInt: 8})); got != tc.want {
+			t.Errorf("%v + %d: got %s, want %s", tc.op, tc.offset, got, tc.want)
+		}
+	}
+}

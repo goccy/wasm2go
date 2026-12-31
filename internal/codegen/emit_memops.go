@@ -200,12 +200,9 @@ func (em *ssaEmitter) memBasePtrExpr() ast.Expr {
 // the package-level _consts table:
 //
 //   - A constant baseExpr emitted as int32(N) by emitConst is unwrapped:
-//     small totals (< largeConstThreshold) become a bare untyped literal
+//     small totals (< constAddrThreshold) become a bare untyped literal
 //     `N+offset`; large totals are stored once in the file's _consts
-//     table and emitted as `_consts[<idx>]`. The indirection forces a
-//     runtime memory load, which the Go ARM64 backend resolves with
-//     register-offset LDR — sidestepping the literal-pool reachability
-//     failure that otherwise blows up very large transpiled functions.
+//     table and emitted as `_consts[<idx>]`.
 //   - Values whose int32 representation has the high bit set keep the
 //     uint32 wrap so the bit pattern survives Go's sign-extension to
 //     uintptr (only applies on the inline literal path; table entries
@@ -261,7 +258,7 @@ func (em *ssaEmitter) memOffsetExpr(baseExpr ast.Expr, offset uint64, baseVal *s
 	// table — they're always above the threshold once interpreted
 	// as uint64, and the table entry stores the full pattern so we
 	// don't need the uint32 wrap on the access site.
-	if total >= largeConstThreshold && em.t != nil {
+	if total >= constAddrThreshold && em.t != nil {
 		return em.constsIndexExpr(total), nil
 	}
 	if n >= 0 {
@@ -277,7 +274,7 @@ func (em *ssaEmitter) memOffsetExpr(baseExpr ast.Expr, offset uint64, baseVal *s
 func (em *ssaEmitter) memOffsetExpr64(baseExpr ast.Expr, offset uint64, baseVal *ssa.Value) ast.Expr {
 	if c := ssaConstBase64(baseVal); c != nil {
 		total := uint64(c.AuxInt) + offset
-		if total >= largeConstThreshold && em.t != nil {
+		if total >= constAddrThreshold && em.t != nil {
 			return em.constsIndexExpr(total)
 		}
 		return uintLit(total)
