@@ -19,6 +19,8 @@ type FuncBuilder struct {
 	f *Func
 	// cur is the block new values are appended to. Set via SetCurrent.
 	cur *Block
+	// offset is the Offset of new values and blocks. Set via SetOffset.
+	offset uint32
 }
 
 // NewFuncBuilder starts a fresh builder for a function with the given
@@ -33,7 +35,14 @@ func (b *FuncBuilder) Func() *Func { return b.f }
 // NewBlock allocates a Block of the given kind and registers it on the
 // function. Use SetCurrent to make it the target of subsequent value
 // emits.
-func (b *FuncBuilder) NewBlock(kind BlockKind) *Block { return b.f.NewBlock(kind) }
+func (b *FuncBuilder) NewBlock(kind BlockKind) *Block {
+	blk := b.f.NewBlock(kind)
+	blk.Offset = b.offset
+	return blk
+}
+
+// SetOffset sets the Offset of the values and blocks made from now on.
+func (b *FuncBuilder) SetOffset(offset uint32) { b.offset = offset }
 
 // SetEntry marks the function's entry block. Must be called exactly once.
 func (b *FuncBuilder) SetEntry(blk *Block) { b.f.SetEntry(blk) }
@@ -41,8 +50,19 @@ func (b *FuncBuilder) SetEntry(blk *Block) { b.f.SetEntry(blk) }
 // SetCurrent makes blk the target for subsequent value emits.
 func (b *FuncBuilder) SetCurrent(blk *Block) { b.cur = blk }
 
+// Trap makes the current block end in a trap.
+func (b *FuncBuilder) Trap() { b.cur.Kind, b.cur.Offset = BlockUnreachable, b.offset }
+
 // Current returns the currently-targeted block.
 func (b *FuncBuilder) Current() *Block { return b.cur }
+
+// add appends a new value to the current block.
+func (b *FuncBuilder) add(op Op, typ Type, args []*Value, auxInt int64, aux interface{}) *Value {
+	v := b.f.newValue(op, typ, args, b.cur, auxInt, aux)
+	v.Offset = b.offset
+	b.cur.Values = append(b.cur.Values, v)
+	return v
+}
 
 // NewValue appends a value to the current block, with the given op,
 // result type, and operand list. The new value is returned so callers
@@ -51,9 +71,7 @@ func (b *FuncBuilder) NewValue(op Op, typ Type, args ...*Value) *Value {
 	if b.cur == nil {
 		panic("ssa.FuncBuilder: NewValue called with no current block")
 	}
-	v := b.f.newValue(op, typ, args, b.cur, 0, nil)
-	b.cur.Values = append(b.cur.Values, v)
-	return v
+	return b.add(op, typ, args, 0, nil)
 }
 
 // NewValueAuxInt is NewValue with a small immediate (used by OpConst*,
@@ -62,9 +80,7 @@ func (b *FuncBuilder) NewValueAuxInt(op Op, typ Type, auxInt int64, args ...*Val
 	if b.cur == nil {
 		panic("ssa.FuncBuilder: NewValueAuxInt called with no current block")
 	}
-	v := b.f.newValue(op, typ, args, b.cur, auxInt, nil)
-	b.cur.Values = append(b.cur.Values, v)
-	return v
+	return b.add(op, typ, args, auxInt, nil)
 }
 
 // NewValueAux is NewValue with a boxed-object aux (used by OpCall*).
@@ -72,9 +88,7 @@ func (b *FuncBuilder) NewValueAux(op Op, typ Type, aux interface{}, args ...*Val
 	if b.cur == nil {
 		panic("ssa.FuncBuilder: NewValueAux called with no current block")
 	}
-	v := b.f.newValue(op, typ, args, b.cur, 0, aux)
-	b.cur.Values = append(b.cur.Values, v)
-	return v
+	return b.add(op, typ, args, 0, aux)
 }
 
 // Const32 emits an i32 constant. Convenience wrapper.
@@ -123,7 +137,7 @@ func (b *FuncBuilder) FinishRet(results ...*Value) {
 	// emit pass will pick them up. Store a synthetic OpCopy of each in
 	// the block so the emit pass can find them in a canonical place.
 	for _, r := range results {
-		b.cur.Values = append(b.cur.Values, b.f.newValue(OpCopy, r.Type, []*Value{r}, b.cur, 0, nil))
+		b.add(OpCopy, r.Type, []*Value{r}, 0, nil)
 	}
 }
 
@@ -138,7 +152,7 @@ func (b *FuncBuilder) FinishThrow(tagIdx uint32, operands ...*Value) {
 	b.cur.TagIndex = tagIdx
 	b.cur.ThrowArgc = len(operands)
 	for _, o := range operands {
-		b.cur.Values = append(b.cur.Values, b.f.newValue(OpCopy, o.Type, []*Value{o}, b.cur, 0, nil))
+		b.add(OpCopy, o.Type, []*Value{o}, 0, nil)
 	}
 }
 

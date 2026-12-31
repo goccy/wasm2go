@@ -1649,6 +1649,9 @@ func (sc *simdScalarizer) tryFuseWindow(list []ast.Stmt, start int, prelude *[]a
 // window, which the loop upgrade needs because an iteration's scale
 // chains precede its first load.
 func (sc *simdScalarizer) tryFuseWindowEx(list []ast.Stmt, start int, prelude *[]ast.Stmt, allowLeading bool) (ast.Stmt, int, bool) {
+	if sc.em.t.accessesHaveLines() {
+		return nil, 0, false
+	}
 	// allowLeading is set only by the loop fuser: the whole-body trial
 	// may treat clone-duplicated values as internal (see cloneInternal
 	// below) because the loop context guarantees each duplicate reads

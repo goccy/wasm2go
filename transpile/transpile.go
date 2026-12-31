@@ -61,6 +61,12 @@ func Parse(r io.Reader) (*Module, error) {
 	return wasm.Parse(r)
 }
 
+// ParseDWARF is Parse for a module that is translated with
+// Options.DWARFLines: it keeps the debugging information of the module.
+func ParseDWARF(r io.Reader) (*Module, error) {
+	return wasm.ParseDWARF(r)
+}
+
 // Translate emits Go source for module m. When the wasm fits the
 // single-file budget, source is written to w and Result.Files is nil.
 // When the wasm exceeds the budget, w is unused and Result.Files
@@ -75,6 +81,7 @@ func Parse(r io.Reader) (*Module, error) {
 // the pure code, which outperforms the retired own-emitter asm in
 // every measured configuration.
 func Translate(w io.Writer, m *Module, opts Options) (Result, error) {
+	opts.PureOnly = opts.PureOnly || opts.DWARFLines
 	var mainBuf bytes.Buffer
 	// Assembly overrides: validate the project's manifest against the
 	// module up front, and pin its exports out of line before lowering.
@@ -103,7 +110,7 @@ func Translate(w io.Writer, m *Module, opts Options) (Result, error) {
 		if _, err := w.Write(mainBuf.Bytes()); err != nil {
 			return res, err
 		}
-		return res, nil
+		return res, addSourceLines(res.Files, opts.OutputImportPath, res.Lines)
 	}
 
 	// gcasm backend: replace the own-emitter asm bundle.
@@ -204,7 +211,11 @@ func Translate(w io.Writer, m *Module, opts Options) (Result, error) {
 // path most callers want when they have the wasm bytes in hand and do
 // not need to inspect the parsed Module.
 func Transpile(r io.Reader, w io.Writer, opts Options) (Result, error) {
-	m, err := Parse(r)
+	parse := Parse
+	if opts.DWARFLines {
+		parse = ParseDWARF
+	}
+	m, err := parse(r)
 	if err != nil {
 		return Result{}, err
 	}

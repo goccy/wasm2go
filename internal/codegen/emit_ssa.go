@@ -657,46 +657,14 @@ func (em *ssaEmitter) emitBlockInto(blk *ssa.Block, out *[]ast.Stmt, ec *emitCtx
 	if mask, ok := em.spinHeaders[blk.ID]; ok {
 		*out = append(*out, em.spinGuardStmts(mask)...)
 	}
-	*out = append(*out, em.stepsAtBlock(blk.ID)...)
-
-	valuesEnd := len(blk.Values)
-	if blk.Kind == ssa.BlockRet {
-		valuesEnd -= len(ec.f.Sig.Results)
-		if valuesEnd < 0 {
-			valuesEnd = 0
-		}
+	*out = append(*out, em.stepsAtBlock(blk)...)
+	vals, err := em.blockValueStmts(ec.f, blk, ec.hoist, ec.emitExpr)
+	if err != nil {
+		return err
 	}
-	for i := 0; i < valuesEnd; i++ {
-		v := blk.Values[i]
-		if v.Op == ssa.OpPhi || v.Op == ssa.OpSelect { // assigned on the edges, and with its tuple
-			continue
-		}
-		if pre, err := em.valuePrelude(v, ec.emitExpr); err != nil {
-			return err
-		} else if len(pre) > 0 {
-			*out = append(*out, pre...)
-		}
-		*out = append(*out, em.stepsBeforeCall(v)...)
-		if ec.hoist[v.ID] {
-			rhs, err := em.emitOp(v, ec.emitExpr)
-			if err != nil {
-				return err
-			}
-			*out = append(*out, &ast.AssignStmt{
-				Tok: token.ASSIGN,
-				Lhs: []ast.Expr{newID(varNameForValue(v))},
-				Rhs: []ast.Expr{em.untypedInt(v, rhs)},
-			})
-		} else if v.HasSideEffect() {
-			stmt, err := em.emitSideEffectStmt(v, ec.emitExpr)
-			if err != nil {
-				return err
-			}
-			*out = append(*out, stmt)
-		}
-		*out = em.maybeMemBaseRefresh(*out, v)
-		*out = em.stepsAfterCall(*out, v)
-	}
+	*out = append(*out, vals...)
+	begin := len(*out)
+	defer func() { em.markStmts(endValue(ec.f, blk), (*out)[begin:]...) }()
 
 	switch blk.Kind {
 	case ssa.BlockPlain:
@@ -761,10 +729,7 @@ func (em *ssaEmitter) emitBlockInto(blk *ssa.Block, out *[]ast.Stmt, ec *emitCtx
 		*out = append(*out, em.stepsStore()...)
 		*out = append(*out, s...)
 	case ssa.BlockUnreachable:
-		*out = append(*out, &ast.ExprStmt{X: &ast.CallExpr{
-			Fun: em.helperRef("wasm_trap_unreachable"),
-		}})
-		*out = append(*out, &ast.ForStmt{Body: &ast.BlockStmt{}})
+		*out = append(*out, em.trapStmts(blk)...)
 	case ssa.BlockThrow:
 		ts, err := em.throwStmt(blk, ec.emitExpr)
 		if err != nil {
@@ -776,6 +741,51 @@ func (em *ssaEmitter) emitBlockInto(blk *ssa.Block, out *[]ast.Stmt, ec *emitCtx
 		return fmt.Errorf("ssa emit: unknown block kind %v on b%d", blk.Kind, blk.ID)
 	}
 	return nil
+}
+
+// blockValueStmts returns the statements that compute the values of blk, a
+// block of f: an assignment to each hoisted value and a statement for each
+// other value with a side effect. Phis are assigned on the edges, projections
+// with their tuple, and the results of a return are part of its statement.
+func (em *ssaEmitter) blockValueStmts(f *ssa.Func, blk *ssa.Block, hoist map[ssa.ValueID]bool, emit func(*ssa.Value) (ast.Expr, error)) ([]ast.Stmt, error) {
+	end := len(blk.Values)
+	if blk.Kind == ssa.BlockRet {
+		end = max(end-len(f.Sig.Results), 0)
+	}
+	var out []ast.Stmt
+	for _, v := range blk.Values[:end] {
+		if v.Op == ssa.OpPhi || v.Op == ssa.OpSelect {
+			continue
+		}
+		begin := len(out)
+		pre, err := em.valuePrelude(v, emit)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, pre...)
+		out = append(out, em.stepsBeforeCall(v)...)
+		if hoist[v.ID] {
+			rhs, err := em.emitOp(v, emit)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, &ast.AssignStmt{
+				Tok: token.ASSIGN,
+				Lhs: []ast.Expr{newID(varNameForValue(v))},
+				Rhs: []ast.Expr{em.untypedInt(v, rhs)},
+			})
+		} else if v.HasSideEffect() {
+			stmt, err := em.emitSideEffectStmt(v, emit)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, stmt)
+		}
+		out = em.maybeMemBaseRefresh(out, v)
+		out = em.stepsAfterCall(out, v)
+		em.markStmts(v, out[begin:]...)
+	}
+	return out, nil
 }
 
 // emitPhiAssignsFor appends, at the end of predecessor block `pred`,
@@ -798,6 +808,7 @@ func (em *ssaEmitter) emitBlockInto(blk *ssa.Block, out *[]ast.Stmt, ec *emitCtx
 func (em *ssaEmitter) emitPhiAssignsFor(dst *ast.BlockStmt, pred, succ *ssa.Block, predIdx int, emitExpr func(*ssa.Value) (ast.Expr, error), stagedPhi map[ssa.ValueID]bool) error {
 	type copyPair struct {
 		phi    *ssa.Value
+		src    *ssa.Value
 		rhs    ast.Expr
 		staged bool
 	}
@@ -821,7 +832,7 @@ func (em *ssaEmitter) emitPhiAssignsFor(dst *ast.BlockStmt, pred, succ *ssa.Bloc
 		}
 		// The phi variable and its staging temp are declared with the
 		// phi's type, which is src's.
-		copies = append(copies, copyPair{phi: v, rhs: em.untypedInt(src, rhs), staged: stagedPhi[v.ID]})
+		copies = append(copies, copyPair{phi: v, src: src, rhs: em.untypedInt(src, rhs), staged: stagedPhi[v.ID]})
 	}
 	if len(copies) == 0 {
 		return nil
@@ -836,6 +847,7 @@ func (em *ssaEmitter) emitPhiAssignsFor(dst *ast.BlockStmt, pred, succ *ssa.Bloc
 			Lhs: []ast.Expr{newID(phiTempName(c.phi))},
 			Rhs: []ast.Expr{c.rhs},
 		})
+		em.markStmts(c.src, dst.List[len(dst.List)-1])
 	}
 	// Assign each phi var: from its temp (staged) or directly (not).
 	for _, c := range copies {
@@ -848,6 +860,7 @@ func (em *ssaEmitter) emitPhiAssignsFor(dst *ast.BlockStmt, pred, succ *ssa.Bloc
 			Lhs: []ast.Expr{newID(varNameForValue(c.phi))},
 			Rhs: []ast.Expr{rhs},
 		})
+		em.markStmts(c.src, dst.List[len(dst.List)-1])
 	}
 	return nil
 }

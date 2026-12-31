@@ -198,6 +198,10 @@ type Block struct {
 	// (the pre-resolution behaviour, kept for builder-level callers).
 	RethrowRegion *TryRegion
 
+	// Offset is that of the instruction the block was made for, as in Value,
+	// or that of the one whose trap it ends in, a BlockUnreachable.
+	Offset uint32
+
 	f *Func
 }
 
@@ -249,7 +253,10 @@ func AddEdge(src, dst *Block) {
 
 // Value is one SSA node.
 type Value struct {
-	ID     ValueID
+	ID ValueID
+	// Offset is where in the code section the instruction is that the value
+	// was made for, 0 for one that is made after the lowering.
+	Offset uint32
 	Op     Op
 	Type   Type
 	Args   []*Value

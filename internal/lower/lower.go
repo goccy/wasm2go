@@ -52,7 +52,13 @@ func LowerFunction(mod *wasm.Module, funcIdx uint32, name string, throwSet *Thro
 		Params:  toSSATypes(ft.Params),
 		Results: toSSATypes(ft.Results),
 	}
+	r := wasm.NewInstrReader(fn.Body)
+	if err := skipLocalDecls(r); err != nil {
+		return nil, err
+	}
+
 	b := ssa.NewFuncBuilder(name, sig)
+	b.SetOffset(fn.Offset + uint32(r.Pos()))
 
 	entry := b.NewBlock(ssa.BlockPlain)
 	b.SetEntry(entry)
@@ -87,11 +93,6 @@ func LowerFunction(mod *wasm.Module, funcIdx uint32, name string, throwSet *Thro
 		excSlots:      maxTagArity(mod),
 	}
 
-	r := wasm.NewInstrReader(fn.Body)
-	if err := skipLocalDecls(r); err != nil {
-		return nil, err
-	}
-
 	// In mutable-locals mode, seed each parameter's mutable variable from
 	// its OpParam at entry (non-param locals zero-init via the emitted Go
 	// `var`, matching wasm's zeroed locals).
@@ -104,7 +105,7 @@ func LowerFunction(mod *wasm.Module, funcIdx uint32, name string, throwSet *Thro
 	if slices.Contains(ls.inlineInfo.fns[funcIdx].tailCalls, funcIdx) {
 		ls.openSelfLoop()
 	}
-	if err := ls.lowerBody(r); err != nil {
+	if err := ls.lowerBody(r, fn.Offset); err != nil {
 		return nil, err
 	}
 	if mutableLocals {
@@ -297,9 +298,10 @@ type incomingEdge struct {
 	stack  []*ssa.Value // size = target block's expected param/result arity
 }
 
-// lowerBody walks the wasm bytecode r and emits SSA into ls.b.
-func (ls *lowerState) lowerBody(r *wasm.InstrReader) error {
-	return ls.lowerBodyUntil(r, -1)
+// lowerBody walks the wasm bytecode r, which begins at that offset in the code
+// section, and emits SSA into ls.b.
+func (ls *lowerState) lowerBody(r *wasm.InstrReader, offset uint32) error {
+	return ls.lowerBodyUntil(r, offset, -1)
 }
 
 // lowerBodyUntil is lowerBody parametrised for inline expansion:
@@ -308,11 +310,12 @@ func (ls *lowerState) lowerBody(r *wasm.InstrReader) error {
 // body, terminating as soon as an `end` pops the control stack back
 // down to baseCtrl (the callee's implicit function-level end popping
 // the inline frame pushed by lowerInlineCall).
-func (ls *lowerState) lowerBodyUntil(r *wasm.InstrReader, baseCtrl int) error {
+func (ls *lowerState) lowerBodyUntil(r *wasm.InstrReader, offset uint32, baseCtrl int) error {
 	// depth tracks the open structured-control nesting. The function
 	// body itself is depth 0; the implicit function-level End terminates
 	// at depth 0.
 	for !r.EOF() {
+		ls.b.SetOffset(offset + uint32(r.Pos()))
 		op, err := r.ReadByte()
 		if err != nil {
 			return err
@@ -584,8 +587,7 @@ func (ls *lowerState) handleOp(op byte, r *wasm.InstrReader) error {
 		// `unreachable` is a hard trap. Seal the current block as
 		// Unreachable; subsequent ops are dead until the next
 		// structured boundary.
-		cur := ls.b.Current()
-		cur.Kind = ssa.BlockUnreachable
+		ls.b.Trap()
 		ls.unreachable = true
 		return nil
 	case op == wasm.OpNop:
