@@ -183,38 +183,6 @@ func (t *Tree) RootList() []int {
 	return []int{len(t.Nodes) - 1}
 }
 
-// F32Homes assigns a float-home slot to every ClassF32 node that a
-// VECTOR node consumes (an f32 intermediate consumed by another scalar
-// node chains through scratch instead). Slots continue after the leaf
-// float parameters: home k means lane NumFloats+k of the packed float
-// register on amd64, register (15 - NumFloats - k) on arm64. Returns
-// per-node slots (-1 for none) and the number of slots used. Both the
-// splicers and the capacity walk derive the SAME assignment from the
-// descriptor, so they can never disagree.
-func (t *Tree) F32Homes() ([]int, int) {
-	consumedByVector := make([]bool, len(t.Nodes))
-	for _, n := range t.Nodes {
-		if n.Class() != ClassV128 {
-			continue
-		}
-		for _, a := range n.Args {
-			if a.Kind == ArgNode && t.Nodes[a.Index].Class() == ClassF32 {
-				consumedByVector[a.Index] = true
-			}
-		}
-	}
-	homes := make([]int, len(t.Nodes))
-	used := 0
-	for i := range t.Nodes {
-		homes[i] = -1
-		if consumedByVector[i] {
-			homes[i] = used
-			used++
-		}
-	}
-	return homes, used
-}
-
 // Loop is a fused COUNTDOWN LOOP: the body region runs repeatedly
 // with its loop-carried state held in registers across iterations,
 // so nothing round-trips through GPR pairs or the caller's frame at

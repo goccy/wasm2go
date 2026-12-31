@@ -168,9 +168,9 @@ type Options struct {
 	// pass through a place every loop of a function goes through, or a
 	// call (see steps.go.txt). The count lives in a local variable of the
 	// running function and is tested where a step is taken; when it is
-	// off, nothing of it is emitted. Not available with DirectAsmFuncs or
-	// FuseLoops, whose loops are emitted without the Go code that takes
-	// the steps; a function an AsmOverrides body replaces takes none.
+	// off, nothing of it is emitted. Not available with FuseLoops, whose
+	// loops are emitted without the Go code that takes the steps; a
+	// function an AsmOverrides body replaces takes none.
 	StepBudget bool
 	// KeepDeadFuncs disables whole-function dead-code elimination.
 	// Useful for diffing / debugging.
@@ -246,36 +246,6 @@ type Options struct {
 	// window-trial refusals and loop-upgrade rejections, tagged by
 	// the refusing check. Diagnosis only; no effect on output.
 	FuseDebug bool
-	// DirectAsmFuncs names functions (post-rename FnN / fnN symbols,
-	// or outlined-loop names like Fn1016l13807) whose finalized SSA
-	// should be retained in Result.DirectAsmSSA for the asm bundle to
-	// emit directly via internal/asmgen instead of transforming the
-	// gc-captured listing. Retention is opt-in per function; a name
-	// the direct emitter cannot handle later falls back to the normal
-	// transform path, so listing a function here never breaks the
-	// build. Empty disables retention entirely.
-	DirectAsmFuncs []string
-}
-
-// DirectAsmFn is a function retained for direct-asm emission: its
-// finalized SSA (post optimization fixpoint, idiom rewrites, and
-// outlining) plus the wasm-typed signature the asm frame layout needs.
-// Packed marks the outlined packed-boundary form: the Go-side
-// signature carries only the module pointer (Sig is then
-// results-only) and the parameter values ride the Module's
-// outline-pack scratch, PackedParams giving their SSA types in slot
-// order (v128 = two slots).
-type DirectAsmFn struct {
-	Fn           *ssa.Func
-	Sig          wasm.FuncType
-	Packed       bool
-	PackedParams []ssa.Type
-	// Windows lists the fused windows the emission-time fusion pass
-	// claimed inside this function, so the asm bundle can emit the
-	// shared fused splice bodies instead of per-op splices. Recorded
-	// only when every member, root and parameter source is nameable
-	// in the retained SSA (see addDirectAsmWindow).
-	Windows []DirectAsmWindow
 }
 
 // Result returns auxiliary outputs from Translate beyond the main Go source.
@@ -317,23 +287,6 @@ type Result struct {
 	// results, of those that use references, and of those in a cycle of tail
 	// calls: the asm bundle keeps their Go bodies on every GOARCH.
 	GoBodies map[uint32]bool
-	// DirectAsmSSA maps function names listed in Options.DirectAsmFuncs
-	// to their retained finalized SSA, for the asm bundle to emit via
-	// internal/asmgen. Names the translator never saw (or whose SSA is
-	// ineligible for retention) are simply absent.
-	DirectAsmSSA map[string]DirectAsmFn
-	// DirectAsmGlobals is the byte offset of each wasm global within
-	// the generated Module struct (-1 for imported globals), for
-	// direct-asm bodies to inline global accesses. Nil unless
-	// direct-asm retention is active. The generated bundle carries
-	// compile-time assertions pinning these offsets.
-	DirectAsmGlobals []int
-	// DirectAsmExc is the byte offset of each exception-state field
-	// within the generated Module struct, for direct-asm bodies to
-	// inline OpExc* accesses. Nil unless direct-asm retention is
-	// active and the module has exception state. Pinned by the same
-	// generated compile-time assertions as DirectAsmGlobals.
-	DirectAsmExc *DirectAsmExcLayout
 }
 
 // Translate parses helpers, walks the module, and emits Go source for
@@ -411,25 +364,11 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 		// without a memory gets an empty one, which no address is in.
 		m.Memories = []wasm.MemoryType{{Limits: wasm.Limits{HasMax: true}}}
 	}
-	if opts.StepBudget && (len(opts.DirectAsmFuncs) > 0 || opts.FuseLoops) {
-		return Result{}, fmt.Errorf("wasm2go: StepBudget cannot be combined with DirectAsmFuncs or FuseLoops: their loops are emitted without the code that takes the steps")
+	if opts.StepBudget && opts.FuseLoops {
+		return Result{}, fmt.Errorf("wasm2go: StepBudget cannot be combined with FuseLoops: its loops are emitted without the code that takes the steps")
 	}
 	if err := t.setUpLines(); err != nil {
 		return Result{}, err
-	}
-	if len(opts.DirectAsmFuncs) > 0 {
-		t.directAsmSet = make(map[string]bool, len(opts.DirectAsmFuncs))
-		for _, name := range opts.DirectAsmFuncs {
-			t.directAsmSet[name] = true
-		}
-		// Direct-asm bodies hardcode the Module.M field offset; the
-		// bundle verifies it against this probe's captured assembly
-		// before swapping any body in (SIMD modules emit the probe
-		// anyway — this covers scalar-only modules). A module with no
-		// memory has no M field to probe and no memory ops to verify.
-		if len(m.MemorySpace()) > 0 {
-			t.helpers["gcasmMemProbe"] = true
-		}
 	}
 	// Assembly overrides: their bodies read the linear-memory base and
 	// size through the probe's offsets and trap through the SIMD
@@ -584,8 +523,8 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	// GrowMemory and ReleaseMemory (see emitExportWrappers) call these
 	// helpers, and the helpers are emitted before the wrappers are built.
 	if len(m.MemorySpace()) > 0 {
-		t.UseHelper(t.memoryGrowHelper())
-		t.UseHelper("releaseMemory")
+		t.useHelper(t.memoryGrowHelper())
+		t.useHelper("releaseMemory")
 	}
 
 	// BulkExportPrefix with zero matches is almost always a typo;
@@ -741,18 +680,12 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	if err := t.appendLinearMemoryFiles(res.Files); err != nil {
 		return Result{}, err
 	}
-	t.appendDirectAsmLayoutFile(res.Files)
 	res.FusedSimd = t.FusedTrees()
 	res.FusedLoops = t.FusedLoops()
 	res.Outlined = t.outlinedByChunk
 	res.OutlinedSigs = t.outlinedSigs
 	res.GoBodies = t.goBodies
 	res.Lines = t.lines
-	res.DirectAsmSSA = t.directAsmSSA
-	if len(t.directAsmSSA) > 0 {
-		res.DirectAsmGlobals = t.moduleGlobalOffsets()
-		res.DirectAsmExc = t.moduleExcOffsets()
-	}
 	if err := t.warnUnverifiedF16Tables(); err != nil {
 		return Result{}, err
 	}
@@ -1077,10 +1010,6 @@ type translator struct {
 	outlinedSigs map[string]OutlinedSig
 	// goBodies collects Result.GoBodies.
 	goBodies map[uint32]bool
-	// directAsmSet is the Options.DirectAsmFuncs opt-in as a set;
-	// directAsmSSA collects the retained SSA for Result.DirectAsmSSA.
-	directAsmSet map[string]bool
-	directAsmSSA map[string]DirectAsmFn
 
 	// multiPackage records the auto-derived decision to emit the
 	// chunked, linkname-split layout. Set in Translate based on the
@@ -2024,11 +1953,7 @@ func (t *translator) emitModuleStruct() ast.Decl {
 	// call that may raise one, so EH code stays ordinary straight-line Go.
 	// Value fields on purpose: a wasi-threads agent runs on a struct COPY,
 	// which makes the state per-execution-context for free (an exception
-	// belongs to one thread, exactly like a global). Declared here, in the
-	// fixed-offset leading region right after outlinePack, so direct-asm
-	// bodies can address it with a trivially modeled offset
-	// (moduleExcOffsets) instead of modeling the whole struct tail; the
-	// generated compile-time pins assert the model.
+	// belongs to one thread, exactly like a global).
 	if t.excSlots > 0 {
 		fields = append(fields,
 			&ast.Field{
@@ -3734,9 +3659,6 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32, fn wasm.Function) (*ast.B
 	}
 	if lower.TailCallsOf(t.mod).Cycle[funcIdx-t.mod.NumImportedFuncs] != 0 {
 		t.goBodies[funcIdx] = true // it calls the loop of the recorded calls
-	}
-	if !t.tailReached(funcIdx) { // direct asm has no tailPrologue
-		t.retainDirectAsm(ssaFn, t.mod.Types[fn.TypeIdx])
 	}
 	body, err := newSSAEmitter(t).emitFuncBody(ssaFn)
 	if err != nil {
