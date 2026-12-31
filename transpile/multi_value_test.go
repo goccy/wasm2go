@@ -64,7 +64,9 @@ func main() {
 func requireOfEachLayout(t *testing.T, bin []byte, src, want string) {
 	t.Helper()
 	// The exports are methods of the module in the single-package output.
-	single := strings.NewReplacer("\t\"m64test/pkg/base\"\n", "", "base.Module", "pkg.Module", "pkg.New(", "pkg.New(", "pkg.", "(*pkg.Module).").Replace(src)
+	single := strings.NewReplacer("\t\"m64test/pkg/base\"\n", "", "base.Module", "pkg.Module",
+		"pkg.New", "pkg.New", "pkg.InstallDataSegments(", "pkg.InstallDataSegments(", "pkg.InitialMemoryBytes", "pkg.InitialMemoryBytes",
+		"pkg.", "(*pkg.Module).").Replace(src)
 	for _, c := range []struct {
 		name         string
 		src          string

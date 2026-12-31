@@ -63,11 +63,10 @@ func TestMemoryInitAndDataDrop(t *testing.T) {
 }
 
 // TestMemoryInit64DataEnd pins the memory64 variant's shared-image
-// bookkeeping: a passive-segment install below 4GiB must RAISE dataEnd
-// to its real extent, not saturate it. Threads builds make every
-// segment passive (memory.init at start-up is the only installer), so
-// a saturating memoryInit64 silently disabled copy-on-write image
-// sharing for every wasm64-threads engine.
+// bookkeeping: a passive-segment install must RAISE dataEnd to its real
+// extent. Threads builds make every segment passive (memory.init at
+// start-up is the only installer), so copy-on-write image sharing of
+// every wasm64-threads engine depends on it.
 func TestMemoryInit64DataEnd(t *testing.T) {
 	m := newMemModuleM(64)
 	m.dataSegs = [][]byte{[]byte("hello world")}
