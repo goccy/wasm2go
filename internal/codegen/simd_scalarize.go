@@ -686,6 +686,8 @@ func (sc *simdScalarizer) rewriteExpr(e ast.Expr, prelude *[]ast.Stmt) ast.Expr 
 			}
 			return nc
 		}
+		// The function of a call_indirect holds the index into the table.
+		x.Fun = sc.rewriteExpr(x.Fun, prelude)
 		for i, a := range x.Args {
 			x.Args[i] = sc.rewriteExpr(a, prelude)
 		}
@@ -702,6 +704,8 @@ func (sc *simdScalarizer) rewriteExpr(e ast.Expr, prelude *[]ast.Stmt) ast.Expr 
 	case *ast.StarExpr:
 		x.X = sc.rewriteExpr(x.X, prelude)
 	case *ast.SelectorExpr:
+		x.X = sc.rewriteExpr(x.X, prelude)
+	case *ast.TypeAssertExpr:
 		x.X = sc.rewriteExpr(x.X, prelude)
 	case *ast.FuncLit:
 		x.Body.List = sc.rewriteStmts(x.Body.List)

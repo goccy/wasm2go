@@ -36,6 +36,7 @@ func main() {
 	for i := range int32(2) {
 		fmt.Println($CALL{Table}(16, i, 0), $CALL{Table}(16, i, 1))
 	}
+	fmt.Println($CALL{Lane}(2), $CALL{Lane}(3))
 }
 `
 	const want = `[12884901893 12884901892]
@@ -47,6 +48,8 @@ give [8589934593 17179869187] 8
 give [8589934593 17179869187] 9
 give [8589934593 17179869187] 9
 25769803789 17179869206
+give [8589934593 17179869187] 1
+12884901890 8589934593
 `
 	for _, c := range []struct {
 		name  string
