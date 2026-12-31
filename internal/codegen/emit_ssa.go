@@ -1756,11 +1756,17 @@ func (em *ssaEmitter) untypedOperands(x, y *ssa.Value, ex, ey ast.Expr) (ast.Exp
 // shiftCount renders the count of a shift by e, the expression emitted
 // for v, in a width-bit operation: `uint(e) % width`, as wasm takes the
 // count modulo the width, or that count as a literal when e is a
-// constant written in line.
+// constant written in line. Beside SIMD values the fusion passes read
+// the width from the `% width`, so there only a negative constant is
+// replaced, as `uint(int32(-1))` does not compile: `uint(31) % 32`.
 func (em *ssaEmitter) shiftCount(v *ssa.Value, e ast.Expr, width int64) ast.Expr {
-	if em.untypedInts {
-		if c, _, ok := inlineIntConst(v, e); ok {
-			return uintLit(uint64(c) & uint64(width-1))
+	if c, _, ok := inlineIntConst(v, e); ok {
+		count := uintLit(uint64(c) & uint64(width-1))
+		if em.untypedInts {
+			return count
+		}
+		if c < 0 {
+			e = count
 		}
 	}
 	return &ast.BinaryExpr{
