@@ -24,12 +24,10 @@ jobs:
           cache: false
 
       # Most of the time of the tests goes into compiling what they translate.
-      # A pull request starts with what main compiled last and compiles only
-      # what its change makes different. A run of main compiles everything, so
-      # that the cache holds the packages of one commit and does not grow.
+      # Every run starts with what main compiled last and compiles only what
+      # its change makes different.
       - &restore-build-cache
         name: Restore the build cache of main
-        if: github.event_name == 'pull_request'
         uses: actions/cache/restore@v4
         with:
           path: &build-cache |
@@ -38,6 +36,16 @@ jobs:
           # The slash ends the name of the job: "test" begins other names too.
           key: go-build/${{ github.job }}/${{ github.sha }}
           restore-keys: go-build/${{ github.job }}/
+
+      # The go command sets the time of an entry (-a) that it uses to the
+      # present if it is more than an hour old, which tells the entries that
+      # the run uses. It deletes by itself what is older than five days, also
+      # an output (-d) that an entry still names.
+      - &age-build-cache
+        name: Make the build cache two days old
+        run: |
+          mkdir -p ~/.cache/go-build
+          find ~/.cache/go-build -mindepth 2 -maxdepth 2 -exec touch -d '2 days ago' {} +
 
       # The test suite uses wat2wasm (from WebAssembly's wabt toolkit)
       # to compile testdata/*.wat fixtures on demand.
@@ -52,6 +60,17 @@ jobs:
 
       - name: Test with coverage
         run: make test-cover
+
+      # Keeps the cache from growing with every commit. The third field of an
+      # entry is the name of its output.
+      - &drop-unused-builds
+        name: Drop what the run did not use from the build cache
+        if: github.event_name == 'push'
+        run: |
+          cd ~/.cache/go-build
+          find . -maxdepth 2 -name '*-a' -mtime +0 -delete
+          find . -maxdepth 2 -name '*-a' -exec cut -d ' ' -f 3 {} + > "$RUNNER_TEMP/outputs"
+          find . -maxdepth 2 -name '*-d' | grep -vFf "$RUNNER_TEMP/outputs" | xargs -r rm -r
 
       - &save-build-cache
         name: Save the build cache
@@ -84,6 +103,8 @@ jobs:
 
       - *restore-build-cache
 
+      - *age-build-cache
+
       - name: Install wat2wasm
         run: make install/wat2wasm
 
@@ -92,6 +113,8 @@ jobs:
 
       - name: Test with the race detector
         run: make test-race
+
+      - *drop-unused-builds
 
       - *save-build-cache
 
@@ -105,11 +128,15 @@ jobs:
 
       - *restore-build-cache
 
+      - *age-build-cache
+
       - name: Install wat2wasm
         run: make install/wat2wasm
 
       - name: Test on arm64 hardware
         run: go test -count=1 ./transpile/... ./internal/gcasm/...
+
+      - *drop-unused-builds
 
       - *save-build-cache
 
