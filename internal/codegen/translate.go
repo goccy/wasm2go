@@ -23,6 +23,7 @@ import (
 	"github.com/goccy/wasm2go/internal/simdfuse"
 	"github.com/goccy/wasm2go/internal/ssa"
 	"github.com/goccy/wasm2go/internal/ssa/pass"
+	"github.com/goccy/wasm2go/internal/vecasm"
 	"github.com/goccy/wasm2go/internal/wasm"
 )
 
@@ -290,6 +291,9 @@ type Result struct {
 	// results, of those that use references, and of those in a cycle of tail
 	// calls: the asm bundle keeps their Go bodies on every GOARCH.
 	GoBodies map[uint32]bool
+	// VectorAsm has the assembly of functions that compute with vectors, by GOARCH
+	// and index.
+	VectorAsm map[string]map[uint32]*vecasm.Func
 }
 
 // Translate parses helpers, walks the module, and emits Go source for
@@ -338,6 +342,8 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 		helpers:      map[string]bool{},
 		sidecars:     map[string][]byte{},
 		goBodies:     map[uint32]bool{},
+		vectorAsm:    map[string]map[uint32]*vecasm.Func{},
+		operations:   map[operationKey]*ssa.Func{},
 		multiPackage: autoMultiPackage,
 	}
 	if err := validateMemory64Limit(m, opts); err != nil {
@@ -586,6 +592,11 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	out.Decls = append(out.Decls, nameInBodies(bodyDecls)...)
 	out.Decls = append(out.Decls, bodyDecls...)
 	out.Decls = append(out.Decls, t.emitTailLoops()...)
+	operations, err := t.emitOperations()
+	if err != nil {
+		return Result{}, err
+	}
+	out.Decls = append(out.Decls, operations...)
 
 	// Package-level constant table for large memory offsets.
 	// Single-package mode uses currentChunk == 0 (its zero value); the
@@ -696,6 +707,7 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	res.Outlined = t.outlinedByChunk
 	res.OutlinedSigs = t.outlinedSigs
 	res.GoBodies = t.goBodies
+	res.VectorAsm = t.vectorAsm
 	res.Lines = t.lines
 	if err := t.warnUnverifiedF16Tables(); err != nil {
 		return Result{}, err
@@ -991,8 +1003,13 @@ type translator struct {
 	curOutlineFunc uint32
 	// outlinedSigs collects extraction signatures for Result.OutlinedSigs.
 	outlinedSigs map[string]OutlinedSig
-	// goBodies collects Result.GoBodies.
-	goBodies map[uint32]bool
+	// goBodies collects Result.GoBodies, and vectorAsm Result.VectorAsm.
+	goBodies  map[uint32]bool
+	vectorAsm map[string]map[uint32]*vecasm.Func
+	// operations has the functions for single operations, and operationOrder their
+	// keys as they were made (see operations.go).
+	operations     map[operationKey]*ssa.Func
+	operationOrder []operationKey
 
 	// multiPackage records the auto-derived decision to emit the
 	// chunked, linkname-split layout. Set in Translate based on the
@@ -3581,6 +3598,7 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32) (body *ast.BlockStmt, err
 		pass.DCE(ssaFn)
 	}
 	pass.FuseF16CvtStores(ssaFn, t.mod.Memory64())
+	pass.ComputeMasks(ssaFn)
 	pass.HideMemAddends(ssaFn, int64(largeConstThreshold))
 	pass.HideKnownAddresses(ssaFn, t.mod.Memory64(), largeConstThreshold, constAddrThreshold)
 	pass.DCE(ssaFn)
@@ -3619,6 +3637,9 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32) (body *ast.BlockStmt, err
 	// metrics.
 	if t.memMetrics != nil {
 		t.memMetrics.Add(ssaFn, ssa.ClassifyMemory(ssaFn))
+	}
+	if err := t.addVectorAsm(ssaFn, funcIdx); err != nil {
+		return nil, err
 	}
 	return body, nil
 }

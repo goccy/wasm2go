@@ -121,6 +121,11 @@ func (em *ssaEmitter) memAccessShape(v *ssa.Value) (size, off uint64, atomic, ok
 			return spec.elemType.size, o, true, true
 		}
 	}
+	if v.Op == ssa.OpSimdMemCall && em.vectorTests {
+		// The widest one: a test never depends on a few bytes more.
+		off, ok := memConst64(v.Args[1])
+		return 16, off, false, ok
+	}
 	return 0, 0, false, false
 }
 
@@ -276,44 +281,58 @@ func (t *translator) memGuardDecls() []ast.Decl {
 	return decls
 }
 
-// memReservedBound is v's bound where memory is a reservation: the
-// condition under which the access leaves it, a comparison with the limit,
-// or nil for none (see "Memory64 bounds checks").
-func (em *ssaEmitter) memReservedBound(v *ssa.Value, size, off uint64, plan memPlan, emit func(*ssa.Value) (ast.Expr, error)) (ast.Expr, error) {
+// memReservedEnd returns the first address at which the access v would leave a
+// reservation of the module's limit, and whether v is to be compared with that
+// at all. At 0 no address is good.
+func (em *ssaEmitter) memReservedEnd(v *ssa.Value, size, off uint64, plan memPlan) (end uint64, tested bool) {
 	k := off + size
 	limit := em.t.linearMemoryLimit()
 	if c, ok := memConstAddr(v.Args[0]); ok {
 		ea := c + off
 		end := ea + size
-		if ea < c || end < ea || end > limit+linearMemoryGuardBytes {
-			// Past the reservation's end: no memory gets there.
-			return newID("true"), nil
-		}
-		if em.t.memInstanceLimit() && end > linearMemoryGuardBytes {
+		// Past the reservation's end: no memory gets there. Inside it, there
+		// is the memory, or a page that faults.
+		return 0, ea < c || end < ea || end > limit+linearMemoryGuardBytes
+	}
+	switch {
+	case plan.resCovered || plan.resLoopEntry:
+		return 0, false
+	case k < off, k-linearMemoryGuardBytes > limit && k > linearMemoryGuardBytes:
+		// off+size overflowed, or no address keeps the access within
+		// the reservation.
+		return 0, true
+	case k <= linearMemoryGuardBytes:
+		return limit, true
+	}
+	// The access must end within the reservation: a+k <= limit+guard.
+	return limit - (k - linearMemoryGuardBytes) + 1, true
+}
+
+// memReservedBound is v's bound where memory is a reservation: the
+// condition under which the access leaves it, a comparison with the limit,
+// or nil for none (see "Memory64 bounds checks").
+func (em *ssaEmitter) memReservedBound(v *ssa.Value, size, off uint64, plan memPlan, emit func(*ssa.Value) (ast.Expr, error)) (ast.Expr, error) {
+	k := off + size
+	end, tested := em.memReservedEnd(v, size, off, plan)
+	if !tested {
+		if c, ok := memConstAddr(v.Args[0]); ok && em.t.memInstanceLimit() && c+k > linearMemoryGuardBytes {
 			// Past the guard, the instance's reservation may end first:
 			// end <= maxMem + guard.
-			return &ast.BinaryExpr{X: em.memResExpr(), Op: token.LSS, Y: em.memConstExpr(end - linearMemoryGuardBytes)}, nil
+			return &ast.BinaryExpr{X: em.memResExpr(), Op: token.LSS, Y: em.memConstExpr(c + k - linearMemoryGuardBytes)}, nil
 		}
-		// Inside the reservation: the memory, or a page that faults.
 		return nil, nil
 	}
-	if plan.resCovered || plan.resLoopEntry {
-		return nil, nil
+	if end == 0 {
+		return newID("true"), nil
 	}
 	base, err := emit(v.Args[0])
 	if err != nil {
 		return nil, err
 	}
 	a := &ast.CallExpr{Fun: newID("uint64"), Args: []ast.Expr{base}}
-	switch {
-	case k < off, k-linearMemoryGuardBytes > limit && k > linearMemoryGuardBytes:
-		// off+size overflowed, or no address keeps the access within
-		// the reservation.
-		return newID("true"), nil
-	case k <= linearMemoryGuardBytes:
+	if k <= linearMemoryGuardBytes {
 		return &ast.BinaryExpr{X: a, Op: token.GEQ, Y: em.memResExpr()}, nil
 	}
-	// The access must end within the reservation: a+k <= limit+guard.
 	if em.t.memInstanceLimit() {
 		// maxMem < k-guard || a > maxMem-(k-guard), which cannot wrap.
 		over := k - linearMemoryGuardBytes
@@ -327,7 +346,7 @@ func (em *ssaEmitter) memReservedBound(v *ssa.Value, size, off uint64, plan memP
 			},
 		}, nil
 	}
-	return &ast.BinaryExpr{X: a, Op: token.GTR, Y: uintLit(limit - (k - linearMemoryGuardBytes))}, nil
+	return &ast.BinaryExpr{X: a, Op: token.GTR, Y: uintLit(end - 1)}, nil
 }
 
 // memConstEnd returns where the bytes of v end when v is a memory64 access
@@ -399,10 +418,8 @@ func (em *ssaEmitter) memGuardSpan(v *ssa.Value) (root ssa.ValueID, lo, hi uint6
 // An access that no check covers may leave its check to its loop's entry
 // edges (see "Loop entry checks" in emit_memloop.go). Once it has run, it
 // covers the accesses after it as a check would.
-//
-// Functions with try regions keep every check.
 func (em *ssaEmitter) memGuardCoverage(f *ssa.Func) memPlans {
-	if !em.mem64 || em.t == nil || f.Entry == nil || len(f.TryRegions) > 0 {
+	if !em.mem64 || em.t == nil || f.Entry == nil {
 		return memPlans{}
 	}
 	idom := ssa.Dominators(f)

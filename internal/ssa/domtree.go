@@ -1,5 +1,10 @@
 package ssa
 
+import (
+	"maps"
+	"slices"
+)
+
 // domtree.go exposes the control-flow analyses the structured-emit
 // stage needs: dominators, post-dominators, back-edge / loop-header
 // detection, and a reducibility check. All operate on the block CFG
@@ -182,6 +187,52 @@ func BackEdges(f *Func) [][2]*Block {
 		}
 	}
 	return edges
+}
+
+// InnermostLoops returns the header of the loop for each block of the natural
+// loops that have no loop in them.
+func InnermostLoops(f *Func) map[BlockID]*Block {
+	idom, order := DominatorTree(f)
+	index := make(map[BlockID]int, len(order))
+	for i, b := range order {
+		index[b.ID] = i
+	}
+	headers := map[BlockID]*Block{}
+	outer := map[*Block]bool{}
+	// The header of an inner loop comes after that of the loop around it.
+	for i, h := range slices.Backward(order) {
+		var work []*Block
+		for _, e := range h.Preds {
+			d := e.Block
+			for index[d.ID] > i {
+				d = idom[d.ID]
+			}
+			if d == h {
+				work = append(work, e.Block)
+			}
+		}
+		if len(work) > 0 {
+			headers[h.ID] = h
+		}
+		for len(work) > 0 {
+			b := work[len(work)-1]
+			work = work[:len(work)-1]
+			switch headers[b.ID] {
+			case h:
+			case nil:
+				headers[b.ID] = h
+				for _, e := range b.Preds {
+					if idom[e.Block.ID] != nil { // reachable
+						work = append(work, e.Block)
+					}
+				}
+			default:
+				outer[h] = true
+			}
+		}
+	}
+	maps.DeleteFunc(headers, func(_ BlockID, h *Block) bool { return outer[h] })
+	return headers
 }
 
 // IsReducible reports whether f's CFG is reducible — every retreating

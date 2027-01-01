@@ -255,6 +255,11 @@ const (
 	// loads and stores keep their statement order (the IR has no Mem
 	// token on these).
 	OpSimdMemCall
+
+	// OpInMemory traps as an access out of bounds if Args[0], a condition, is
+	// zero. Only the assembly that is made from the SSA form has it: Go bodies
+	// have the tests of their accesses in the text of these.
+	OpInMemory
 )
 
 // String renders the op name. Used by IR dumps and golden tests.
@@ -397,6 +402,7 @@ var opNames = [...]string{
 	OpSimdConst:   "OpSimdConst",
 	OpSimdCall:    "OpSimdCall",
 	OpSimdMemCall: "OpSimdMemCall",
+	OpInMemory:    "OpInMemory",
 }
 
 // IsConstant reports whether op produces a compile-time-known value.
@@ -468,7 +474,7 @@ func (op Op) HasSideEffect() bool {
 		OpAtomicCall,                       // synchronizes with other agents; never removable
 		OpSimdMemCall,                      // v128 loads/stores: keep statement order, may trap OOB
 		OpExcRaise, OpExcRearm, OpExcClear, // write the module's exception state
-		OpUnreachable,
+		OpUnreachable, OpInMemory,
 		OpTableGet,  // may trap, and reads what the others and calls write
 		OpTableSize, // the same without the trap
 		OpTableSet, OpTableGrow, OpTableFill, OpTableCopy, OpTableInit, OpElemDrop,

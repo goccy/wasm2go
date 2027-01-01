@@ -120,17 +120,23 @@ func (t *translator) forkImportedGlobals() []ast.Stmt {
 	return out
 }
 
-// globalRef returns the expression of the global at the given global index.
-func (t *translator) globalRef(idx uint32) ast.Expr {
+// globalField returns the field for the global at the given global index, and
+// whether that is a pointer to it.
+func (t *translator) globalField(idx uint32) (name string, pointer bool) {
 	g, imported := t.importedGlobals[idx]
 	if imported {
 		idx = g.field
 	}
-	field := t.fieldRef(fmt.Sprintf("g%d", idx))
-	if imported && g.Global.Mutable {
-		return &ast.ParenExpr{X: &ast.StarExpr{X: field}}
+	return fmt.Sprintf("g%d", idx), imported && g.Global.Mutable
+}
+
+// globalRef returns the expression of the global at the given global index.
+func (t *translator) globalRef(idx uint32) ast.Expr {
+	name, pointer := t.globalField(idx)
+	if pointer {
+		return &ast.ParenExpr{X: &ast.StarExpr{X: t.fieldRef(name)}}
 	}
-	return field
+	return t.fieldRef(name)
 }
 
 // isOthersFuncref reports whether the global at the given global index is an

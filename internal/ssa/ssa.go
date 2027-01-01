@@ -199,6 +199,11 @@ type Block struct {
 	// (the pre-resolution behaviour, kept for builder-level callers).
 	RethrowRegion *TryRegion
 
+	// Select, of a BlockIf, is whether it was made for a select instruction. The
+	// program has that where it wants a value without a jump, and an if where the
+	// condition is easy to predict; nothing else tells the two from each other.
+	Select bool
+
 	// Offset is that of the instruction the block was made for, as in Value,
 	// or that of the one whose trap it ends in, a BlockUnreachable.
 	Offset uint32

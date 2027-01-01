@@ -93,6 +93,13 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 
 	// Step 2: emit base's helpers (adds their stdlib imports to t.imports).
 	t.currentChunk = chunkBase
+	operations, err := t.emitOperations()
+	if err != nil {
+		return Result{}, err
+	}
+	if decl := t.emitLargeConstsDecl(chunkBase); decl != nil {
+		operations = append(operations, decl)
+	}
 	helpers, err := t.emitHelpers()
 	if err != nil {
 		return Result{}, err
@@ -227,6 +234,7 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 	baseFile.Decls = append(baseFile.Decls, t.emitImportInterfaces()...)
 	baseFile.Decls = append(baseFile.Decls, moduleStruct)
 	baseFile.Decls = append(baseFile.Decls, refFuncs...)
+	baseFile.Decls = append(baseFile.Decls, operations...)
 	baseFile.Decls = append(baseFile.Decls, helpers...)
 	baseFile.Decls = append(baseFile.Decls, globalsSnap...)
 	baseFile.Decls = append(baseFile.Decls, wasiDecls...)
@@ -355,7 +363,7 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 	if err := t.appendLinearMemoryFiles(files); err != nil {
 		return Result{}, err
 	}
-	res := Result{Files: files, Sidecars: sidecars, FusedSimd: t.FusedTrees(), FusedLoops: t.FusedLoops(), Outlined: t.outlinedByChunk, OutlinedSigs: t.outlinedSigs, GoBodies: t.goBodies, Lines: t.lines}
+	res := Result{Files: files, Sidecars: sidecars, FusedSimd: t.FusedTrees(), FusedLoops: t.FusedLoops(), Outlined: t.outlinedByChunk, OutlinedSigs: t.outlinedSigs, GoBodies: t.goBodies, VectorAsm: t.vectorAsm, Lines: t.lines}
 	if err := t.warnUnverifiedF16Tables(); err != nil {
 		return Result{}, err
 	}

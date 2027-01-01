@@ -18,7 +18,7 @@ TOOL     := GOTOOLCHAIN=go$(TOOLS_GO)+auto go tool -n -modfile=tools/go.mod
 # coverage of the live codegen.
 COVERAGE_THRESHOLD ?= 83
 
-.PHONY: build test test-race test-cover test-spec lint vet release release/check install/wat2wasm clean
+.PHONY: build test test-race test-cover test-spec benchmark lint vet release release/check install/wat2wasm clean
 
 # build compiles the wasm2go CLI into ./bin.
 build: | $(BIN)
@@ -68,6 +68,19 @@ test-cover:
 # download into bin/spec-suite if it is not there.
 test-spec:
 	WASM2GO_SPEC_SUITE=$(BIN)/spec-suite go test -count=1 ./internal/spectest
+
+# benchmark compares the speed of a translated module that computes with
+# vectors with that of wazero and wasmtime. Each engine has processes of its
+# own, which take turns: what else a process did before changes its times.
+benchmark:
+	rm -rf benchmark/kernels
+	mkdir benchmark/kernels
+	go run ./cmd/wasm2go -i benchmark/testdata/kernels.wasm -pkg kernels -o benchmark/kernels/kernels.go
+	cd benchmark && go test -c -o $(BIN)/kernels.test . && $(BIN)/kernels.test
+	(for round in 1 2 3 4 5 6; do for engine in wazero wasmtime wasm2go; do \
+		$(BIN)/kernels.test -test.run '^$$' -test.bench "Kernels/engine=$$engine" -test.benchtime 100ms || exit 1; \
+	done; done) > $(BIN)/kernels.txt || { cat $(BIN)/kernels.txt; exit 1; }
+	cd benchmark && go tool benchstat -col /engine -row /kernel $(BIN)/kernels.txt
 
 vet:
 	go vet ./...
@@ -123,4 +136,4 @@ install/wat2wasm:
 if_sudo = $$(command -v sudo >/dev/null 2>&1 && echo sudo || true)
 
 clean:
-	rm -rf $(BIN) coverage.out dist
+	rm -rf $(BIN) coverage.out dist benchmark/kernels

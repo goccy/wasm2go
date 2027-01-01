@@ -19,6 +19,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/goccy/wasm2go/internal/vecasm"
 )
 
 // Config is the build configuration the splice emitters consult.
@@ -40,6 +42,9 @@ type Config struct {
 	// GoBodies has the indexes of the functions that keep their Go bodies
 	// because the transform cannot marshal a call in them.
 	GoBodies map[uint32]bool
+	// VectorAsm has the assembly of functions that compute with vectors, by GOARCH
+	// and index. It is not made from their Go bodies. That for amd64 needs AVX.
+	VectorAsm map[string]map[uint32]*vecasm.Func
 }
 
 // ModuleOffsets are the *Module field offsets the memory-op splices

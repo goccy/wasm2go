@@ -2,6 +2,7 @@ package emit_test
 
 import (
 	"bytes"
+	"slices"
 	"strings"
 	"testing"
 
@@ -57,6 +58,77 @@ func TestComputeHoist_Depth(t *testing.T) {
 			}
 			if len(hoist) != c.hoisted {
 				t.Errorf("%d values are hoisted, want %d", len(hoist), c.hoisted)
+			}
+		})
+	}
+}
+
+// What takes more than one instruction is computed once: before the loop that
+// uses it, and for all branches that have it in their condition. What nothing
+// reads gets no local.
+func TestComputeHoist_Repeated(t *testing.T) {
+	const (
+		two  = "(i32.xor (i32.mul (local.get 0) (local.get 1)) (i32.const 5))"
+		set  = "(local.set $v " + two + ") "
+		loop = "(loop $l (local.set $i (i32.add (local.get $i) (i32.const 1))) "
+		next = "(br_if $l (i32.lt_u (local.get $i) (local.get 0)))) (local.get $i)"
+		add  = "(local.set $i (i32.add (local.get $i) (local.get $v))) "
+		wide = "(local.set 2 (i64.xor (i64.shl (local.get 2) (i64.const 1)) (local.get $x))) (br_if $l (i64.ne (local.get 2) (i64.const 0)))) (local.get $i)"
+		less = "(local.set $v (i32.lt_s " + two + " (i32.const 7))) "
+		call = "(if (local.get $v) (then (call $f))) "
+	)
+	for _, c := range []struct {
+		name, body string
+		op         ssa.Op
+		want       bool
+	}{
+		{"used in a loop after it", set + loop + add + next, ssa.OpXor32, true},
+		{"computed in the loop", loop + set + add + next, ssa.OpXor32, false},
+		{"used after the loop that computes it", loop + set + "(br_if $l (i32.lt_u (local.get $i) (local.get 0)))) " + add + "(local.get $i)", ssa.OpXor32, false},
+		{"used before the loop", set + add + loop + next, ssa.OpXor32, false},
+		{"computed in a loop around that of the use", "(loop $o " + set + loop + add + "(br_if $l (i32.lt_u (local.get $i) (local.get 0)))) (br_if $o (local.get $i))) (local.get $i)", ssa.OpXor32, true},
+		{"used in a loop around another one", set + "(loop $o " + add + loop + "(br_if $l (i32.lt_u (local.get $i) (local.get 0)))) (br_if $o (local.get $i))) (local.get $i)", ssa.OpXor32, false},
+		{"computed in a loop before that of the use", loop + set + "(br_if $l (i32.lt_u (local.get $i) (local.get 0)))) " + loop + add + next, ssa.OpXor32, true},
+		{"one instruction", "(local.set $v (i32.xor (local.get 0) (local.get 1))) " + loop + add + next, ssa.OpXor32, false},
+		{"a conversion to 32 bits", "(local.set $v (i32.wrap_i64 (local.get 2))) " + loop + add + next, ssa.OpHelperCall, false},
+		{"a signed conversion to 64 bits", "(local.set $x (i64.extend_i32_s (local.get 0))) " + loop + wide, ssa.OpHelperCall, false},
+		{"an unsigned conversion to 64 bits", "(local.set $x (i64.extend_i32_u (local.get 0))) " + loop + wide, ssa.OpHelperCall, false},
+		{"one instruction on a value with a local", "(local.set $w (i32.mul (local.get 0) (local.get 1))) (local.set $v (i32.xor (local.get $w) (local.get 0))) " + loop + add + "(local.set $i (i32.sub (local.get $i) (local.get $w))) " + next, ssa.OpXor32, false},
+		{"vector operations", "(local.set $v (i32x4.extract_lane 1 (v128.not (local.get 4)))) " + loop + add + next, ssa.OpSimdCall, false},
+		{"the first value of a variable of the loop", "(local.set $i " + two + ") " + loop + next, ssa.OpXor32, false},
+		{"a condition that no branch writes again", "(local.set $v (f32.lt (local.get 3) (f32.const 7))) " + loop + call + next, ssa.OpHelperCall, true},
+		{"an operand of the condition in a loop", less + loop + call + next, ssa.OpXor32, true},
+		{"the condition in a loop", less + loop + call + next, ssa.OpLtS32, false},
+		{"an operand of the condition of a branch", less + call + "(i32.const 1)", ssa.OpXor32, false},
+		{"an operand of the condition of two branches", less + call + call + "(i32.const 1)", ssa.OpXor32, true},
+		{"the condition of two branches", less + call + call + "(i32.const 1)", ssa.OpLtS32, false},
+		{"an operand of a condition that is read, too", less + call + "(local.get $v)", ssa.OpXor32, true},
+		{"a condition that is read, too", less + call + "(local.get $v)", ssa.OpLtS32, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			mod, err := wasm.Parse(bytes.NewReader(testfixture.WasmOf(t, `(module
+  (import "env" "f" (func $f))
+  (func (param i32 i32 i64 f32 v128) (result i32) (local $v i32) (local $w i32) (local $i i32) (local $x i64) `+c.body+`))`)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			f, err := lower.LowerFunction(mod, 1, "f", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for pass.Simplify(f) || pass.DCE(f) { // drops the phis that no loop needs
+			}
+			hoist := emit.ComputeHoist(f, emit.ComputeValueUsage(f))
+			var got []bool
+			for _, blk := range f.Blocks {
+				for _, v := range blk.Values {
+					if v.Op == c.op {
+						got = append(got, hoist[v.ID])
+					}
+				}
+			}
+			if len(got) == 0 || slices.Contains(got, !c.want) {
+				t.Errorf("got %v, want %v", got, c.want)
 			}
 		})
 	}

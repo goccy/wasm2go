@@ -23,6 +23,10 @@ type ssaEmitter struct {
 	// size/grow/bulk helpers switch to their 64-bit variants.
 	mem64 bool
 	t     *translator
+	// vectorTests: the accesses of vectors are tested as those of scalars
+	// are, which only holds in the assembly that is made from the SSA form
+	// (testAccesses). In Go bodies their helpers test them.
+	vectorTests bool
 	// packedPrologue, when set, holds the packed-boundary unpack
 	// statements of an outlined function; emitFuncBody prepends them
 	// BEFORE scalarization and clears the field.

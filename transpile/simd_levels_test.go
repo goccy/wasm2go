@@ -13,9 +13,9 @@ import (
 // TestGcasmSimdJumpTable runs a function that has both a jump table and
 // feature-gated SIMD instructions at every CPU level against the pure Go
 // bodies. Each level's body must jump through a table of its own, and none
-// may be reached without its test.
+// may be reached without its test. With FuseLoops, arm64 has such bodies, too.
 func TestGcasmSimdJumpTable(t *testing.T) {
-	single, multi := requireSameAsPure(t, testfixture.Wasm(t, "cg_simd_jumptable.wasm"), transpile.Options{}, `package main
+	single, multi := requireSameAsPure(t, testfixture.Wasm(t, "cg_simd_jumptable.wasm"), transpile.Options{FuseLoops: true}, `package main
 
 import (
 	"fmt"
