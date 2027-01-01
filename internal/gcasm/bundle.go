@@ -976,7 +976,7 @@ func buildPkg(
 						return "", fmt.Errorf("%s: no way to call %s", name, c.Name)
 					}
 					return operand, nil
-				})
+				}, func(data []byte) string { return "·" + pool.addBlob(data) + "(SB)" })
 				if err != nil {
 					return nil, nil, err
 				}

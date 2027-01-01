@@ -55,8 +55,10 @@ type value struct {
 	// remake writes what makes a constant or a parameter in a register, which for
 	// the argument of a phi may be a vector register for an integer, too. Such a
 	// value is made again where it is used: it has no definition and is never
-	// stored.
-	remake func(w *writer, d reg)
+	// stored. With origin, that is less work if a register has the value there,
+	// which from is then. It is noReg otherwise.
+	remake func(w *writer, d, from reg)
+	origin *value
 }
 
 // class is the set of the registers that can hold v.

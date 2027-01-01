@@ -63,13 +63,31 @@ type selector struct {
 
 	params  []*value
 	results []ssa.Type
-	// The instance, and the start of its linear memory. A call may move the
-	// memory. As it clobbers every register, too, the start is read again after
-	// each.
+	// The instance, the start of its linear memory, and places in the memory, by
+	// how far they are from its start. A call may move the memory. As it clobbers
+	// every register, too, all of them are made again after each.
 	instance, memory *value
+	places           map[uint64]*value
 
-	block *ssa.Block
+	// blocks has for each block the one of out that its operations are in, which
+	// is one for all that only follow each other. after has the next of these, for
+	// one that ends in a select what comes after its two empty ways, which are in
+	// neither.
+	blocks map[*ssa.Block]*block
+	after  map[*ssa.Block]*ssa.Block
+
+	block *block
 	insts []*inst // of the block, last first
+	// made has the bases for these, and bases those that still can be used, by the
+	// address of the program that they are for.
+	made  []*base
+	bases map[*value][]*base
+
+	// products has the sum that a dot product is a term of. summed has the
+	// additions that were looked at as a part of one, which is not done again for
+	// each of them.
+	products map[*ssa.Value]*products
+	summed   map[*ssa.Value]bool
 }
 
 // fail records that there is no assembly for something.
@@ -139,7 +157,7 @@ func (s *selector) constant(c constant) *value {
 	v := s.consts[c]
 	if v == nil {
 		v = s.out.newValue(c.kind)
-		v.remake = func(w *writer, d reg) { w.constant(c, d) }
+		v.remake = func(w *writer, d, _ reg) { w.constant(c, d) }
 		s.consts[c] = v
 	}
 	return v
@@ -147,10 +165,15 @@ func (s *selector) constant(c constant) *value {
 
 // only reports whether v is made in the block at hand and used nowhere but by
 // the operation at hand, whose instruction can then do the work of v, too.
-func (s *selector) only(v *ssa.Value) bool { return s.uses[v.ID] == 1 && v.Block == s.block }
+func (s *selector) only(v *ssa.Value) bool {
+	return s.uses[v.ID] == 1 && s.blocks[v.Block] == s.block
+}
 
 // add puts an instruction before those that are there.
 func (s *selector) add(in *inst) {
+	if in.call {
+		clear(s.bases)
+	}
 	if in.dst != nil {
 		in.dst.def = in
 	}
@@ -283,27 +306,76 @@ func selectFunc(f *ssa.Func, env *Env) (*function, error) {
 	s := &selector{
 		env: env, out: &function{args: at.size}, consts: map[constant]*value{}, results: f.Sig.Results,
 		values: make([]*value, len(f.Values)), uses: make([]int, len(f.Values)), needed: make([]bool, len(f.Values)),
+		places: map[uint64]*value{}, products: map[*ssa.Value]*products{}, summed: map[*ssa.Value]bool{},
 	}
 	s.instance = s.out.newValue(ssa.TypeI64)
-	s.instance.remake = func(w *writer, d reg) { w.load(ssa.TypeI64, d, "m+0(FP)") }
+	s.instance.remake = func(w *writer, d, _ reg) { w.load(ssa.TypeI64, d, "m+0(FP)") }
 	s.memory = s.out.newValue(ssa.TypeI64)
-	s.memory.remake = func(w *writer, d reg) {
-		s.instance.remake(w, d)
-		w.load(ssa.TypeI64, d, w.field(env.Name("M"), d))
+	s.memory.origin = s.instance
+	s.memory.remake = func(w *writer, d, from reg) {
+		if from == noReg {
+			s.instance.remake(w, d, noReg)
+			from = d
+		}
+		w.load(ssa.TypeI64, d, w.field(env.Name("M"), from))
 	}
 	for i, t := range f.Sig.Params {
 		v := s.out.newValue(t)
-		v.remake = func(w *writer, d reg) { w.load(t, d, w.reach(t, fmt.Sprintf("l%d+%d(FP)", i, at.params[i]))) }
+		v.remake = func(w *writer, d, _ reg) { w.load(t, d, w.reach(t, fmt.Sprintf("l%d+%d(FP)", i, at.params[i]))) }
 		s.params = append(s.params, v)
 	}
+	heads := s.layout(f)
 	s.count(f)
-	blocks := s.graph(f)
-	for _, b := range f.Blocks {
-		if s.selectBlock(b, blocks[b], at.result); s.err != nil {
+	s.graph(f, heads)
+	for _, b := range heads {
+		if s.selectBlock(b, at.result); s.err != nil {
 			return nil, s.err
 		}
 	}
 	return s.out, nil
+}
+
+// layout finds the blocks that only follow each other, and returns the first ones
+// of these.
+func (s *selector) layout(f *ssa.Func) (heads []*ssa.Block) {
+	s.blocks, s.after = map[*ssa.Block]*block{}, map[*ssa.Block]*ssa.Block{}
+	inner := map[*ssa.Block]bool{} // those that are no head
+	for _, b := range f.Blocks {
+		if post := afterSelect(b); post != nil {
+			s.after[b] = post
+			for _, e := range b.Succs {
+				inner[e.Block] = true
+			}
+			inner[post] = true
+		} else if b.Kind == ssa.BlockPlain && len(b.Succs[0].Block.Preds) == 1 {
+			s.after[b] = b.Succs[0].Block
+			inner[s.after[b]] = true
+		}
+	}
+	for _, b := range f.Blocks {
+		if inner[b] {
+			continue
+		}
+		heads = append(heads, b)
+		for out := new(block); b != nil; b = s.after[b] {
+			s.blocks[b] = out
+		}
+	}
+	return heads
+}
+
+// afterSelect returns the block after the select at the end of b. It returns nil
+// if b does not end in one, or in one of vectors, which no instruction chooses by
+// a condition.
+func afterSelect(b *ssa.Block) *ssa.Block {
+	if b.Kind != ssa.BlockIf || !b.Select {
+		return nil
+	}
+	post := b.Succs[0].Block.Succs[0].Block
+	if slices.ContainsFunc(post.Values, func(v *ssa.Value) bool { return v.Op == ssa.OpPhi && v.Type == ssa.TypeV128 }) {
+		return nil
+	}
+	return post
 }
 
 // count counts the uses of each value, and finds those that another block needs
@@ -312,7 +384,7 @@ func (s *selector) count(f *ssa.Func) {
 	use := func(v *ssa.Value, b *ssa.Block) {
 		v = resolve(v)
 		s.uses[v.ID]++
-		if v.Block != b {
+		if b == nil || s.blocks[v.Block] != s.blocks[b] {
 			s.needed[v.ID] = true
 		}
 	}
@@ -321,7 +393,7 @@ func (s *selector) count(f *ssa.Func) {
 			if !fits([]ssa.Type{v.Type}) {
 				s.fail("%v", v.Type)
 			}
-			if v != resolve(v) && b.Kind != ssa.BlockRet {
+			if v != resolve(v) {
 				continue // whatever uses it uses what it stands for
 			}
 			for _, x := range v.Args {
@@ -335,33 +407,27 @@ func (s *selector) count(f *ssa.Func) {
 		if b.Control != nil {
 			use(b.Control, b)
 		}
+		if v := s.returned(b); v != nil {
+			use(v, b)
+		}
 	}
 }
 
-// graph makes the blocks, their phis and the edges between them, with a block on
-// each edge from one of several successors to one of several predecessors.
-func (s *selector) graph(f *ssa.Func) map[*ssa.Block]*block {
-	blocks := make(map[*ssa.Block]*block, len(f.Blocks))
-	for _, b := range f.Blocks {
-		blocks[b] = &block{preds: make([]*block, len(b.Preds))}
-		s.out.blocks = append(s.out.blocks, blocks[b])
+// returned returns the result of the function that b returns, if it does.
+func (s *selector) returned(b *ssa.Block) *ssa.Value {
+	if b.Kind != ssa.BlockRet || len(s.results) == 0 {
+		return nil
 	}
-	// The first block is the entry. The allocation puts the others in order.
-	i := slices.Index(f.Blocks, f.Entry)
-	s.out.blocks[0], s.out.blocks[i] = s.out.blocks[i], s.out.blocks[0]
-	for _, b := range f.Blocks {
-		from := blocks[b]
-		for _, e := range b.Succs {
-			to, before := blocks[e.Block], from
-			if len(b.Succs) > 1 && len(to.preds) > 1 {
-				before = &block{preds: []*block{from}, succs: []*block{to}}
-				s.out.blocks = append(s.out.blocks, before)
-				from.succs = append(from.succs, before)
-			} else {
-				from.succs = append(from.succs, to)
-			}
-			to.preds[e.Index] = before
-		}
+	return b.Values[len(b.Values)-1]
+}
+
+// graph makes the phis of the blocks that begin with heads and the edges between
+// them, with a block on each edge from one of several successors to one of several
+// predecessors.
+func (s *selector) graph(f *ssa.Func, heads []*ssa.Block) {
+	for _, b := range heads {
+		s.blocks[b].preds = make([]*block, len(b.Preds))
+		s.out.blocks = append(s.out.blocks, s.blocks[b])
 		for _, v := range b.Values {
 			if v.Op != ssa.OpPhi || v != resolve(v) || s.uses[v.ID] == 0 {
 				continue
@@ -371,30 +437,73 @@ func (s *selector) graph(f *ssa.Func) map[*ssa.Block]*block {
 			for _, x := range v.Args {
 				p.args = append(p.args, s.use(x))
 			}
-			from.phis = append(from.phis, p)
+			s.blocks[b].phis = append(s.blocks[b].phis, p)
 		}
 	}
-	return blocks
+	// The first block is the entry. The allocation puts the others in order.
+	i := slices.Index(heads, f.Entry)
+	s.out.blocks[0], s.out.blocks[i] = s.out.blocks[i], s.out.blocks[0]
+	for _, b := range heads {
+		from := s.blocks[b]
+		for s.after[b] != nil {
+			b = s.after[b]
+		}
+		for _, e := range b.Succs {
+			to, before := s.blocks[e.Block], from
+			if len(b.Succs) > 1 && len(to.preds) > 1 {
+				before = &block{preds: []*block{from}, succs: []*block{to}}
+				s.out.blocks = append(s.out.blocks, before)
+				from.succs = append(from.succs, before)
+			} else {
+				from.succs = append(from.succs, to)
+			}
+			to.preds[e.Index] = before
+		}
+	}
 }
 
-// selectBlock selects the instructions of b for out. result is where the result
-// of the function goes.
-func (s *selector) selectBlock(b *ssa.Block, out *block, result int) {
-	s.block, s.insts = b, nil
+// selectBlock selects the instructions of b and of those that only follow it.
+// result is where the result of the function goes.
+func (s *selector) selectBlock(b *ssa.Block, result int) {
+	out := s.blocks[b]
+	s.block, s.insts, s.bases, s.made = out, nil, map[*value][]*base{}, nil
+	all := []*ssa.Block{b}
+	for s.after[b] != nil {
+		b = s.after[b]
+		all = append(all, b)
+	}
+	s.leave(b, out, result)
+	for _, b := range slices.Backward(all) {
+		if post := s.after[b]; post != nil && b.Kind == ssa.BlockIf {
+			then, els := b.Succs[0].Block.Succs[0].Index, b.Succs[1].Block.Succs[0].Index
+			for _, v := range post.Values {
+				if v.Op == ssa.OpPhi && s.needed[v.ID] {
+					s.choose(v, b.Control, v.Args[then], v.Args[els])
+				}
+			}
+		}
+		for _, v := range slices.Backward(b.Values) {
+			if _, ok := constantOf(v); ok || v.Op == ssa.OpPhi || v.Op == ssa.OpParam || v != resolve(v) ||
+				!s.needed[v.ID] && !v.HasSideEffect() {
+				continue
+			}
+			s.operation(v)
+		}
+	}
+	out.insts = s.ordered()
+}
+
+// leave selects the instructions that end b.
+func (s *selector) leave(b *ssa.Block, out *block, result int) {
 	switch b.Kind {
 	case ssa.BlockPlain:
 	case ssa.BlockRet:
 		out.term = &inst{write: func(w *writer, _ reg, _ []reg) { w.op("RET") }}
-		if len(s.results) == 0 {
-			break
+		if v := s.returned(b); v != nil {
+			s.add(&inst{args: []*value{s.use(v)}, write: func(w *writer, _ reg, a []reg) {
+				w.store(s.results[0], w.reach(s.results[0], fmt.Sprintf("r0+%d(FP)", result)), a[0])
+			}})
 		}
-		if len(b.Values) == 0 {
-			s.fail("a return without its result")
-			break
-		}
-		s.add(&inst{args: []*value{s.use(b.Values[len(b.Values)-1])}, write: func(w *writer, _ reg, a []reg) {
-			w.store(s.results[0], w.reach(s.results[0], fmt.Sprintf("r0+%d(FP)", result)), a[0])
-		}})
 	case ssa.BlockUnreachable:
 		trap := s.helper("wasm_trap_unreachable")
 		out.term = &inst{write: func(w *writer, _ reg, _ []reg) { w.callTrap(trap) }}
@@ -403,10 +512,10 @@ func (s *selector) selectBlock(b *ssa.Block, out *block, result int) {
 		out.term = &inst{args: t.args, write: func(w *writer, _ reg, a []reg) {
 			then, els := w.goal(out.succs[0]), w.goal(out.succs[1])
 			if then == w.next {
-				t.jump(w, a, w.label(els), true)
+				t.not().jump(w, a, w.label(els))
 				return
 			}
-			t.jump(w, a, w.label(then), false)
+			t.jump(w, a, w.label(then))
 			w.jump(els)
 		}}
 	case ssa.BlockBrTable:
@@ -427,13 +536,4 @@ func (s *selector) selectBlock(b *ssa.Block, out *block, result int) {
 	default:
 		s.fail("the block kind %v", b.Kind)
 	}
-	for _, v := range slices.Backward(b.Values) {
-		if _, ok := constantOf(v); ok || v.Op == ssa.OpPhi || v.Op == ssa.OpParam || v != resolve(v) ||
-			!s.needed[v.ID] && !v.HasSideEffect() {
-			continue
-		}
-		s.operation(v)
-	}
-	slices.Reverse(s.insts)
-	out.insts = s.insts
 }

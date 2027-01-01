@@ -31,6 +31,10 @@ const (
 	opSSHL  = 0x4E204400
 	opADDP  = 0x4E20BC00
 	opUMAXP = 0x6E20A400
+	opSMAX  = 0x4E206400
+	opSMIN  = 0x4E206C00
+	opUQSUB = 0x6E202C00
+	opUABD  = 0x6E207400
 	opBSL   = 0x6E601C00
 
 	opSMULL  = 0x0E20C000
@@ -264,9 +268,120 @@ func (s *selector) update(v *ssa.Value, op uint32, args ...*ssa.Value) {
 	s.add(in)
 }
 
+const dotProduct = "simd_i32x4_dot_i16x8_s"
+
+// products is a sum of several dot products. What the lower lanes of their
+// arguments give and what the upper ones give is summed up apart, and only the
+// lanes of the two sums are added in pairs.
+type products struct {
+	sums [2]*value // after the one whose turn it is next, from the last to the first
+	left int       // how many there are up to that one
+}
+
+// sum selects the end of a sum with several dot products, and reports whether v
+// is one.
+func (s *selector) sum(v *ssa.Value) bool {
+	if vectorBinary[v.Aux] != opADD|lanes32 || s.summed[v] {
+		return false
+	}
+	var dots, others []*ssa.Value
+	for adds := []*ssa.Value{v}; len(adds) > 0; {
+		x := adds[len(adds)-1]
+		adds = adds[:len(adds)-1]
+		for _, y := range x.Args {
+			switch y = resolve(y); {
+			case s.only(y) && y.Aux == dotProduct:
+				dots = append(dots, y)
+			case s.only(y) && y.Aux == v.Aux:
+				s.summed[y] = true
+				adds = append(adds, y)
+			default:
+				others = append(others, y)
+			}
+		}
+	}
+	if len(dots) < 2 {
+		return false
+	}
+	add := func(dst *value, op uint32, x, y *value) {
+		s.add(&inst{dst: dst, args: []*value{x, y}, write: func(w *writer, d reg, a []reg) { w.word(op, d, a[0], a[1]) }})
+	}
+	dst := s.result(v)
+	for _, x := range others {
+		before := s.out.newValue(ssa.TypeV128)
+		add(dst, opADD|lanes32, before, s.use(x))
+		dst = before
+	}
+	p := &products{sums: [2]*value{s.out.newValue(ssa.TypeV128), s.out.newValue(ssa.TypeV128)}, left: len(dots)}
+	add(dst, opADDP|lanes32, p.sums[0], p.sums[1])
+	for _, x := range dots {
+		s.needed[x.ID] = true
+		s.products[x] = p
+	}
+	return true
+}
+
+// dot selects the instructions of a dot product.
+func (s *selector) dot(v *ssa.Value) {
+	x, y := s.use(v.Args[0]), s.use(v.Args[1])
+	p := s.products[v]
+	if p == nil {
+		s.add(&inst{dst: s.result(v), args: []*value{x, y}, write: func(w *writer, d reg, a []reg) {
+			w.word(opSMULL|lanes16, vecScratch0, a[0], a[1])
+			w.word(opSMULL|lanes16|upper, vecScratch, a[0], a[1])
+			w.word(opADDP|lanes32, d, vecScratch0, vecScratch)
+		}})
+		return
+	}
+	p.left--
+	for i, after := range p.sums {
+		half := uint32(i) * upper
+		if p.left == 0 {
+			s.add(&inst{dst: after, args: []*value{x, y}, write: func(w *writer, d reg, a []reg) {
+				w.word(opSMULL|lanes16|half, d, a[0], a[1])
+			}})
+			continue
+		}
+		p.sums[i] = s.out.newValue(ssa.TypeV128)
+		s.add(&inst{dst: after, args: []*value{p.sums[i], x, y}, tied: true, write: func(w *writer, d reg, a []reg) {
+			w.word(opSMLAL|lanes16|half, d, a[1], a[2])
+		}})
+	}
+}
+
+// difference selects the instruction for the absolute difference of lanes, and
+// reports whether v is one. Wasm has no operation for it, and compilers write the
+// larger one minus the smaller one, or combine the differences both ways, of which
+// one is 0 as it stops there.
+func (s *selector) difference(v *ssa.Value) bool {
+	if len(v.Args) != 2 {
+		return false
+	}
+	x, y := resolve(v.Args[0]), resolve(v.Args[1])
+	if !s.only(x) || !s.only(y) || len(x.Args) != 2 || len(y.Args) != 2 {
+		return false
+	}
+	a, b, c, d := resolve(x.Args[0]), resolve(x.Args[1]), resolve(y.Args[0]), resolve(y.Args[1])
+	isSame, isSwapped := a == c && b == d, a == d && b == c
+	size := vectorBinary[x.Aux] & lanes64
+	first, second := vectorBinary[x.Aux]&^lanes64, vectorBinary[y.Aux]&^lanes64
+	if vectorBinary[y.Aux]&lanes64 != size {
+		return false
+	}
+	switch op := vectorBinary[v.Aux]; {
+	case op == opORR && isSwapped && first == opUQSUB && second == opUQSUB:
+		s.words(v, opUABD|size, 0, a, b)
+	case op == opADD|unsigned|size && (isSame || isSwapped) && first&^unsigned == opSMAX && second == first^opSMAX^opSMIN:
+		s.words(v, opUABD&^unsigned|first&unsigned|size, 0, a, b)
+	default:
+		return false
+	}
+	return true
+}
+
 // vector selects the instructions of an operation on vectors.
 func (s *selector) vector(v *ssa.Value) {
-	if s.accumulate(v) {
+	if s.sum(v) || s.accumulate(v) || s.difference(v) {
 		return
 	}
 	if op, ok := vectorBinary[v.Aux]; ok {
@@ -315,12 +430,8 @@ func (s *selector) vector(v *ssa.Value) {
 		s.shuffle(v, p)
 	case "simd_v128_bitselect":
 		s.update(v, opBSL, v.Args[2], v.Args[0], v.Args[1])
-	case "simd_i32x4_dot_i16x8_s":
-		s.add(&inst{dst: s.result(v), args: []*value{s.use(v.Args[0]), s.use(v.Args[1])}, write: func(w *writer, d reg, a []reg) {
-			w.word(opSMULL|lanes16, vecScratch0, a[0], a[1])
-			w.word(opSMULL|lanes16|upper, vecScratch, a[0], a[1])
-			w.word(opADDP|lanes32, d, vecScratch0, vecScratch)
-		}})
+	case dotProduct:
+		s.dot(v)
 	case "simd_i64x2_mul":
 		// The products of a lower half and an upper half count for the upper half
 		// of the result alone.
@@ -692,8 +803,8 @@ func (s *selector) vectorMemory(v *ssa.Value) {
 		return
 	}
 	if l, ok := loadSplats[v.Aux]; ok {
-		s.add(&inst{dst: s.result(v), args: []*value{s.use(v.Args[0]), s.memory}, write: func(w *writer, d reg, a []reg) {
-			w.word(0x4D40C000|uint32(l)<<10, d, w.pointer(a[0], a[1], off.lo), 0)
+		s.add(&inst{dst: s.result(v), args: []*value{s.pointer(v.Args[0], off.lo)}, write: func(w *writer, d reg, a []reg) {
+			w.word(0x4D40C000|uint32(l)<<10, d, a[0], 0)
 		}})
 		return
 	}
@@ -711,19 +822,12 @@ func (s *selector) vectorMemory(v *ssa.Value) {
 	}
 	op := l.access(uint32(k.lo) % l.count())
 	if isLoad {
-		s.add(&inst{dst: s.result(v), args: []*value{s.use(v.Args[3]), s.use(v.Args[0]), s.memory}, tied: true, write: func(w *writer, d reg, a []reg) {
-			w.word(op|1<<22, d, w.pointer(a[1], a[2], off.lo), 0)
+		s.add(&inst{dst: s.result(v), args: []*value{s.use(v.Args[3]), s.pointer(v.Args[0], off.lo)}, tied: true, write: func(w *writer, d reg, a []reg) {
+			w.word(op|1<<22, d, a[1], 0)
 		}})
 		return
 	}
-	s.add(&inst{args: []*value{s.use(v.Args[3]), s.use(v.Args[0]), s.memory}, write: func(w *writer, _ reg, a []reg) {
-		w.word(op, a[0], w.pointer(a[1], a[2], off.lo), 0)
+	s.add(&inst{args: []*value{s.use(v.Args[3]), s.pointer(v.Args[0], off.lo)}, write: func(w *writer, _ reg, a []reg) {
+		w.word(op, a[0], a[1], 0)
 	}})
-}
-
-// pointer returns a register with the address of what is off bytes from base.
-func (w *writer) pointer(base, memory reg, off uint64) reg {
-	x, y := w.address(base, memory, off)
-	w.op("ADD", x.String(), y.String(), scratch.String())
-	return scratch
 }

@@ -45,7 +45,7 @@ const (
 	stepMove          // v: register s, all of it, to register d
 	stepLoad          // v: its slot to register d
 	stepStore         // v: register s to its slot
-	stepRemake        // v: made again in register d
+	stepRemake        // v: made again in register d, from its origin in register s if that is one
 	stepCopy          // register s to the slot of the phi v, which this defines
 )
 
@@ -548,7 +548,11 @@ func (a *allocator) reg(v *value, mask regSet) reg {
 	case have != 0:
 		a.emit(step{op: stepMove, v: v, d: r, s: have.first()})
 	case v.remake != nil:
-		a.emit(step{op: stepRemake, v: v, d: r, s: noReg})
+		s := step{op: stepRemake, v: v, d: r, s: noReg}
+		if v.origin != nil && a.in[v.origin.id] != 0 {
+			s.s = a.in[v.origin.id].first()
+		}
+		a.emit(s)
 	default:
 		a.loads[v.id] = append(a.loads[v.id], a.cur)
 		a.emit(step{op: stepLoad, v: v, d: r, s: noReg})
@@ -724,7 +728,13 @@ func (a *allocator) edge(p, b *block, k int) {
 	}
 	load := func(v *value, d reg) {
 		if v.remake != nil {
-			a.emit(step{op: stepRemake, v: v, d: d, s: noReg})
+			s := step{op: stepRemake, v: v, d: d, s: noReg}
+			if v.origin != nil {
+				if r := find(v.origin); r != noReg && v.origin.class().has(r) {
+					s.s = r
+				}
+			}
+			a.emit(s)
 		} else {
 			a.loads[v.id] = append(a.loads[v.id], p)
 			a.emit(step{op: stepLoad, v: v, d: d, s: noReg})

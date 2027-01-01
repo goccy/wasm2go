@@ -3,6 +3,7 @@ package transpile_test
 import (
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -47,8 +48,8 @@ var scalarOps = []struct{ operand, result, names string }{
 
 // constants are those that the operations get as an operand.
 var constants = map[string][]string{
-	"i32": {"1", "-1", "2", "31", "32", "33", "255", "4095", "4096", "-4095", "-4096", "0xffff0000", "0x7fffffff", "0x80000000", "0x00ff00ff"},
-	"i64": {"1", "-1", "2", "31", "63", "64", "65", "255", "4095", "4096", "-4095", "-4096", "0xffffffff", "0xffffffff00000000", "0x7fffffffffffffff", "0x8000000000000000", "0x123456789abcdef"},
+	"i32": {"0", "1", "-1", "2", "31", "32", "33", "255", "4095", "4096", "4097", "-4095", "-4096", "-4097", "0xfff000", "-0xfff000", "0x1000000", "0xffff0000", "0x7fffffff", "0x80000000", "0x00ff00ff", "0xf000000f", "0x55555555", "0x66666666", "0x12345678"},
+	"i64": {"0", "1", "-1", "2", "31", "63", "64", "65", "255", "4095", "4096", "4097", "-4095", "-4096", "-4097", "0xfff000", "-0xfff000", "0x1000000", "0xffffffff", "0xffffffff00000000", "0x7fffffffffffffff", "0x8000000000000000", "0xf00000000000000f", "0x00ff00ff00ff00ff", "0x6666666666666666", "0x123456789abcdef"},
 	"f32": {"0", "-0", "1.5", "-inf", "nan"},
 	"f64": {"0", "-0", "1.5", "-inf", "nan"},
 }
@@ -93,16 +94,156 @@ func scalarModule() (wat string, names []string) {
 			} else {
 				operands = append(operands, fmt.Sprintf(fromBits[types[1]], 1))
 				mix(operands...)
+				traps := strings.HasPrefix(name, "div") && types[0][0] == 'i' || strings.HasPrefix(name, "rem") // for a zero
 				for _, c := range constants[types[0]] {
+					isZero := c == "0"
 					c = "(" + types[0] + ".const " + c + ")"
-					mix(operands[0], c)
-					if !strings.HasPrefix(name, "div") && !strings.HasPrefix(name, "rem") { // these trap for a zero
+					if !traps || !isZero {
+						mix(operands[0], c)
+					}
+					if !traps {
 						mix(c, operands[1])
 					}
 				}
 			}
 			b.WriteString("  (local.get $sum))\n")
 		}
+	}
+	b.WriteString(")")
+	return b.String(), names
+}
+
+// combinedModule is like scalarModule for operations whose operands come from
+// others, which one instruction can do with them, for conditions, and for what
+// chooses a value by one.
+func combinedModule() (wat string, names []string) {
+	var b strings.Builder
+	b.WriteString("(module (memory 1)\n")
+	toBits := map[string]string{
+		"i32": "(i64.extend_i32_u (local.get $i32))", "i64": "(local.get $i64)",
+		"f32":  "(if (result i64) (f32.ne (local.get $f32) (local.get $f32)) (then (i64.const -1)) (else (i64.extend_i32_u (i32.reinterpret_f32 (local.get $f32)))))",
+		"f64":  "(if (result i64) (f64.ne (local.get $f64) (local.get $f64)) (then (i64.const -1)) (else (i64.reinterpret_f64 (local.get $f64))))",
+		"v128": "(i64.add (i64x2.extract_lane 0 (local.get $v128)) (i64.mul (i64x2.extract_lane 1 (local.get $v128)) (i64.const 7)))",
+	}
+	// Operands by their types: one that stays the same, and one that is another
+	// one each time, as a value that is computed twice would be used twice.
+	same := map[string]string{"i32": "(local.get $x)", "i64": "(local.get $p)", "f32": "(local.get $f)", "f64": "(local.get $d)", "v128": "(local.get $v)"}
+	fresh := map[string]string{
+		"i32": "(local.tee $y (i32.add (local.get $y) (i32.const 0x1e3779b9)))", "i64": "(local.tee $q (i64.add (local.get $q) (i64.const 0x1e3779b97f4a7c15)))",
+		"f32": "(local.tee $g (f32.mul (local.get $g) (f32.const 0.75)))", "f64": "(local.tee $e (f64.mul (local.get $e) (f64.const 0.75)))",
+		"v128": "(local.tee $w (i8x16.add (local.get $w) (local.get $v)))",
+	}
+	expand := func(expr string) string {
+		for t := range same {
+			expr = strings.NewReplacer("SAME."+t, same[t], "FRESH."+t, fresh[t]).Replace(expr)
+		}
+		return expr
+	}
+	mix := func(result, expr string) {
+		fmt.Fprintf(&b, "  (local.set $%s %s)\n", result, expand(expr))
+		fmt.Fprintf(&b, "  (local.set $sum (i64.add (i64.mul (local.get $sum) (i64.const 31)) %s))\n", toBits[result])
+	}
+	function := func(name string, body func()) {
+		fmt.Fprintf(&b, `(func (export "f%d") (param $p i64) (param $q i64) (result i64) (local $x i32) (local $y i32) (local $f f32) (local $g f32) (local $d f64) (local $e f64)
+  (local $v v128) (local $w v128) (local $sum i64) (local $i32 i32) (local $i64 i64) (local $f32 f32) (local $f64 f64) (local $v128 v128)
+  (local.set $x (i32.wrap_i64 (local.get $p))) (local.set $y (i32.wrap_i64 (local.get $q)))
+  (local.set $f (f32.reinterpret_i32 (local.get $x))) (local.set $g (f32.reinterpret_i32 (local.get $y)))
+  (local.set $d (f64.reinterpret_i64 (local.get $p))) (local.set $e (f64.reinterpret_i64 (local.get $q)))
+  (local.set $v (i64x2.splat (local.get $p))) (local.set $w (i32x4.splat (local.get $y)))
+  (v128.store (i32.const 0) (v128.not (v128.load (i32.const 0))))
+`, len(names))
+		names = append(names, name)
+		body()
+		b.WriteString("  (local.get $sum))\n")
+	}
+
+	for _, t := range []string{"i32", "i64"} {
+		for _, op := range []string{"add", "sub", "and", "or", "xor", "mul", "eq", "lt_u"} {
+			function(t+"."+op+" of operations", func() {
+				result := t
+				if op == "eq" || op == "lt_u" {
+					result = "i32"
+				}
+				for _, inner := range []string{
+					"T.shl FRESH.T (T.const 5)", "T.shr_s FRESH.T (T.const 5)", "T.shr_u FRESH.T (T.const 69)", "T.shl FRESH.T SAME.T",
+					"T.mul FRESH.T SAME.T", "T.mul FRESH.T (T.const 64)", "T.mul (T.const 9) FRESH.T",
+					"T.xor FRESH.T (T.const -1)", "T.xor (T.const -1) FRESH.T", "T.xor FRESH.T SAME.T", "T.sub (T.const 0) FRESH.T",
+				} {
+					inner = strings.ReplaceAll(inner, "T", t)
+					mix(result, fmt.Sprintf("(%s.%s SAME.%s (%s))", t, op, t, inner))
+					mix(result, fmt.Sprintf("(%s.%s (%s) SAME.%s)", t, op, inner, t))
+				}
+			})
+		}
+		function(t+" fields of bits", func() {
+			for _, from := range []int{0, 3, 24, 31, 37, 63} {
+				for _, mask := range []string{"1", "31", "255", "0xffff", "0x7fffffff", "-1", "24"} {
+					mix(t, fmt.Sprintf("(%s.and (%s.shr_u FRESH.%s (%s.const %d)) (%s.const %s))", t, t, t, t, from, t, mask))
+				}
+			}
+		})
+	}
+	// An instruction for 64 bits cannot do the work of one for 32, too, although
+	// what extends the value is no instruction.
+	function("extended operations of 32 bits", func() {
+		for _, inner := range []string{
+			"i32.shl FRESH.i32 (i32.const 5)", "i32.shr_s FRESH.i32 (i32.const 5)", "i32.shr_u FRESH.i32 (i32.const 37)", "i32.mul FRESH.i32 SAME.i32",
+			"i32.xor FRESH.i32 (i32.const -1)", "i32.sub (i32.const 0) FRESH.i32", "i32.rotr FRESH.i32 (i32.const 5)",
+		} {
+			for _, op := range []string{"add", "sub", "and", "or", "xor"} {
+				mix("i64", "(i64."+op+" SAME.i64 (i64.extend_i32_u ("+inner+")))")
+			}
+			mix("i32", "(i64.eq SAME.i64 (i64.extend_i32_u ("+inner+")))")
+			mix("i64", "(i64.and (i64.extend_i32_u ("+inner+")) (i64.const 0x7ffffff))")
+			mix("i64", "(i64.and (i64.extend_i32_u ("+inner+")) (i64.const -1))")
+		}
+	})
+	function("lower halves", func() {
+		const low = "(i32.wrap_i64 FRESH.i64)"
+		for _, op := range []string{"add", "sub", "mul", "and", "or", "shl", "shr_s", "shr_u", "rotr", "lt_s", "ge_u"} {
+			mix("i32", "(i32."+op+" "+low+" SAME.i32)")
+			mix("i32", "(i32."+op+" SAME.i32 "+low+")")
+			mix("i32", "(i32."+op+" "+low+" (i32.const 77))")
+		}
+		for _, op := range []string{"clz", "ctz", "popcnt", "eqz", "extend8_s"} {
+			mix("i32", "(i32."+op+" "+low+")")
+		}
+		mix("i64", "(i64.extend_i32_s "+low+")")
+		mix("i64", "(i64.extend_i32_u "+low+")")
+		mix("i64", "(i64.and (i64.extend_i32_u "+low+") (i64.const 0xfff0000000ffff))")
+		mix("i64", "(i64.and FRESH.i64 (i64.const 0xffffffff))")
+		mix("f32", "(f32.convert_i32_s "+low+")")
+		mix("f64", "(f64.convert_i32_u "+low+")")
+		mix("v128", "(i32x4.splat "+low+")")
+	})
+
+	for _, cond := range []string{
+		"FRESH.i32", "(i32.eqz FRESH.i32)", "(i32.eqz (i32.eqz FRESH.i32))", "(i64.eqz FRESH.i64)",
+		"(i32.and FRESH.i32 (i32.const 16))", "(i32.and (i32.const 0x80000000) FRESH.i32)", "(i32.and FRESH.i32 (i32.const 0xff0))", "(i32.and FRESH.i32 SAME.i32)",
+		"(i32.and FRESH.i32 (i32.const 0x90))", "(i32.eqz (i32.and FRESH.i32 (i32.const 4)))", "(i32.eq (i32.and FRESH.i32 (i32.const 6)) (i32.const 0))", "(i32.ne (i32.const 0) (i32.and FRESH.i32 (i32.const 2)))",
+		"(i64.ne (i64.and FRESH.i64 (i64.const 0x10000000000)) (i64.const 0))", "(i64.eqz (i64.and FRESH.i64 SAME.i64))", "(i64.eqz (i64.and FRESH.i64 (i64.const 0x8000000000000000)))",
+		"(i32.and (i32.wrap_i64 FRESH.i64) (i32.const 32))",
+		"(i32.lt_s (i32.const 5) FRESH.i32)", "(i32.ge_s (i32.const -5) FRESH.i32)", "(i32.gt_u (i32.const 0xfffff000) FRESH.i32)", "(i32.le_u FRESH.i32 (i32.const 0x80000000))", "(i32.gt_s FRESH.i32 (i32.const 0x7fffffff))",
+		"(i32.eq (i32.const -4096) FRESH.i32)", "(i64.lt_u (i64.const 4097) FRESH.i64)", "(i64.gt_s FRESH.i64 SAME.i64)",
+		"(f32.lt FRESH.f32 SAME.f32)", "(i32.eqz (f32.lt FRESH.f32 SAME.f32))", "(f64.ge FRESH.f64 SAME.f64)", "(i32.eqz (f64.eq FRESH.f64 SAME.f64))", "(f32.ne FRESH.f32 SAME.f32)", "(i32.eqz (f64.gt SAME.f64 FRESH.f64))",
+		"(i32.and (f32.le FRESH.f32 SAME.f32) (i32.lt_s FRESH.i32 SAME.i32))",
+		"(v128.any_true FRESH.v128)", "(i32.eqz (i8x16.all_true FRESH.v128))", "(i32.const 1)",
+	} {
+		function("condition "+cond, func() {
+			for _, values := range []struct{ kind, then, els string }{
+				{"i32", "SAME.i32", "(i32.const 3)"}, {"i32", "(i32.const 3)", "SAME.i32"}, {"i32", "(i32.const 1)", "(i32.const 0)"}, {"i32", "(i32.const 0)", "(i32.const 1)"},
+				{"i32", "(i32.const 0)", "SAME.i32"}, {"i32", "(local.get $y)", "(i32.const 0)"}, {"i32", "SAME.i32", "SAME.i32"}, {"i32", "(i32.const 0)", "(i32.const 0)"},
+				{"i64", "SAME.i64", "(local.get $q)"}, {"i64", "(i64.const 1)", "(i64.const 0)"}, {"i64", "(i64.const 0)", "(i64.const 0x123456789abcdef)"},
+				{"f32", "SAME.f32", "(local.get $g)"}, {"f32", "(f32.const 0)", "(f32.const -2.5)"}, {"f64", "(local.get $e)", "SAME.f64"}, {"f64", "(f64.const 1)", "(f64.const 0)"},
+				{"v128", "SAME.v128", "(local.get $w)"}, {"v128", "SAME.v128", "SAME.v128"},
+			} {
+				mix(values.kind, "(select "+values.then+" "+values.els+" "+cond+")")
+			}
+			fmt.Fprintf(&b, "  (if %s (then (local.set $sum (i64.add (local.get $sum) (i64.const 7)))))\n", expand(cond))
+			fmt.Fprintf(&b, "  (block (br_if 0 %s) (local.set $sum (i64.mul (local.get $sum) (i64.const 7))))\n", expand(cond))
+			// A choice that depends on another one.
+			mix("i32", "(select (select SAME.i32 (i32.const 9) "+cond+") (i32.const 255) (i32.lt_s (local.get $y) (local.get $i32)))")
+		})
 	}
 	b.WriteString(")")
 	return b.String(), names
@@ -292,6 +433,8 @@ func vectorModule() (wat string, names []string) {
 			})
 		}
 	}
+	// A value that is computed twice would be used twice.
+	const fresh = "(local.tee $b (i8x16.add (local.get $b) (local.get $a)))"
 	for _, sums := range vectorSums {
 		for name := range strings.FieldsSeq(sums.names) {
 			function("sum of "+name, "v128", func(mix func(op string, operands ...string)) {
@@ -302,8 +445,7 @@ func vectorModule() (wat string, names []string) {
 					}
 				}
 				for _, second := range []string{second, map[bool]string{true: "(i32.const 3)", false: second}[strings.Contains(name, "shr")]} {
-					// A value that is computed twice would be used twice.
-					value := "(" + name + " (local.tee $b (i8x16.add (local.get $b) (local.get $a))) " + second + ")"
+					value := "(" + name + " " + fresh + " " + second + ")"
 					mix(sums.shape+".add", "(local.get $a)", value)
 					mix(sums.shape+".add", value, "(local.get $a)")
 					mix(sums.shape+".sub", "(local.get $a)", value)
@@ -315,6 +457,69 @@ func vectorModule() (wat string, names []string) {
 			})
 		}
 	}
+	function("sums of dot products", "v128", func(mix func(op string, operands ...string)) {
+		const dot, twice = "(i32x4.dot_i16x8_s (local.get $a) " + fresh + ")", "(i32x4.add (local.tee $c (i32x4.dot_i16x8_s (local.get $a) " + fresh + ")) (local.get $c))"
+		mix("i32x4.add", dot, dot)
+		mix("i32x4.add", "(i32x4.add "+dot+" (local.get $a))", dot)
+		mix("i32x4.add", "(i32x4.add (local.get $a) "+dot+")", "(i32x4.add "+dot+" (i32x4.add "+dot+" "+fresh+"))")
+		mix("i32x4.add", "(i32x4.sub (local.get $a) "+dot+")", dot)
+		mix("i32x4.add", dot, twice)
+		mix("i32x4.add", dot, "(i16x8.add "+dot+" "+dot+")")
+		mix("i16x8.add", dot, dot)
+	})
+	function("absolute differences", "v128", func(mix func(op string, operands ...string)) {
+		// both has the operation x on a and b, and y on these, or on b and a.
+		both := func(op, x, y string) {
+			mix(op, "("+x+" (local.get $a) "+fresh+")", "("+y+" (local.get $a) (local.get $b))")
+			mix(op, "("+x+" (local.get $a) "+fresh+")", "("+y+" (local.get $b) (local.get $a))")
+		}
+		for _, shape := range []string{"i8x16", "i16x8", "i32x4"} {
+			for _, sign := range []string{"_s", "_u"} {
+				both(shape+".sub", shape+".max"+sign, shape+".min"+sign)
+				both(shape+".sub", shape+".min"+sign, shape+".max"+sign)
+				if shape != "i32x4" {
+					both("v128.or", shape+".sub_sat"+sign, shape+".sub_sat"+sign)
+				}
+			}
+			both(shape+".sub", shape+".max_s", shape+".min_u")
+			both("i8x16.sub", shape+".max_u", shape+".min_u")
+		}
+		both("v128.or", "i8x16.sub_sat_u", "i16x8.sub_sat_u")
+		both("i8x16.add", "i8x16.sub_sat_u", "i8x16.sub_sat_u")
+	})
+	function("constants", "v128", func(mix func(op string, operands ...string)) {
+		c := func(lo, hi uint64) {
+			mix("v128.xor", "(local.get $a)", fmt.Sprintf("(v128.const i64x2 %#x %#x)", lo, hi))
+		}
+		for _, k := range []uint64{0, 1, 0x5a, 0x80, 0xff} {
+			for shift := 0; shift < 32; shift += 8 {
+				// One byte of each lane of 32 bits, with zeros or ones in the others, in one
+				// half and in both, and what differs from it in one bit.
+				for _, x := range []uint64{k << shift, ^(k << shift) & math.MaxUint32, k<<shift | (1<<shift - 1)} {
+					x |= x << 32
+					c(x, x)
+					c(x, 0)
+					c(0, x)
+					c(x, x^1)
+					c(x^1<<40, x^1<<40)
+				}
+			}
+			for _, x := range []uint64{k<<8 | k, k, k << 8, ^k & 0xffff, 0x1200 | k} {
+				x *= 0x0001000100010001
+				c(x, x)
+			}
+		}
+		c(0xff00ffff000000ff, 0xff00ffff000000ff)
+		c(0xff00ffff000000fe, 0xff00ffff000000fe)
+		for _, f := range []float64{0, 1, -1, 0.125, -31, 31, 32, 0.1, math.Inf(-1)} {
+			bits32, bits64 := uint64(math.Float32bits(float32(f))), math.Float64bits(f)
+			c(bits32<<32|bits32, bits32<<32|bits32)
+			c(bits64, bits64)
+			text := strings.ToLower(strconv.FormatFloat(f, 'g', -1, 64))
+			mix("f32x4.add", "(local.get $a)", "(f32x4.splat (f32.add (f32x4.extract_lane 1 (local.get $a)) (f32.const "+text+")))")
+			mix("f64x2.add", "(local.get $a)", "(f64x2.splat (f64.add (f64x2.extract_lane 1 (local.get $a)) (f64.const "+text+")))")
+		}
+	})
 	patterns := shuffles()
 	for _, kind := range slices.Sorted(maps.Keys(patterns)) {
 		function("shuffle "+kind, "v128", func(mix func(op string, operands ...string)) {
@@ -346,13 +551,38 @@ func memoryModule() (wat string, n int) {
 	// add adds the functions for a load, with the lane that follows the offset and
 	// another operand, and for a store.
 	add := func(load, lane, operand, store, storeLane string) {
-		for _, off := range []string{"", "offset=3", "offset=4096", "offset=16777217", "offset=4294967295"} {
+		for _, off := range []string{"", "offset=3", "offset=48", "offset=4096", "offset=1052720", "offset=16777217", "offset=4294967295"} {
 			fmt.Fprintf(&b, "  (func (export \"f%d\") (param i32 i32) (v128.store (i32.const 64) (v128.not (v128.const i64x2 1 2)))\n", n)
 			fmt.Fprintf(&b, "    (%s %s (local.get 1) (%s %s %s (local.get 0) %s))\n", store, storeLane, load, off, lane, operand)
 			fmt.Fprintf(&b, "    (%s %s %s (local.get 1) (%s %s (local.get 0) %s)))\n", store, off, storeLane, load, lane, operand)
 			n++
 		}
 	}
+	// What is stored is zero, or only a part of it is.
+	for _, store := range []string{
+		"i32.store8 X (i32.const 0)", "i32.store16 X (i32.const 0)", "i32.store X (i32.const 0)", "i64.store X (i64.const 0)", "i64.store8 X (i64.const 256)",
+		"f32.store X (f32.const 0)", "f64.store X (f64.const 0)", "f32.store X (f32.const -0)", "f64.store X (f64.const -0)", "v128.store X (v128.const i64x2 0 0)",
+		"i32.store8 X (i32.wrap_i64 (i64.load (i32.const 64)))", "i32.store X (i32.wrap_i64 (i64.load (i32.const 64)))",
+	} {
+		fmt.Fprintf(&b, "  (func (export \"f%d\") (param i32 i32) (v128.store (i32.const 64) (v128.not (v128.const i64x2 1 2)))\n", n)
+		for _, off := range []string{"", "offset=32", "offset=8195"} {
+			fmt.Fprintf(&b, "    (%s)\n", strings.Replace(store, "X", off+" (local.get 1)", 1))
+		}
+		fmt.Fprintf(&b, "    (%s))\n", strings.Replace(store, "X", "offset=16777216 (i32.const 48)", 1))
+		n++
+	}
+	// Places near each other, before and after a call, and constant ones.
+	b.WriteString(`  (func $touch (param $depth i32) (v128.store offset=80 (i32.const 0) (v128.const i64x2 5 6)) (if (local.get $depth) (then (call $touch (i32.sub (local.get $depth) (i32.const 1))))))` + "\n")
+	fmt.Fprintf(&b, `  (func (export "f%d") (param $from i32) (param $to i32) (local $v v128)
+    (local.set $v (i8x16.add (v128.load offset=1052688 (local.get $from)) (v128.load offset=1052704 (local.get $from))))
+    (i32.store offset=70000 (local.get $to) (i32.load offset=70004 (local.get $from)))
+    (i64.store offset=70008 (local.get $to) (i64.load offset=16777249 (i32.const 0)))
+    (call $touch (i32.const 2))
+    (local.set $v (i8x16.add (local.get $v) (v128.load offset=1052720 (local.get $from))))
+    (v128.store offset=16777300 (i32.const 7) (v128.load8_splat offset=70001 (local.get $to)))
+    (v128.store offset=70016 (local.get $to) (i8x16.add (local.get $v) (v128.load32_splat offset=40 (i32.const 65536)))))
+`, n)
+	n++
 	for load, store := range map[string]string{
 		"i32.load8_s": "i32.store", "i32.load8_u": "i32.store8", "i32.load16_s": "i32.store", "i32.load16_u": "i32.store16", "i32.load": "i32.store",
 		"i64.load8_s": "i64.store", "i64.load8_u": "i64.store8", "i64.load16_s": "i64.store", "i64.load16_u": "i64.store16",
@@ -557,6 +787,30 @@ var controlWat = `(module
     (block $a (br_table $a (local.get $x)))
     (v128.store (i32.const 0) (v128.not (v128.load (i32.const 16))))
     (i32.load (i32.const 0)))
+  ;; Values that are chosen by a condition, where the control flow also comes from
+  ;; elsewhere, and at the end of a loop, where two values change places.
+  (func (export "choices") (param $x i32) (result i32) (local $v i32) (local $u i32) (local $t i32) (local $w v128)
+    (local.set $w (v128.not (v128.load (i32.const 0))))
+    (block $out
+      (local.set $v (i32.const 10))
+      (br_if $out (i32.eq (local.get $x) (i32.const 1)))
+      (v128.store (i32.const 0) (local.get $w))
+      (local.set $v (i32.const 20))
+      (br_if $out (i32.eq (local.get $x) (i32.const 2)))
+      (v128.store (i32.const 16) (local.get $w))
+      (if (i32.and (local.get $x) (i32.const 4)) (then (local.set $v (local.get $x)))))
+    (local.set $u (i32.const 3))
+    (block $done
+      (loop $again
+        (br_if $done (i32.eqz (local.get $x)))
+        (local.set $x (i32.shr_u (local.get $x) (i32.const 1)))
+        (local.set $w (i8x16.add (local.get $w) (local.get $w)))
+        (if (i32.and (local.get $x) (i32.const 1)) (then
+          (local.set $t (local.get $u))
+          (local.set $u (local.get $v))
+          (local.set $v (local.get $t))))
+        (br $again)))
+    (i32.add (i32.sub (i32.mul (local.get $v) (i32.const 100)) (local.get $u)) (i32.add (i32x4.extract_lane 0 (local.get $w)) (i32.load (i32.const 0)))))
   (func (export "table") (param $x i32) (result i32) (local $v v128)
     (local.set $v (v128.not (v128.load (i32.const 0))))
     (block $d (block $c (block $b (block $a
@@ -653,6 +907,20 @@ func TestVectorAsmVet(t *testing.T) {
 // function that computes with vectors, too.
 func TestVectorAsmScalarOperations(t *testing.T) {
 	wat, names := scalarModule()
+	requireSameScalars(t, wat, names)
+}
+
+// TestVectorAsmCombinedOperations runs operations that one instruction can do
+// together, and what depends on conditions.
+func TestVectorAsmCombinedOperations(t *testing.T) {
+	wat, names := combinedModule()
+	requireSameScalars(t, wat, names)
+}
+
+// requireSameScalars requires that the functions of a module, which take two
+// integers, have assembly of their own and the same results with and without it.
+func requireSameScalars(t *testing.T, wat string, names []string) {
+	t.Helper()
 	var calls strings.Builder
 	for i, name := range names {
 		fmt.Fprintf(&calls, "\trun(%q, func(x, y int64) int64 { return $CALL{F%d}(x, y) })\n", name, i)
@@ -864,7 +1132,7 @@ func main() {
 		for y := range int64(3) {
 			run(func() int64 { return $CALL{Trap}(x, y-1) })
 		}
-		fmt.Println("empty", $CALL{Empty}(x), "table", $CALL{Table}(x-1), $CALL{SameTarget}(x), "many locals", $CALL{ManyLocals}(x+1))
+		fmt.Println("empty", $CALL{Empty}(x), "table", $CALL{Table}(x-1), $CALL{SameTarget}(x), "choices", $CALL{Choices}(x), "many locals", $CALL{ManyLocals}(x+1))
 	}
 	for x := range int32(9) {
 		fmt.Println("wide table", $CALL{WideTable}(x-833), $CALL{WideTable}(x+4163-833), $CALL{WideTable}(4990+2*x-833), $CALL{WideTable}(-x-833))
@@ -884,9 +1152,9 @@ func printTrap() {
 }
 `)
 	// loops, $callMixed, $callNothing, $mixed, $nothing, calls, globals, bulk, trap,
-	// empty, sameTarget, table, wideTable and manyLocals, and $callSeveral, in which
-	// the body of $several replaces the call.
-	requireVectorAsm(t, 15, single, multi)
+	// empty, sameTarget, choices, table, wideTable and manyLocals, and $callSeveral,
+	// in which the body of $several replaces the call.
+	requireVectorAsm(t, 16, single, multi)
 }
 
 // TestVectorAsmFarVectors runs functions whose vectors are far from what their

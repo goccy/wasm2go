@@ -36,9 +36,10 @@ func (f *Func) Helpers() []string { return f.f.helpers }
 func FieldConst(field string) string { return "wasm2goAt" + field }
 
 // Text returns f in Go's assembly as the function of the given name, and the
-// fields of the instance that it uses. symbol returns the operand for a callee.
-func (f *Func) Text(name string, symbol func(Callee) (string, error)) (text string, fields []string, err error) {
-	w := &writer{f: f.f, a: f.a, symbol: symbol, goals: make([]*block, len(f.f.blocks)), named: make([]bool, len(f.f.blocks))}
+// fields of the instance that it uses. symbol returns the operand for a callee,
+// and data the one for bytes that are in the memory of the program.
+func (f *Func) Text(name string, symbol func(Callee) (string, error), data func([]byte) string) (text string, fields []string, err error) {
+	w := &writer{f: f.f, a: f.a, symbol: symbol, data: data, goals: make([]*block, len(f.f.blocks)), named: make([]bool, len(f.f.blocks))}
 	size := f.f.outArgs
 	if f.a.size > 0 {
 		w.slots = (outArgs + size + 15) &^ 15
@@ -99,6 +100,7 @@ type writer struct {
 	f      *function
 	a      *allocation
 	symbol func(Callee) (string, error)
+	data   func([]byte) string
 	err    error
 
 	slots  int      // where the slots begin, from the stack pointer
@@ -135,7 +137,7 @@ func (w *writer) step(s step) {
 	case stepStore, stepCopy:
 		w.store(s.v.kind, slot(), s.s)
 	case stepRemake:
-		s.v.remake(w, s.d)
+		s.v.remake(w, s.d, s.s)
 	}
 }
 

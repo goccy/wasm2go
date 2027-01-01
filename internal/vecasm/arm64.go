@@ -2,6 +2,7 @@ package vecasm
 
 import (
 	"fmt"
+	"math/bits"
 
 	"github.com/goccy/wasm2go/internal/ssa"
 )
@@ -14,6 +15,9 @@ const (
 	// the stack pointer: so it is never what a store stores.
 	scratch    reg = 27
 	vecScratch reg = vec0 + 31
+	// zero is where an instruction reads 0, if it does not take it for the stack
+	// pointer.
+	zero reg = 31
 
 	stackPointer = "RSP"
 	// outArgs is where the arguments of a call begin: after the return address.
@@ -28,8 +32,11 @@ var arm64 = target{
 // String returns the register as an operand for its whole width, or for the
 // lowest lane of a vector.
 func (r reg) String() string {
-	if r >= vec0 {
+	switch {
+	case r >= vec0:
 		return fmt.Sprintf("F%d", r-vec0)
+	case r == zero:
+		return "ZR"
 	}
 	return fmt.Sprintf("R%d", uint8(r))
 }
@@ -97,20 +104,6 @@ func (w *writer) move(kind ssa.Type, d, s reg) {
 	}
 }
 
-// constant sets d to c.
-func (w *writer) constant(c constant, d reg) {
-	if d < vec0 {
-		w.op("MOVD", imm(c.lo), d.String())
-		return
-	}
-	w.op("MOVD", imm(c.lo), scratch.String())
-	w.op("FMOVD", scratch.String(), d.String()) // clears the upper half
-	if c.hi != 0 {
-		w.op("MOVD", imm(c.hi), scratch.String())
-		w.op("VMOV", scratch.String(), fmt.Sprintf("V%d.D[1]", d-vec0))
-	}
-}
-
 // table goes to the block of to that x, an i32, counts, or to def if there is
 // none. The jump to a register leads to one of the jumps that follow it, each of
 // which is one instruction.
@@ -154,38 +147,94 @@ func (c condition) String() string {
 	return [...]string{"EQ", "NE", "HS", "LO", "MI", "PL", "VS", "VC", "HI", "LS", "GE", "LT", "GT", "LE"}[c]
 }
 
+// swapped has the conditions for operands in the other order.
+var swapped = map[condition]condition{
+	condEQ: condEQ, condNE: condNE, condLT: condGT, condLE: condGE, condLO: condHI, condLS: condHS,
+}
+
 // test is a condition of the program.
 type test struct {
 	args []*value
-	// flags sets the flags. If it is nil, the condition is that the argument is
-	// not zero.
+	// flags sets the flags. If it is nil, the condition is whether the argument, or
+	// only its bit that is set in bit if that is not zero, is not zero (condNE) or
+	// is (condEQ).
 	flags func(w *writer, a []reg)
-	cond  condition // condNE without flags
-	size  string    // without flags: "W" for an argument of 32 bits
+	cond  condition
+	size  string // without flags: "W" for an argument of 32 bits
+	bit   uint64
 }
 
-// jump goes to the label if the condition holds, or if not it does not.
-func (t test) jump(w *writer, a []reg, label string, not bool) {
-	cond := t.cond
-	if not {
-		cond ^= 1
+// not returns the contrary of t.
+func (t test) not() test {
+	t.cond ^= 1
+	return t
+}
+
+// jump goes to the label if the condition holds.
+func (t test) jump(w *writer, a []reg, label string) {
+	switch {
+	case t.flags != nil:
+		t.flags(w, a)
+		w.op("B"+t.cond.String(), label)
+	case t.bit != 0:
+		w.op(map[condition]string{condEQ: "TBZ", condNE: "TBNZ"}[t.cond], imm(uint64(bits.TrailingZeros64(t.bit))), a[0].String(), label)
+	default:
+		w.op(map[condition]string{condEQ: "CBZ", condNE: "CBNZ"}[t.cond]+t.size, a[0].String(), label)
 	}
-	if t.flags == nil {
-		w.op(map[condition]string{condEQ: "CBZ", condNE: "CBNZ"}[cond]+t.size, a[0].String(), label)
+}
+
+// set sets the flags that the condition is for.
+func (t test) set(w *writer, a []reg) {
+	switch {
+	case t.flags != nil:
+		t.flags(w, a)
+	case t.bit != 0:
+		w.op("TST"+t.size, imm(t.bit), a[0].String())
+	default:
+		w.op("CMP"+t.size, "$0", a[0].String())
+	}
+}
+
+// choose selects the instruction that makes v what then is if cond is not zero,
+// and what els is otherwise.
+func (s *selector) choose(v, cond, then, els *ssa.Value) {
+	t, dst := s.test(cond), s.result(v)
+	in := &inst{dst: dst, args: t.args}
+	s.add(in)
+	n := len(t.args)
+	// operand returns the operand for v, which the zero register has if it is 0.
+	operand := func(v *ssa.Value) func(a []reg) reg {
+		if k, ok := constantOf(v); ok && k.lo == 0 && dst.class() == intRegs {
+			return func([]reg) reg { return zero }
+		}
+		in.args = append(in.args[:len(in.args):len(in.args)], s.use(v))
+		i := len(in.args) - 1
+		return func(a []reg) reg { return a[i] }
+	}
+	x, xOK := constantOf(then)
+	y, yOK := constantOf(els)
+	if xOK && yOK && dst.class() == intRegs && x.lo+y.lo == 1 && x.lo*y.lo == 0 {
+		if y.lo == 1 {
+			t = t.not()
+		}
+		in.write = func(w *writer, d reg, a []reg) {
+			t.set(w, a[:n])
+			w.op("CSET", t.cond.String(), d.String())
+		}
 		return
 	}
-	t.flags(w, a)
-	w.op("B"+cond.String(), label)
-}
-
-// set sets d to 1 if the condition holds, and to 0 otherwise.
-func (t test) set(w *writer, d reg, a []reg) {
-	if t.flags == nil {
-		w.op("CMP"+t.size, "$0", a[0].String())
-	} else {
-		t.flags(w, a)
+	op := "CSEL"
+	switch dst.kind {
+	case ssa.TypeF32:
+		op = "FCSELS"
+	case ssa.TypeF64:
+		op = "FCSELD"
 	}
-	w.op("CSET", t.cond.String(), d.String())
+	first, second := operand(then), operand(els)
+	in.write = func(w *writer, d reg, a []reg) {
+		t.set(w, a[:n])
+		w.op(op, t.cond.String(), first(a).String(), second(a).String(), d.String())
+	}
 }
 
 // sizeOf returns the end of the instruction for an integer of type t.
@@ -219,24 +268,54 @@ func (s *selector) test(v *ssa.Value) test {
 		if t, ok := s.comparison(v); ok {
 			return t
 		}
+		if v.Op == ssa.OpAnd32 || v.Op == ssa.OpAnd64 {
+			return s.bitTest(v)
+		}
 	}
 	return test{args: []*value{s.use(v)}, cond: condNE, size: sizeOf(v.Type)}
+}
+
+// bitTest returns the condition that v, which a logical and makes, is not zero.
+func (s *selector) bitTest(v *ssa.Value) test {
+	size := sizeOf(v.Type)
+	if x, k, ok := constantArg(v); ok && isMask(k, bitsOf(v.Type)) {
+		if bits.OnesCount64(k) == 1 {
+			return test{args: []*value{s.operand(x)}, cond: condNE, size: size, bit: k}
+		}
+		return test{args: []*value{s.operand(x)}, cond: condNE, flags: func(w *writer, a []reg) { w.op("TST"+size, imm(k), a[0].String()) }}
+	}
+	return test{args: []*value{s.operand(v.Args[0]), s.operand(v.Args[1])}, cond: condNE, flags: func(w *writer, a []reg) {
+		w.op("TST"+size, a[1].String(), a[0].String())
+	}}
 }
 
 // comparison returns the condition that v is, if it is one.
 func (s *selector) comparison(v *ssa.Value) (test, bool) {
 	if cond, ok := comparisons[v.Op]; ok {
 		x, y := v.Args[0], v.Args[1]
-		size := sizeOf(x.Type)
-		// An immediate that does not fit into the instruction is not left to the
-		// assembler, which could use a pool of constants for it.
-		if k, ok := constantOf(y); ok && k.lo < 1<<12 {
-			if k.lo == 0 && cond <= condNE {
-				return test{args: []*value{s.use(x)}, cond: cond, size: size}, true
-			}
-			return test{args: []*value{s.use(x)}, cond: cond, flags: func(w *writer, a []reg) { w.op("CMP"+size, imm(k.lo), a[0].String()) }}, true
+		if _, ok := constantOf(x); ok {
+			x, y, cond = y, x, swapped[cond]
 		}
-		return test{args: []*value{s.use(x), s.use(y)}, cond: cond, flags: func(w *writer, a []reg) {
+		size := sizeOf(x.Type)
+		if k, ok := constantOf(y); ok {
+			if k.lo == 0 && cond <= condNE {
+				t := s.test(x)
+				if cond == condEQ {
+					t = t.not()
+				}
+				return t, true
+			}
+			// An immediate that does not fit into the instruction is not left to the
+			// assembler, which could use a pool of constants for it.
+			op, n := "CMP", k.lo
+			if !isAddend(n) {
+				op, n = "CMN", -n&ones(x.Type)
+			}
+			if isAddend(n) {
+				return test{args: []*value{s.operand(x)}, cond: cond, flags: func(w *writer, a []reg) { w.op(op+size, imm(n), a[0].String()) }}, true
+			}
+		}
+		return test{args: []*value{s.operand(x), s.operand(y)}, cond: cond, flags: func(w *writer, a []reg) {
 			w.op("CMP"+size, a[1].String(), a[0].String())
 		}}, true
 	}

@@ -1,6 +1,7 @@
 package vecasm
 
 import (
+	"fmt"
 	"math/bits"
 
 	"github.com/goccy/wasm2go/internal/ssa"
@@ -35,103 +36,71 @@ var (
 	}
 )
 
-// memoryOp is a load or a store. Without a name, Go's assembler has none for it
-// with an address in two registers.
-type memoryOp struct {
-	name string
-	word uint32
-}
-
-var (
-	loads = map[ssa.Op]memoryOp{
-		ssa.OpLoad8U: {name: "MOVBU"}, ssa.OpLoad8S: {name: "MOVB"}, ssa.OpLoad16U: {name: "MOVHU"}, ssa.OpLoad16S: {name: "MOVH"},
-		ssa.OpLoad32: {name: "MOVWU"}, ssa.OpLoad32U: {name: "MOVWU"}, ssa.OpLoad32S: {name: "MOVW"}, ssa.OpLoad64: {name: "MOVD"},
-		ssa.OpLoadF32: {name: "FMOVS"}, ssa.OpLoadF64: {name: "FMOVD"},
-	}
-	// Those that extend the sign to 32 bits.
-	loads32 = map[ssa.Op]memoryOp{ssa.OpLoad8S: {word: 0x38E06800}, ssa.OpLoad16S: {word: 0x78E06800}}
-	stores  = map[ssa.Op]memoryOp{
-		ssa.OpStore8: {name: "MOVB"}, ssa.OpStore16: {name: "MOVH"}, ssa.OpStore32: {name: "MOVW"}, ssa.OpStore64: {name: "MOVD"},
-		ssa.OpStoreF32: {name: "FMOVS"}, ssa.OpStoreF64: {name: "FMOVD"},
-	}
-	vectorLoad, vectorStore = memoryOp{word: 0x3CE06800}, memoryOp{word: 0x3CA06800}
-)
-
-// address returns the two registers whose sum is the address of what is off
-// bytes from base, which is an address of the program.
-func (w *writer) address(base, memory reg, off uint64) (reg, reg) {
-	switch {
-	case off == 0:
-		return memory, base
-	case off < 1<<24:
-		w.op("ADD", imm(off), base.String(), scratch.String())
-	default:
-		w.op("MOVD", imm(off), scratch.String())
-		w.op("ADD", base.String(), scratch.String())
-	}
-	return memory, scratch
-}
-
-// load selects the load op for v, and then the instruction of that encoding for
-// its result, if it is not 0.
-func (s *selector) load(v *ssa.Value, op memoryOp, off uint64, then uint32) {
-	s.add(&inst{dst: s.result(v), args: []*value{s.use(v.Args[0]), s.memory}, write: func(w *writer, d reg, a []reg) {
-		x, y := w.address(a[0], a[1], off)
-		if op.name == "" {
-			w.word(op.word, d, x, y)
-		} else {
-			w.op(op.name, "("+x.String()+")("+y.String()+")", d.String())
+// operand returns the value for v, of whose register an instruction reads 32 bits
+// if v is an i32: they may be the lower ones of an i64.
+func (s *selector) operand(v *ssa.Value) *value {
+	if v.Type == ssa.TypeI32 {
+		v = resolve(v)
+		for s.only(v) && (v.Op == ssa.OpTrunc64To32 || v.Op == ssa.OpHelperCall && v.Aux == "i32_wrap_i64") {
+			v = resolve(v.Args[0])
 		}
-		if then != 0 {
-			w.word(then, d, d, 0)
-		}
-	}})
-}
-
-func (s *selector) store(v, what *ssa.Value, op memoryOp, off uint64) {
-	s.add(&inst{args: []*value{s.use(v.Args[0]), s.memory, s.use(what)}, write: func(w *writer, _ reg, a []reg) {
-		x, y := w.address(a[0], a[1], off)
-		if op.name == "" {
-			w.word(op.word, a[2], x, y)
-			return
-		}
-		w.op(op.name, a[2].String(), "("+x.String()+")("+y.String()+")")
-	}})
+	}
+	return s.use(v)
 }
 
 // binary selects op for v. Its last operand comes first in the text.
-func (s *selector) binary(v *ssa.Value, op string) {
-	s.add(&inst{dst: s.result(v), args: []*value{s.use(v.Args[0]), s.use(v.Args[1])}, write: func(w *writer, d reg, a []reg) {
-		w.op(op, a[1].String(), a[0].String(), d.String())
+func (s *selector) binary(v *ssa.Value, op string) { s.shifted(v, op, v.Args[0], v.Args[1], "") }
+
+// shifted selects op for v with the operands x and y, of which the last one is
+// shifted as shift says.
+func (s *selector) shifted(v *ssa.Value, op string, x, y *ssa.Value, shift string) {
+	s.add(&inst{dst: s.result(v), args: []*value{s.operand(x), s.operand(y)}, write: func(w *writer, d reg, a []reg) {
+		w.op(op, a[1].String()+shift, a[0].String(), d.String())
 	}})
 }
 
 // unary selects what write writes for v, which has one argument that counts.
 func (s *selector) unary(v, x *ssa.Value, write func(w *writer, d, n reg)) {
-	s.add(&inst{dst: s.result(v), args: []*value{s.use(x)}, write: func(w *writer, d reg, a []reg) { write(w, d, a[0]) }})
+	s.add(&inst{dst: s.result(v), args: []*value{s.operand(x)}, write: func(w *writer, d reg, a []reg) { write(w, d, a[0]) }})
 }
 
 // immediate returns the instruction and the operand for op with the constant k,
 // of size bits, as the last argument, if there is one that the assembler writes
 // as one instruction.
 func immediate(op ssa.Op, k uint64, size int) (string, uint64, bool) {
-	all := ^uint64(0) >> (64 - size)
 	switch op {
 	case ssa.OpAdd32, ssa.OpAdd64, ssa.OpSub32, ssa.OpSub64:
-		if k < 1<<12 {
+		if isAddend(k) {
 			return binaryOps[op], k, true
 		}
+		k = -k << (64 - size) >> (64 - size)
 		contrary := map[ssa.Op]ssa.Op{ssa.OpAdd32: ssa.OpSub32, ssa.OpAdd64: ssa.OpSub64, ssa.OpSub32: ssa.OpAdd32, ssa.OpSub64: ssa.OpAdd64}[op]
-		return binaryOps[contrary], -k & all, -k&all < 1<<12
+		return binaryOps[contrary], k, isAddend(k)
 	case ssa.OpAnd32, ssa.OpAnd64, ssa.OpOr32, ssa.OpOr64, ssa.OpXor32, ssa.OpXor64:
-		// One run of ones, or of zeros.
-		run := func(k uint64) bool { return k != 0 && k != all && k&(k+k&-k) == 0 }
-		return binaryOps[op], k, run(k) || run(^k&all)
+		return binaryOps[op], k, isMask(k, size)
 	case ssa.OpShl32, ssa.OpShl64, ssa.OpShrS32, ssa.OpShrS64, ssa.OpShrU32, ssa.OpShrU64:
 		return binaryOps[op], k % uint64(size), true
 	}
 	return "", 0, false
 }
+
+// isAddend reports whether an instruction can add, subtract or compare with k.
+func isAddend(k uint64) bool { return k < 1<<12 || k < 1<<24 && k&(1<<12-1) == 0 }
+
+// isMask reports whether k, of size bits, can be an operand of a logical
+// instruction: one run of ones, also around the end, or the same one again and
+// again.
+func isMask(k uint64, size int) bool {
+	for ; size > 2 && k>>(size/2) == k&(1<<(size/2)-1); size /= 2 {
+		k >>= size / 2
+	}
+	all := ^uint64(0) >> (64 - size)
+	run := func(k uint64) bool { return k&(k+k&-k) == 0 }
+	return k != 0 && k != all && (run(k) || run(^k&all))
+}
+
+// ones returns the integer of type t with all bits set.
+func ones(t ssa.Type) uint64 { return ^uint64(0) >> (64 - bitsOf(t)) }
 
 // bitsOf returns the size of an integer of type t.
 func bitsOf(t ssa.Type) int {
@@ -139,6 +108,127 @@ func bitsOf(t ssa.Type) int {
 		return 64
 	}
 	return 32
+}
+
+// constantArg returns the constant among the two arguments of v, and the other
+// one. The last one may be any if the operation is none that lets them change
+// places.
+func constantArg(v *ssa.Value) (x *ssa.Value, k uint64, ok bool) {
+	if c, ok := constantOf(v.Args[1]); ok {
+		return v.Args[0], c.lo, true
+	}
+	switch v.Op {
+	case ssa.OpAdd32, ssa.OpAdd64, ssa.OpMul32, ssa.OpMul64, ssa.OpAnd32, ssa.OpAnd64, ssa.OpOr32, ssa.OpOr64, ssa.OpXor32, ssa.OpXor64:
+		if c, ok := constantOf(v.Args[0]); ok {
+			return v.Args[1], c.lo, true
+		}
+	}
+	return nil, 0, false
+}
+
+// withShift returns the argument and the bits of v, which is a shift that an
+// instruction for the type t can do with its last operand.
+func (s *selector) withShift(v *ssa.Value, t ssa.Type) (x *ssa.Value, shift string, ok bool) {
+	v = resolve(v)
+	sign, ok := map[ssa.Op]string{
+		ssa.OpShl32: "<<", ssa.OpShl64: "<<", ssa.OpShrU32: ">>", ssa.OpShrU64: ">>", ssa.OpShrS32: "->", ssa.OpShrS64: "->",
+	}[v.Op]
+	if !ok || v.Type != t || !s.only(v) {
+		return nil, "", false
+	}
+	k, ok := constantOf(v.Args[1])
+	return v.Args[0], fmt.Sprintf("%s%d", sign, k.lo%uint64(bitsOf(t))), ok
+}
+
+// integer selects the instruction of an operation on two integers, which can do
+// the work of one that an operand comes from, too.
+func (s *selector) integer(v *ssa.Value) {
+	if x, k, ok := constantArg(v); ok && s.withConstant(v, x, k) {
+		return
+	}
+	op := binaryOps[v.Op]
+	combined, ok := combinations[v.Op]
+	if !ok {
+		s.binary(v, op)
+		return
+	}
+	for i, y := range v.Args {
+		x := v.Args[1-i]
+		if i == 0 && (v.Op == ssa.OpSub32 || v.Op == ssa.OpSub64) {
+			if k, ok := constantOf(y); ok && k.lo == 0 {
+				s.named(v, x, "NEG"+sizeOf(v.Type))
+				return
+			}
+			continue
+		}
+		if z, shift, ok := s.withShift(y, v.Type); ok {
+			s.shifted(v, op, x, z, shift)
+			return
+		}
+		if y = resolve(y); y.Type != v.Type || !s.only(y) {
+			continue
+		}
+		switch y.Op {
+		case ssa.OpMul32, ssa.OpMul64:
+			if combined.product != "" {
+				s.add(&inst{dst: s.result(v), args: []*value{s.operand(y.Args[0]), s.operand(y.Args[1]), s.operand(x)}, write: func(w *writer, d reg, a []reg) {
+					w.op(combined.product, a[1].String(), a[2].String(), a[0].String(), d.String())
+				}})
+				return
+			}
+		case ssa.OpXor32, ssa.OpXor64:
+			if z, k, ok := constantArg(y); ok && combined.not != "" && k == ones(v.Type) {
+				s.shifted(v, combined.not, x, z, "")
+				return
+			}
+		}
+	}
+	s.binary(v, op)
+}
+
+// combinations has the operations whose last operand can be shifted, and the
+// instructions for those whose last operand is a product, or has all its bits
+// inverted.
+var combinations = map[ssa.Op]struct{ product, not string }{
+	ssa.OpAdd32: {product: "MADDW"}, ssa.OpAdd64: {product: "MADD"}, ssa.OpSub32: {product: "MSUBW"}, ssa.OpSub64: {product: "MSUB"},
+	ssa.OpAnd32: {not: "BICW"}, ssa.OpAnd64: {not: "BIC"}, ssa.OpOr32: {not: "ORNW"}, ssa.OpOr64: {not: "ORN"},
+	ssa.OpXor32: {not: "EONW"}, ssa.OpXor64: {not: "EON"},
+}
+
+// withConstant selects the instruction of an operation on x and the constant k,
+// and reports whether there is one.
+func (s *selector) withConstant(v, x *ssa.Value, k uint64) bool {
+	size := uint64(bitsOf(v.Type))
+	switch v.Op {
+	case ssa.OpXor32, ssa.OpXor64:
+		if k == ones(v.Type) {
+			s.named(v, x, "MVN"+sizeOf(v.Type))
+			return true
+		}
+	case ssa.OpMul32, ssa.OpMul64:
+		if bits.OnesCount64(k) != 1 {
+			return false
+		}
+		s.named(v, x, "LSL"+sizeOf(v.Type), imm(uint64(bits.TrailingZeros64(k))))
+		return true
+	case ssa.OpAnd32, ssa.OpAnd64:
+		// A field of bits.
+		y := resolve(x)
+		if (y.Op == ssa.OpShrU32 || y.Op == ssa.OpShrU64) && y.Type == v.Type && s.only(y) && k != 0 && k&(k+1) == 0 {
+			width := uint64(bits.Len64(k))
+			if n, ok := constantOf(y.Args[1]); ok && n.lo%size+width <= size {
+				s.unary(v, y.Args[0], func(w *writer, d, x reg) {
+					w.op("UBFX"+sizeOf(v.Type), imm(n.lo%size), x.String(), imm(width), d.String())
+				})
+				return true
+			}
+		}
+	}
+	op, k, ok := immediate(v.Op, k, int(size))
+	if ok {
+		s.named(v, x, op, imm(k))
+	}
+	return ok
 }
 
 // compute selects the instructions of an operation that neither calls nor uses
@@ -155,21 +245,8 @@ func (s *selector) compute(v *ssa.Value) {
 		s.store(v, v.Args[1], op, uint64(v.AuxInt))
 		return
 	}
-	if op, ok := binaryOps[v.Op]; ok {
-		x, y := v.Args[0], v.Args[1]
-		switch v.Op {
-		case ssa.OpAdd32, ssa.OpAdd64, ssa.OpAnd32, ssa.OpAnd64, ssa.OpOr32, ssa.OpOr64, ssa.OpXor32, ssa.OpXor64:
-			if _, ok := constantOf(x); ok {
-				x, y = y, x
-			}
-		}
-		if k, ok := constantOf(y); ok {
-			if op, k, ok := immediate(v.Op, k.lo, bitsOf(v.Type)); ok {
-				s.unary(v, x, func(w *writer, d, n reg) { w.op(op, imm(k), n.String(), d.String()) })
-				return
-			}
-		}
-		s.binary(v, op)
+	if _, ok := binaryOps[v.Op]; ok {
+		s.integer(v)
 		return
 	}
 	if _, ok := comparisons[v.Op]; ok {
@@ -178,9 +255,9 @@ func (s *selector) compute(v *ssa.Value) {
 	}
 	switch v.Op {
 	case ssa.OpExtend32To64S:
-		s.named(v, "SXTW")
+		s.named(v, v.Args[0], "SXTW")
 	case ssa.OpTrunc64To32:
-		s.named(v, "MOVWU")
+		s.named(v, v.Args[0], "MOVWU")
 	case ssa.OpHelperCall:
 		s.scalar(v)
 	case ssa.OpSimdCall:
@@ -192,21 +269,24 @@ func (s *selector) compute(v *ssa.Value) {
 	}
 }
 
-// named selects the instruction op, which has one argument, for v.
-func (s *selector) named(v *ssa.Value, op string) {
-	s.unary(v, v.Args[0], func(w *writer, d, n reg) { w.op(op, n.String(), d.String()) })
+// named selects the instruction op for v, with the operands first, and then x.
+func (s *selector) named(v, x *ssa.Value, op string, first ...string) {
+	s.unary(v, x, func(w *writer, d, n reg) { w.op(op, append(first[:len(first):len(first)], n.String(), d.String())...) })
 }
 
 // set selects the instructions that make the condition v an integer.
 func (s *selector) set(v *ssa.Value) {
 	t, _ := s.comparison(v)
-	s.add(&inst{dst: s.result(v), args: t.args, write: func(w *writer, d reg, a []reg) { t.set(w, d, a) }})
+	s.add(&inst{dst: s.result(v), args: t.args, write: func(w *writer, d reg, a []reg) {
+		t.set(w, a)
+		w.op("CSET", t.cond.String(), d.String())
+	}})
 }
 
 // scalar selects the instructions of a helper that works on integers or floats.
 func (s *selector) scalar(v *ssa.Value) {
 	if op, ok := unaryHelpers[v.Aux]; ok {
-		s.named(v, op)
+		s.named(v, v.Args[0], op)
 		return
 	}
 	if _, ok := floatComparisons[v.Aux]; ok {
@@ -241,7 +321,7 @@ func (s *selector) scalar(v *ssa.Value) {
 		return
 	case "i32_popcnt", "i64_popcnt":
 		s.unary(v, v.Args[0], func(w *writer, d, n reg) {
-			w.op("FMOVD", n.String(), vecScratch.String())
+			w.op(moveOp(v.Type, vecScratch), n.String(), vecScratch.String()) // clears the rest
 			w.op("VCNT", "V31.B8", "V31.B8")
 			w.op("VUADDLV", "V31.B8", "V31")
 			w.op("FMOVS", vecScratch.String(), d.String())

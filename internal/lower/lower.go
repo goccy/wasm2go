@@ -739,6 +739,7 @@ func (ls *lowerState) handleSelect(op byte, r *wasm.InstrReader) error {
 	postBlk := ls.b.NewBlock(ssa.BlockPlain)
 	cur := ls.b.Current()
 	cur.Kind = ssa.BlockIf
+	cur.Select = true
 	cur.Control = cond
 	ssa.AddEdge(cur, thenBlk)
 	ssa.AddEdge(cur, elseBlk)

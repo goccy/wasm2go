@@ -52,7 +52,7 @@ func (f *function) join(b *block, kind ssa.Type, args ...*value) *value {
 }
 
 // remade stands for what makes a constant, which the tests do not write.
-func remade(*writer, reg) {}
+func remade(*writer, reg, reg) {}
 
 var kinds = []ssa.Type{ssa.TypeI32, ssa.TypeI64, ssa.TypeF32, ssa.TypeF64, ssa.TypeV128}
 
@@ -101,6 +101,9 @@ func randomFunction(r *rand.Rand, t *target) *function {
 	for range r.IntN(4) {
 		v := f.newValue(kinds[r.IntN(len(kinds))])
 		v.remake = remade
+		if len(constants) > 0 && r.IntN(2) == 0 {
+			v.origin = constants[r.IntN(len(constants))]
+		}
 		constants = append(constants, v)
 	}
 	defined := map[*block][]*value{} // by block: also those of its dominators
@@ -359,6 +362,9 @@ func (m *machine) step(s step) (err error) {
 	case stepRemake:
 		if !s.v.class().has(s.d) && s.d != m.t.via {
 			return fmt.Errorf("%v is made in register %d", s.v, s.d)
+		}
+		if o := s.v.origin; s.s != noReg && (!o.class().has(s.s) || m.regs[s.s] != m.value[o.id]) {
+			return fmt.Errorf("%v is made from register %d, which does not have %v", s.v, s.s, o)
 		}
 		m.regs[s.d] = m.value[s.v.id]
 	}
