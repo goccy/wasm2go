@@ -369,6 +369,34 @@ func TestF32MinMax(t *testing.T) {
 	}
 }
 
+// Of operands without a NaN other than the canonical one, the result is that
+// one, with either sign. Of others it is any quiet NaN.
+func TestMinMaxNaN(t *testing.T) {
+	const canonical32, canonical64 = 0x7fc00000, 0x7ff8000000000000
+	for name, f := range map[string]func(x, y float32) float32{"f32_min": f32_min, "f32_max": f32_max} {
+		nan, signaling := math.Float32frombits(canonical32), math.Float32frombits(0x7fa00000)
+		for _, got := range []float32{f(nan, 1), f(1, nan), f(nan, nan), f(-nan, 0)} {
+			if bits := math.Float32bits(got); bits&^(1<<31) != canonical32 {
+				t.Errorf("%s of a canonical NaN is %#x", name, bits)
+			}
+		}
+		if bits := math.Float32bits(f(1, signaling)); bits&canonical32 != canonical32 {
+			t.Errorf("%s of a signaling NaN is %#x", name, bits)
+		}
+	}
+	for name, f := range map[string]func(x, y float64) float64{"f64_min": f64_min, "f64_max": f64_max} {
+		nan, signaling := math.Float64frombits(canonical64), math.Float64frombits(0x7ff4000000000000)
+		for _, got := range []float64{f(nan, 1), f(1, nan), f(nan, nan), f(-nan, 0)} {
+			if bits := math.Float64bits(got); bits&^(1<<63) != canonical64 {
+				t.Errorf("%s of a canonical NaN is %#x", name, bits)
+			}
+		}
+		if bits := math.Float64bits(f(1, signaling)); bits&canonical64 != canonical64 {
+			t.Errorf("%s of a signaling NaN is %#x", name, bits)
+		}
+	}
+}
+
 func TestF64MinMax(t *testing.T) {
 	nan := math.NaN()
 

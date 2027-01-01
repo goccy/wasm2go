@@ -385,10 +385,13 @@ func i64_rotl(x, y int64) int64 { return int64(bits.RotateLeft64(uint64(x), int(
 func i64_rotr(x, y int64) int64 { return int64(bits.RotateLeft64(uint64(x), -int(y&63))) }
 
 // ----- Float min/max (NaN-propagating) -------------------------------------
+//
+// A sum with a NaN is the NaN that the specification asks for: a canonical one
+// if the operands have no other. math.NaN() is not canonical as a float64.
 
 func f32_min(x, y float32) float32 {
 	if x != x || y != y {
-		return float32(math.NaN())
+		return x + y
 	}
 	if x < y {
 		return x
@@ -408,7 +411,7 @@ func f32_min(x, y float32) float32 {
 
 func f32_max(x, y float32) float32 {
 	if x != x || y != y {
-		return float32(math.NaN())
+		return x + y
 	}
 	if x > y {
 		return x
@@ -427,7 +430,7 @@ func f32_max(x, y float32) float32 {
 
 func f64_min(x, y float64) float64 {
 	if x != x || y != y {
-		return math.NaN()
+		return x + y
 	}
 	if x < y {
 		return x
@@ -446,7 +449,7 @@ func f64_min(x, y float64) float64 {
 
 func f64_max(x, y float64) float64 {
 	if x != x || y != y {
-		return math.NaN()
+		return x + y
 	}
 	if x > y {
 		return x
