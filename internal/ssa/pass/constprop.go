@@ -9,26 +9,68 @@
 // end.
 package pass
 
-import "github.com/goccy/wasm2go/internal/ssa"
+import (
+	"slices"
+
+	"github.com/goccy/wasm2go/internal/ssa"
+)
 
 // ConstProp folds constant expressions and propagates them to users.
 // Currently handles the integer binary ops produced by the narrow
 // lowering: add/sub/mul/and/or/xor/shl/shr/eq/ne/lt/le on 32- and 64-bit
-// integers. Floating-point constants are left alone because IEEE-754
-// rounding makes precomputed answers diverge subtly from runtime ones.
+// integers, the conversions between both, and a phi that is the same
+// constant from every predecessor. Floating-point constants are left alone
+// because IEEE-754 rounding makes precomputed answers diverge subtly from
+// runtime ones.
 //
 // Returns true if any value was changed; callers can rerun until a
 // fixpoint is reached.
 func ConstProp(f *ssa.Func) bool {
 	changed := false
 	for _, blk := range f.Blocks {
+		foldedPhi := false
 		for _, v := range blk.Values {
-			if foldValue(v) {
+			isPhi := v.Op == ssa.OpPhi
+			if isPhi && foldPhi(v) || foldValue(v) {
 				changed = true
+				foldedPhi = foldedPhi || isPhi
 			}
+		}
+		if foldedPhi {
+			// The phis that remain come before every other value.
+			place := func(v *ssa.Value) int {
+				if v.Op == ssa.OpPhi {
+					return 0
+				}
+				return 1
+			}
+			slices.SortStableFunc(blk.Values, func(a, b *ssa.Value) int { return place(a) - place(b) })
 		}
 	}
 	return changed
+}
+
+// foldPhi makes the phi v a constant if each of its arguments is that one, or
+// v itself. Returns true on change.
+func foldPhi(v *ssa.Value) bool {
+	var same *ssa.Value
+	for _, a := range v.Args {
+		if a == v {
+			continue
+		}
+		if same == nil {
+			same = a
+		}
+		want, _ := intConst(same)
+		if c, ok := intConst(a); !ok || c != want {
+			return false
+		}
+	}
+	if same == nil {
+		return false
+	}
+	v.Op, v.AuxInt, v.Args = same.Op, same.AuxInt, nil
+	return true
 }
 
 // foldValue rewrites v in place if both of its arguments are known
@@ -43,7 +85,7 @@ func foldValue(v *ssa.Value) bool {
 	// well as an optimization.
 	if len(v.Args) == 1 && v.Args[0] != nil {
 		if c, ok := intConst(v.Args[0]); ok {
-			switch v.Op {
+			switch conversion(v) {
 			case ssa.OpExtend32To64S:
 				v.Op = ssa.OpConst64
 				v.Type = ssa.TypeI64
@@ -168,6 +210,22 @@ func foldValue(v *ssa.Value) bool {
 	v.AuxInt = folded
 	v.Aux = nil
 	return true
+}
+
+// conversion returns the op of v, for a conversion between 32 and 64 bits,
+// which the lowering makes a call of a helper, the one that foldValue knows.
+func conversion(v *ssa.Value) ssa.Op {
+	if v.Op == ssa.OpHelperCall {
+		switch v.Aux {
+		case "i64_extend_i32_s":
+			return ssa.OpExtend32To64S
+		case "i64_extend_i32_u":
+			return ssa.OpExtend32To64U
+		case "i32_wrap_i64":
+			return ssa.OpTrunc64To32
+		}
+	}
+	return v.Op
 }
 
 // intConst pulls the integer constant value out of a Value, or returns
