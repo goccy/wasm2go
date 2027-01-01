@@ -17,8 +17,10 @@ import (
 
 // ComputeValueUsage returns a map ValueID → number of times the value
 // is referenced as an argument (across all blocks) plus once per Block
-// Control that references it. Used to decide when to hoist a value
-// into a local variable vs inline it at the use site.
+// Control that references it. A comparison that only Controls reference
+// counts as unused, since each of them writes it again (ComparesInts).
+// Used to decide when to hoist a value into a local variable vs inline
+// it at the use site.
 func ComputeValueUsage(f *ssa.Func) map[ssa.ValueID]int {
 	uses := map[ssa.ValueID]int{}
 	for _, blk := range f.Blocks {
@@ -30,8 +32,10 @@ func ComputeValueUsage(f *ssa.Func) map[ssa.ValueID]int {
 				uses[a.ID]++
 			}
 		}
-		if blk.Control != nil {
-			uses[blk.Control.ID]++
+	}
+	for _, blk := range f.Blocks {
+		if c := blk.Control; c != nil && (uses[c.ID] > 0 || !ComparesInts(c.Op)) {
+			uses[c.ID]++
 		}
 	}
 	return uses
@@ -49,6 +53,9 @@ func ComputeValueUsage(f *ssa.Func) map[ssa.ValueID]int {
 //   - it is the size of the memory, and the memory may grow before a place
 //     where the size would be written inline;
 //   - it is referenced two or more times;
+//   - it is computed before an innermost loop that uses it, or is the operand
+//     of a comparison that is written more than once, and takes more than one
+//     instruction (isOneInstruction);
 //   - the expression would get too deep (maxExprDepth).
 //
 // Params are never hoisted (they are bound to the parameter names /
@@ -101,9 +108,62 @@ func ComputeHoist(f *ssa.Func, usage map[ssa.ValueID]int) map[ssa.ValueID]bool {
 			}
 		}
 	}
+	hoistRepeated(f, usage, hoist)
 	hoistDeep(f, hoist)
 	hoistMemSizes(f, hoist)
 	return hoist
+}
+
+// hoistRepeated adds to hoist the values that would be computed again and again
+// if they were written inline: one that a loop uses and that is computed before
+// it, and an operand of a comparison that is written more than once. Only loops
+// with no loop in them count: in another one the variable would take a register
+// from the loops in it.
+func hoistRepeated(f *ssa.Func, usage map[ssa.ValueID]int, hoist map[ssa.ValueID]bool) {
+	loops := ssa.InnermostLoops(f)
+	use := func(v *ssa.Value, blk *ssa.Block, again bool) {
+		loop := loops[blk.ID]
+		again = again || loop != nil && loops[v.Block.ID] != loop
+		// The fusion of vector operations needs their expressions whole.
+		if again && v.Op != ssa.OpSimdCall && !isOneInstruction(v, hoist) {
+			hoist[v.ID] = true
+		}
+	}
+	written := map[*ssa.Value]bool{} // the comparisons, by a branch
+	for _, blk := range f.Blocks {
+		for _, v := range blk.Values {
+			for i, a := range v.Args {
+				if v.Op == ssa.OpPhi {
+					use(a, blk.Preds[i].Block, false)
+				} else {
+					use(a, blk, false)
+				}
+			}
+		}
+		switch c := blk.Control; {
+		case c == nil:
+		case ComparesInts(c.Op):
+			for _, a := range c.Args {
+				use(a, blk, written[c] || usage[c.ID] > 0)
+			}
+			written[c] = true
+		default:
+			use(c, blk, false)
+		}
+	}
+}
+
+// isOneInstruction reports whether v is an integer operation that Go has, or a
+// conversion between 32 and 64 bits, on variables and constants. To compute it
+// again costs no more than to load it from the stack, where a variable for it
+// may end up, or push another one.
+func isOneInstruction(v *ssa.Value, hoist map[ssa.ValueID]bool) bool {
+	for _, a := range v.Args {
+		if len(a.Args) > 0 && !hoist[a.ID] {
+			return false
+		}
+	}
+	return v.Op != ssa.OpHelperCall || v.Aux == "i64_extend_i32_s" || v.Aux == "i64_extend_i32_u" || v.Aux == "i32_wrap_i64"
 }
 
 // maxExprDepth is the most values that an expression has one within the other.

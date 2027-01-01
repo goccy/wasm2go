@@ -5,6 +5,8 @@
 package ssa
 
 import (
+	"maps"
+	"math/rand/v2"
 	"strings"
 	"testing"
 )
@@ -838,6 +840,73 @@ func TestBackEdges(t *testing.T) {
 	edges := BackEdges(f)
 	if len(edges) == 0 {
 		t.Error("expected at least one back-edge in loop function")
+	}
+}
+
+// The innermost loops are the natural loops without the header of another one.
+func TestInnermostLoops(t *testing.T) {
+	rnd := rand.New(rand.NewPCG(1, 2))
+	nested := 0
+	for range 2000 {
+		b := NewFuncBuilder("random", FuncSig{})
+		blocks := make([]*Block, 2+rnd.IntN(12))
+		for i := range blocks {
+			blocks[i] = b.NewBlock(BlockPlain)
+		}
+		b.SetEntry(blocks[0])
+		for i, blk := range blocks {
+			if i+1 < len(blocks) && rnd.IntN(8) > 0 {
+				AddEdge(blk, blocks[i+1])
+			}
+			for rnd.IntN(3) == 0 {
+				AddEdge(blk, blocks[rnd.IntN(len(blocks))])
+			}
+		}
+		f := b.Func()
+		idom := Dominators(f)
+		bodies := map[*Block]map[*Block]bool{} // by the header
+		for _, e := range BackEdges(f) {
+			latch, header := e[0], e[1]
+			if idom[header.ID] == nil {
+				continue // not reachable
+			}
+			if bodies[header] == nil {
+				bodies[header] = map[*Block]bool{header: true}
+			}
+			for work := []*Block{latch}; len(work) > 0; {
+				blk := work[0]
+				work = work[1:]
+				if bodies[header][blk] || idom[blk.ID] == nil {
+					continue
+				}
+				bodies[header][blk] = true
+				for _, p := range blk.Preds {
+					work = append(work, p.Block)
+				}
+			}
+		}
+		want := map[BlockID]*Block{}
+		for header, body := range bodies {
+			inner := 0
+			for h := range bodies {
+				if h != header && body[h] {
+					inner++
+				}
+			}
+			if inner > 0 {
+				nested++
+				continue
+			}
+			for blk := range body {
+				want[blk.ID] = header
+			}
+		}
+		if got := InnermostLoops(f); !maps.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	}
+	if nested == 0 {
+		t.Error("no function had nested loops")
 	}
 }
 
