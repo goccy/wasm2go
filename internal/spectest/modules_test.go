@@ -12,20 +12,9 @@ import (
 
 // TestModules translates every binary module of the scripts. The translator must
 // refuse those that a script says are malformed or invalid, and no other: a
-// module of which only a custom section is invalid is valid. What the translated
-// modules do is not tested.
+// module of which only a custom section is invalid is valid.
 func TestModules(t *testing.T) {
-	known := map[string]map[int]bool{}
-	for _, k := range knownModules {
-		for script, lines := range k.lines {
-			if known[script] == nil {
-				known[script] = map[int]bool{}
-			}
-			for _, line := range lines {
-				known[script][line] = true
-			}
-		}
-	}
+	known := knownModules.byScript()
 	for _, s := range loadSuite(t) {
 		lines := known[s.name]
 		delete(known, s.name)
@@ -63,13 +52,32 @@ func TestModules(t *testing.T) {
 	}
 }
 
-// knownModules are the modules with the wrong outcome, valid ones that are
-// refused and others that are translated, by what is behind it: for each script
-// the lines of the commands.
-var knownModules = []struct {
+// outcomes are commands with a wrong outcome, by what is behind it: for each
+// script the lines of the commands.
+type outcomes []struct {
 	reason string
 	lines  map[string][]int
-}{
+}
+
+// byScript returns the lines by the names of the scripts.
+func (o outcomes) byScript() map[string]map[int]bool {
+	scripts := map[string]map[int]bool{}
+	for _, k := range o {
+		for script, lines := range k.lines {
+			if scripts[script] == nil {
+				scripts[script] = map[int]bool{}
+			}
+			for _, line := range lines {
+				scripts[script][line] = true
+			}
+		}
+	}
+	return scripts
+}
+
+// knownModules are the modules with the wrong outcome, valid ones that are
+// refused and others that are translated.
+var knownModules = outcomes{
 	{
 		reason: "refused: more than one memory",
 		lines: map[string][]int{

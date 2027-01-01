@@ -167,8 +167,8 @@ jobs:
       - name: Test the out-of-bounds traps
         run: go test -count=1 -run '^(TestOutOfBoundsAccessTraps|TestOutOfBoundsStartSectionTraps|TestAddressPlusOffsetPast4GiBTraps|TestMemory64OutOfBoundsAccessTraps|TestMem64ExactBounds|TestMem64LoopEntryBounds|TestMem64BeyondFourGiB)$' ./transpile/
 
-  # Which modules of the WebAssembly specification test suite are translated and
-  # which are refused. The wrong outcomes are listed in internal/spectest.
+  # The WebAssembly specification test suite. The modules and the commands that do
+  # not have the right outcome yet are listed in internal/spectest.
   test-spec:
     runs-on: ubuntu-latest
     steps:
@@ -184,7 +184,7 @@ jobs:
       - name: Install wat2wasm
         run: make install/wat2wasm
 
-      - name: Translate the modules of the suite
+      - name: Run the suite
         run: make test-spec
 
   lint:

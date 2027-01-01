@@ -64,8 +64,8 @@ test-cover:
 		if (t + 0 < th + 0) { printf "coverage %s%% is below the %s%% threshold\n", t, th; exit 1 } \
 		printf "coverage %s%% meets the %s%% threshold\n", t, th }'
 
-# test-spec translates the modules of the WebAssembly specification test suite,
-# which the test downloads into bin/spec-suite if it is not there.
+# test-spec runs the WebAssembly specification test suite, which the tests
+# download into bin/spec-suite if it is not there.
 test-spec:
 	WASM2GO_SPEC_SUITE=$(BIN)/spec-suite go test -count=1 ./internal/spectest
 

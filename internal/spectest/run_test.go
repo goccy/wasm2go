@@ -1,0 +1,341 @@
+package spectest
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/goccy/wasm2go/internal/wasm"
+	"github.com/goccy/wasm2go/transpile"
+)
+
+// commandsRun is how many commands TestCommands runs. The others need a module
+// that is not translated (see knownModules), or are of a kind that is left out.
+const commandsRun = 58929
+
+// TestCommands runs the commands of the scripts on the modules, translated to Go
+// without assembly, which takes a run of the compiler for each: one program,
+// testdata/run, has all of them.
+func TestCommands(t *testing.T) {
+	scripts := loadSuite(t)
+	dir := t.TempDir()
+	var table, imports strings.Builder
+	type translation struct {
+		pkg string
+		err error
+	}
+	translations := map[string]translation{} // by the contents of the modules, which scripts share
+	refused := knownModules.byScript()
+	for _, s := range scripts {
+		for _, c := range s.Commands {
+			name := c.wasmFile()
+			switch c.Type {
+			case "assert_malformed", "assert_invalid", "assert_unlinkable":
+				name = ""
+			}
+			if name == "" {
+				continue
+			}
+			bin, err := os.ReadFile(filepath.Join(s.dir, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			mod, ok := translations[string(bin)]
+			if !ok {
+				mod.pkg = fmt.Sprintf("m%d", len(translations))
+				mod.err = translate(t, bin, filepath.Join(dir, mod.pkg), mod.pkg)
+				if mod.err == nil {
+					fmt.Fprintf(&imports, "\t%q\n", "suite/"+mod.pkg)
+				}
+				translations[string(bin)] = mod
+			}
+			if mod.err == nil {
+				fmt.Fprintf(&table, "\t%q: %s.Instantiate,\n", s.name+"/"+name, mod.pkg)
+			} else if !refused[s.name][c.Line] {
+				t.Errorf("%s, line %d: %v", s.name, c.Line, mod.err)
+			}
+		}
+	}
+	program, err := os.ReadFile("testdata/run/main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string][]byte{
+		"go.mod":  []byte("module suite\n\ngo 1.25\n"),
+		"main.go": program,
+		"modules.go": fmt.Appendf(nil, "package main\n\nimport (\n%s)\n\nvar modules = map[string]instantiate{\n%s}\n",
+			&imports, &table),
+	} {
+		writeFile(t, filepath.Join(dir, name), data)
+	}
+	build := exec.Command("go", "build", "-o", "run", ".")
+	build.Dir = dir
+	// Nothing uses the compiled packages again.
+	build.Env = append(os.Environ(), "GOCACHE="+t.TempDir())
+	if msg, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build: %v\n%s", err, msg)
+	}
+	ctx := t.Context()
+	if deadline, ok := t.Deadline(); ok { // stderr tells which script does not end
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-10*time.Second))
+		defer cancel()
+	}
+	var stderr bytes.Buffer
+	run := exec.CommandContext(ctx, filepath.Join(dir, "run"), filepath.Dir(filepath.Dir(filepath.Clean(scripts[0].dir))))
+	run.Stderr = &stderr
+	stdout, runErr := run.Output()
+	known := knownFailures.byScript()
+	for dec := json.NewDecoder(bytes.NewReader(stdout)); ; {
+		var o struct {
+			Script string
+			Line   int
+			Msg    string
+			Ran    int
+		}
+		if err := dec.Decode(&o); errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if o.Script == "" {
+			if o.Ran != commandsRun {
+				t.Errorf("%d commands ran, not %d", o.Ran, commandsRun)
+			}
+			continue
+		}
+		if !known[o.Script][o.Line] {
+			t.Errorf("%s, line %d: %s", o.Script, o.Line, o.Msg)
+		}
+		delete(known[o.Script], o.Line)
+	}
+	if runErr != nil { // an overflow of the stack ends the program
+		t.Fatalf("%v\n%s", runErr, &stderr)
+	}
+	for script, lines := range known {
+		if len(lines) > 0 {
+			t.Errorf("knownFailures has lines of %s that do not fail or did not run: %v", script, lines)
+		}
+	}
+}
+
+func writeFile(t *testing.T, name string, data []byte) {
+	t.Helper()
+	if err := os.WriteFile(name, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// translate writes the package pkg for the module to dir, with a function
+// Instantiate of the type instantiate in testdata/run. It returns the error of
+// the translator.
+func translate(t *testing.T, bin []byte, dir, pkg string) error {
+	t.Helper()
+	m, err := transpile.Parse(bytes.NewReader(bin))
+	if err != nil {
+		return err
+	}
+	// The package gets names that instantiateSource knows.
+	src := instantiateSource(pkg, m)
+	for i := range m.Imports {
+		m.Imports[i].Module, m.Imports[i].Name = "host", fmt.Sprintf("I%d", i)
+	}
+	entries := []string{}
+	for i := range m.Exports {
+		m.Exports[i].Name = fmt.Sprintf("E%d", i)
+		if e := m.Exports[i]; e.Kind != wasm.ExportGlobal || e.Index >= m.NumImportedGlobals {
+			entries = append(entries, e.Name)
+		}
+	}
+	var code bytes.Buffer
+	res, err := transpile.Translate(&code, m, transpile.Options{Package: pkg, PureOnly: true, EntryExports: entries})
+	if err != nil {
+		return err
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(dir, "module.go"), code.Bytes())
+	writeFile(t, filepath.Join(dir, "instantiate.go"), []byte(src))
+	for _, files := range []map[string][]byte{res.Files, res.AuxFiles, res.Sidecars} {
+		for name, data := range files {
+			writeFile(t, filepath.Join(dir, name), data)
+		}
+	}
+	return nil
+}
+
+// goType returns the type of a value in translated code.
+func goType(v wasm.ValType) string {
+	switch v {
+	case wasm.ValI32:
+		return "int32"
+	case wasm.ValI64:
+		return "int64"
+	case wasm.ValF32:
+		return "float32"
+	case wasm.ValF64:
+		return "float64"
+	case wasm.ValV128:
+		return "[2]uint64"
+	}
+	return "any" // a reference
+}
+
+const tableType = "*struct{ Elems []any; Max uint32 }"
+
+// instantiateSource returns a file of the translated package of m, which
+// imports what I0, I1, ... name from a module host and exports E0, E1, ...
+func instantiateSource(pkg string, m *wasm.Module) string {
+	var fields, methods, links, exports strings.Builder
+	args := "host"
+	var globals []string // pointers to the imported globals
+	for i, imp := range m.Imports {
+		from := fmt.Sprintf("link(%q, %q)", imp.Module, imp.Name)
+		var typ, result, value string
+		switch imp.Kind {
+		case wasm.ImportFunc:
+			ft := m.Types[imp.TypeIdx]
+			var params, results, names []string
+			for j, p := range ft.Params {
+				names = append(names, "p"+strconv.Itoa(j))
+				params = append(params, names[j]+" "+goType(p))
+			}
+			for _, r := range ft.Results {
+				results = append(results, goType(r))
+			}
+			signature := fmt.Sprintf("(%s) (%s)", strings.Join(params, ", "), strings.Join(results, ", "))
+			call := fmt.Sprintf("h.i%d(%s)", i, strings.Join(names, ", "))
+			if len(results) > 0 {
+				call = "return " + call
+			}
+			fmt.Fprintf(&methods, "func (h imports) I%d(_ *Module, %s { %s }\n", i, signature[1:], call)
+			typ = "func" + signature
+		case wasm.ImportGlobal:
+			typ = "*" + goType(imp.Global.Type)
+			result, value = typ, fmt.Sprintf("h.i%d", i)
+			if !imp.Global.Mutable {
+				result, value = typ[1:], "*"+value
+			}
+			globals = append(globals, fmt.Sprintf("host.i%d", i))
+		case wasm.ImportTable:
+			typ, result, value = tableType, tableType, fmt.Sprintf("h.i%d", i)
+		case wasm.ImportMemory:
+			fmt.Fprintf(&links, "\tmemory := %s.([]byte)\n\tInstallDataSegments(memory)\n", from)
+			args = "host, memory[:cap(memory)], uint64(len(memory))"
+		}
+		if typ != "" {
+			fmt.Fprintf(&fields, "\ti%d %s\n", i, typ)
+			fmt.Fprintf(&links, "\thost.i%d = %s.(%s)\n", i, from, typ)
+		}
+		if result != "" {
+			fmt.Fprintf(&methods, "func (h imports) I%d(*Module) %s { return %s }\n", i, result, value)
+		}
+	}
+	for i, e := range m.Exports {
+		var value string
+		switch e.Kind {
+		case wasm.ExportFunc:
+			value = fmt.Sprintf("m.E%d", i)
+		case wasm.ExportTable:
+			value = fmt.Sprintf("m.E%d()", i)
+		case wasm.ExportMemory:
+			value = "m.Memory()"
+		case wasm.ExportGlobal:
+			if e.Index < m.NumImportedGlobals {
+				value = globals[e.Index]
+			} else if g := m.Globals[e.Index-m.NumImportedGlobals].Type; g.Mutable && !g.Type.IsRef() {
+				value = fmt.Sprintf("&m.g%d", e.Index)
+			} else {
+				value = fmt.Sprintf("pointer(m.E%d())", i)
+			}
+		default:
+			continue
+		}
+		fmt.Fprintf(&exports, "\t\t%q: func() any { return %s },\n", e.Name, value)
+	}
+	constructor := "New"
+	if args != "host" {
+		constructor = "NewWithMemory"
+	}
+	return fmt.Sprintf(`package %s
+
+import "reflect"
+
+type imports struct {
+%s}
+
+%s
+func pointer[T any](v T) *T { return &v }
+
+func Instantiate(link func(module, name string) any) map[string]func() any {
+	var host imports
+%s	// The constructor takes no host if the module uses nothing of it.
+	args := []any{%s}
+	constructor := reflect.ValueOf(%s)
+	var in []reflect.Value
+	for _, arg := range args[len(args)-constructor.Type().NumIn():] {
+		in = append(in, reflect.ValueOf(arg))
+	}
+	m, _ := constructor.Call(in)[0].Interface().(*Module)
+	_ = m
+	return map[string]func() any{
+%s	}
+}
+`, pkg, &fields, &methods, &links, args, constructor, &exports)
+}
+
+// knownFailures are the commands that do not have the expected outcome. None is
+// in a line with several commands, of which core/left-to-right has some.
+var knownFailures = outcomes{
+	{
+		reason: "a load whose value nothing uses is left out, and its trap with it",
+		lines: map[string][]int{
+			"core/address": {
+				201, 202, 203, 204, 205, 207, 208, 209, 210, 211, 496, 497, 498, 499, 500, 501, 502, 504, 505, 506,
+				507, 508, 509, 510, 559, 560, 609, 610,
+			},
+			"core/address64": {
+				194, 195, 196, 197, 198, 200, 201, 202, 203, 204, 474, 475, 476, 477, 478, 479, 480, 482, 483, 484,
+				485, 486, 487, 488, 534, 535, 581, 582,
+			},
+			"core/traps": {78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91},
+		},
+	},
+	{
+		reason: "signaling NaNs: the Go compiler leaves out operations such as x*1, which make a NaN quiet, and " +
+			"f32.copysign makes one quiet",
+		lines: map[string][]int{
+			"core/float_exprs": {106, 107, 136, 137, 148, 149, 172, 173, 2405, 2406, 2407, 2408, 2411, 2412, 2413, 2414},
+			"core/float_misc":  {646, 647, 648, 649},
+		},
+	},
+	{
+		reason: "an instance cannot grow the memory of another one",
+		lines:  map[string][]int{"core/linking": {550, 551, 552, 553, 554, 556, 581}},
+	},
+	{
+		reason: "data segments: one that does not fit traps before the others are copied and the globals are set",
+		lines:  map[string][]int{"core/linking": {440, 580}},
+	},
+	{
+		reason: "an exception of another instance is not caught",
+		lines: map[string][]int{
+			"core/try_table": {411, 412, 455}, "legacy/no_standard_eh": {89, 105}, "legacy/try_catch": {214, 245},
+		},
+	},
+	{
+		reason: "a module that would have changed another one's memory or table has more than one memory (see knownModules)",
+		lines:  map[string][]int{"core/linking0": {42}, "core/load1": {25, 26, 27, 28, 29}},
+	},
+}
