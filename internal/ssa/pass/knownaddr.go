@@ -130,27 +130,11 @@ func (known knownValues) value(v *ssa.Value) *ssa.Value {
 			return nil
 		}
 	}
-	if c = (&ssa.Value{Op: conversion(v), Type: v.Type, AuxInt: v.AuxInt, Args: args}); !foldValue(c) {
+	if c = (&ssa.Value{Op: v.Op, Type: v.Type, AuxInt: v.AuxInt, Aux: v.Aux, Args: args}); !foldValue(c) {
 		return nil
 	}
 	known[v] = c
 	return c
-}
-
-// conversion returns the op of v, for a conversion between 32 and 64 bits,
-// which the lowering makes a call of a helper, the one that foldValue knows.
-func conversion(v *ssa.Value) ssa.Op {
-	if v.Op == ssa.OpHelperCall {
-		switch v.Aux {
-		case "i64_extend_i32_s":
-			return ssa.OpExtend32To64S
-		case "i64_extend_i32_u":
-			return ssa.OpExtend32To64U
-		case "i32_wrap_i64":
-			return ssa.OpTrunc64To32
-		}
-	}
-	return v.Op
 }
 
 // reachLimit reports whether b, or a block that it dominates, has an access as
