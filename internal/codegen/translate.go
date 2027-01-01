@@ -3598,6 +3598,7 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32) (body *ast.BlockStmt, err
 		pass.DCE(ssaFn)
 	}
 	pass.FuseF16CvtStores(ssaFn, t.mod.Memory64())
+	pass.ComputeMasks(ssaFn)
 	pass.HideMemAddends(ssaFn, int64(largeConstThreshold))
 	pass.HideKnownAddresses(ssaFn, t.mod.Memory64(), largeConstThreshold, constAddrThreshold)
 	pass.DCE(ssaFn)
