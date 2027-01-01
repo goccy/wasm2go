@@ -137,8 +137,8 @@ func writeProgram(t *testing.T, bin []byte, opts transpile.Options, multi bool, 
 	asm = map[string]string{}
 	for name, data := range files {
 		write(pkgDir+"/"+name, data)
-		// An assembly file's text is in the file it includes, with the
-		// instructions it repeats behind macros.
+		// An assembly file's text is in the file it includes, with what its
+		// instructions repeat behind macros.
 		if base := filepath.Base(name); filepath.Ext(base) == ".h" {
 			text, _ := testfixture.ExpandAsmMacros(string(data))
 			asm[strings.TrimSuffix(base, ".h")+".s"] += text

@@ -15,6 +15,7 @@ import (
 	"sync"
 	"testing"
 	"unicode"
+	"unicode/utf8"
 )
 
 // The go commands that a test starts find a package in the build cache by its
@@ -178,7 +179,9 @@ func IsAsmIdentRune(r rune, i int) bool {
 // macro replaced by the macro's body, in which macros are replaced in
 // turn. Comments are copied as they are. It also returns the macros. A
 // test that reads the instructions of generated assembly reads them from
-// this text: the file names the instructions it repeats by macros.
+// this text: the file names what the instructions repeat by macros, and
+// has no blanks for the eye, which this text has where gc prints them:
+// after the mnemonic, and after each comma.
 func ExpandAsmMacros(src string) (string, map[string]string) {
 	macros := map[string]string{}
 	lines := strings.Split(src, "\n")
@@ -188,28 +191,49 @@ func ExpandAsmMacros(src string) (string, map[string]string) {
 			lines[i] = ""
 		}
 	}
-	var b strings.Builder
+	// A word is a run of an identifier's characters: an identifier, or what
+	// starts with a number.
+	isWord := func(tok string) bool {
+		r, _ := utf8.DecodeRuneInString(tok)
+		return IsAsmIdentRune(r, 1)
+	}
+	var toks []string
 	var expand func(code string)
 	expand = func(code string) {
 		rs := []rune(code)
 		for j := 0; j < len(rs); {
-			if !IsAsmIdentRune(rs[j], 0) {
-				b.WriteRune(rs[j])
-				j++
-				continue
-			}
 			k := j + 1
-			for k < len(rs) && IsAsmIdentRune(rs[k], k-j) {
+			for IsAsmIdentRune(rs[j], 1) && k < len(rs) && IsAsmIdentRune(rs[k], 1) {
 				k++
 			}
 			tok := string(rs[j:k])
 			if body, ok := macros[tok]; ok {
 				expand(body)
-			} else {
-				b.WriteString(tok)
+			} else if tok != " " && tok != "\t" {
+				toks = append(toks, tok)
 			}
 			j = k
 		}
+	}
+	var b strings.Builder
+	write := func() {
+		mnemonic := true // whether no operand has started
+		for i, tok := range toks {
+			if i > 0 && toks[i-1] == ";" {
+				mnemonic = true
+			} else if i > 0 && tok != ";" {
+				prev := toks[i-1]
+				switch {
+				case mnemonic && tok != ":" && tok != "." && prev != ".":
+					mnemonic = false
+					b.WriteByte(' ')
+				case prev == ",", isWord(prev) && isWord(tok):
+					b.WriteByte(' ')
+				}
+			}
+			b.WriteString(tok)
+		}
+		toks = toks[:0]
 	}
 	for i, ln := range lines {
 		if i > 0 {
@@ -220,6 +244,10 @@ func ExpandAsmMacros(src string) (string, map[string]string) {
 			code, comment = ln[:c], ln[c:]
 		}
 		expand(code)
+		write()
+		if code != "" && comment != "" {
+			b.WriteByte(' ')
+		}
 		b.WriteString(comment)
 	}
 	return b.String(), macros

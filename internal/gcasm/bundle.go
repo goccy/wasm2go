@@ -1576,8 +1576,8 @@ func buildPkg(
 	// the text that uses them, goes into the file it includes (see
 	// asmhost.Stub).
 	constraint := asmhost.AsmConstraint(mod, arch.name)
-	// The text is compacted first: that names the instructions it
-	// repeats by macros, which the header then defines with the others.
+	// The text is compacted first: that names what its instructions
+	// repeat by macros, which the header then defines with the others.
 	text := compactAsm(asmB.String(), macros)
 	head := "//go:build " + constraint + "\n\n#include \"textflag.h\"\n#include \"funcdata.h\"\n"
 	if len(fieldConsts) > 0 {
@@ -1856,10 +1856,11 @@ func crossChunkPullConflicts(pulled, spelled map[string]bool) []string {
 //     machine code. What goes is the line of an instruction within its
 //     function, in a traceback or a profile by line; the function and the
 //     address stay;
-//   - with each instruction the file repeats named by a macro, where
-//     that makes the file shorter (see instructionMacros). The macros are
-//     added to macros, for the file's header to define; a file without
-//     macros (nil) spells every instruction.
+//   - with what these repeat named by macros, where that makes the file
+//     shorter, and without blanks the assembler does not need (see
+//     asmText). The macros are added to macros, for the file's header to
+//     define; a file without macros (nil) has its instructions as they
+//     are.
 //
 // A body is the lines after a TEXT line up to an empty one. A body that
 // holds a comment, a preprocessor line or a continued line (assembly a
@@ -1898,30 +1899,21 @@ func compactAsm(asm string, macros asmMacros) string {
 		lines[i] = strings.TrimPrefix(lines[i], "\t")
 	}
 
-	var named map[string]string
+	var text *asmText // the lines of the joinable bodies, if macros can name them
 	if macros != nil {
-		count := map[string]int{}
-		for i, bd := range bodies {
-			for j := i + 1; bd.joinable && j < bd.end; j++ {
-				if macroNamesInstruction(lines[j]) {
-					count[lines[j]]++
+		text = newAsmText()
+		rest := []string{macros.defines()}
+		for i := 0; i < len(lines); i++ {
+			rest = append(rest, lines[i])
+			if bd := bodies[i]; bd.joinable {
+				for _, l := range lines[i+1 : bd.end] {
+					text.add(l)
 				}
+				i = bd.end - 1
 			}
 		}
-		// The names already in the file: its identifiers, and its symbol
-		// macros with the identifiers of their bodies.
-		taken := map[string]bool{}
-		for name, body := range macros {
-			taken[name] = true
-			asmIdentifiers(taken, body)
-		}
-		for _, line := range lines {
-			asmIdentifiers(taken, line)
-		}
-		named = instructionMacros(count, taken)
-		for instr, macro := range named {
-			macros[macro] = instr
-		}
+		text.reserve(strings.Join(rest, "\n"))
+		text.nameRepeats(macros)
 	}
 
 	var b strings.Builder
@@ -1941,14 +1933,14 @@ func compactAsm(asm string, macros asmMacros) string {
 			sep = ';'
 		}
 		for j := i + 1; j < bd.end; j++ {
-			l := lines[j]
 			if j > i+1 {
 				b.WriteByte(sep)
 			}
-			if macro, ok := named[l]; ok && bd.joinable {
-				l = macro
+			if text != nil && bd.joinable {
+				text.writeNext(&b)
+			} else {
+				b.WriteString(lines[j])
 			}
-			b.WriteString(l)
 		}
 		if bd.end > i+1 {
 			b.WriteByte('\n')
