@@ -1,0 +1,40 @@
+name: Benchmark
+
+# The speed of translated vector code on real amd64 and arm64 machines, next to
+# that of other engines. The table is in the summary of the run. Nothing fails
+# because of a time: those of shared machines differ from run to run.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - benchmark/**
+      - internal/vecasm/**
+      - internal/codegen/vector_asm.go
+      - Makefile
+      - .github/workflows/benchmark.yml
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Benchmark
+        shell: bash
+        run: |
+          make benchmark | tee output.txt
+          { echo '```'; sed -n '/^goos/,$p' output.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
