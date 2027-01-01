@@ -36,32 +36,15 @@ var (
 	}
 )
 
-// operand returns the value for v, of whose register an instruction reads 32 bits
-// if v is an i32: they may be the lower ones of an i64.
-func (s *selector) operand(v *ssa.Value) *value {
-	if v.Type == ssa.TypeI32 {
-		v = resolve(v)
-		for s.only(v) && (v.Op == ssa.OpTrunc64To32 || v.Op == ssa.OpHelperCall && v.Aux == "i32_wrap_i64") {
-			v = resolve(v.Args[0])
-		}
-	}
-	return s.use(v)
-}
-
 // binary selects op for v. Its last operand comes first in the text.
-func (s *selector) binary(v *ssa.Value, op string) { s.shifted(v, op, v.Args[0], v.Args[1], "") }
+func (s a64) binary(v *ssa.Value, op string) { s.shifted(v, op, v.Args[0], v.Args[1], "") }
 
 // shifted selects op for v with the operands x and y, of which the last one is
 // shifted as shift says.
-func (s *selector) shifted(v *ssa.Value, op string, x, y *ssa.Value, shift string) {
+func (s a64) shifted(v *ssa.Value, op string, x, y *ssa.Value, shift string) {
 	s.add(&inst{dst: s.result(v), args: []*value{s.operand(x), s.operand(y)}, write: func(w *writer, d reg, a []reg) {
 		w.op(op, a[1].String()+shift, a[0].String(), d.String())
 	}})
-}
-
-// unary selects what write writes for v, which has one argument that counts.
-func (s *selector) unary(v, x *ssa.Value, write func(w *writer, d, n reg)) {
-	s.add(&inst{dst: s.result(v), args: []*value{s.operand(x)}, write: func(w *writer, d reg, a []reg) { write(w, d, a[0]) }})
 }
 
 // immediate returns the instruction and the operand for op with the constant k,
@@ -99,36 +82,9 @@ func isMask(k uint64, size int) bool {
 	return k != 0 && k != all && (run(k) || run(^k&all))
 }
 
-// ones returns the integer of type t with all bits set.
-func ones(t ssa.Type) uint64 { return ^uint64(0) >> (64 - bitsOf(t)) }
-
-// bitsOf returns the size of an integer of type t.
-func bitsOf(t ssa.Type) int {
-	if t == ssa.TypeI64 {
-		return 64
-	}
-	return 32
-}
-
-// constantArg returns the constant among the two arguments of v, and the other
-// one. The last one may be any if the operation is none that lets them change
-// places.
-func constantArg(v *ssa.Value) (x *ssa.Value, k uint64, ok bool) {
-	if c, ok := constantOf(v.Args[1]); ok {
-		return v.Args[0], c.lo, true
-	}
-	switch v.Op {
-	case ssa.OpAdd32, ssa.OpAdd64, ssa.OpMul32, ssa.OpMul64, ssa.OpAnd32, ssa.OpAnd64, ssa.OpOr32, ssa.OpOr64, ssa.OpXor32, ssa.OpXor64:
-		if c, ok := constantOf(v.Args[0]); ok {
-			return v.Args[1], c.lo, true
-		}
-	}
-	return nil, 0, false
-}
-
 // withShift returns the argument and the bits of v, which is a shift that an
 // instruction for the type t can do with its last operand.
-func (s *selector) withShift(v *ssa.Value, t ssa.Type) (x *ssa.Value, shift string, ok bool) {
+func (s a64) withShift(v *ssa.Value, t ssa.Type) (x *ssa.Value, shift string, ok bool) {
 	v = resolve(v)
 	sign, ok := map[ssa.Op]string{
 		ssa.OpShl32: "<<", ssa.OpShl64: "<<", ssa.OpShrU32: ">>", ssa.OpShrU64: ">>", ssa.OpShrS32: "->", ssa.OpShrS64: "->",
@@ -142,7 +98,7 @@ func (s *selector) withShift(v *ssa.Value, t ssa.Type) (x *ssa.Value, shift stri
 
 // integer selects the instruction of an operation on two integers, which can do
 // the work of one that an operand comes from, too.
-func (s *selector) integer(v *ssa.Value) {
+func (s a64) integer(v *ssa.Value) {
 	if x, k, ok := constantArg(v); ok && s.withConstant(v, x, k) {
 		return
 	}
@@ -197,7 +153,7 @@ var combinations = map[ssa.Op]struct{ product, not string }{
 
 // withConstant selects the instruction of an operation on x and the constant k,
 // and reports whether there is one.
-func (s *selector) withConstant(v, x *ssa.Value, k uint64) bool {
+func (s a64) withConstant(v, x *ssa.Value, k uint64) bool {
 	size := uint64(bitsOf(v.Type))
 	switch v.Op {
 	case ssa.OpXor32, ssa.OpXor64:
@@ -231,9 +187,7 @@ func (s *selector) withConstant(v, x *ssa.Value, k uint64) bool {
 	return ok
 }
 
-// compute selects the instructions of an operation that neither calls nor uses
-// a global.
-func (s *selector) compute(v *ssa.Value) {
+func (s a64) compute(v *ssa.Value) {
 	if op, ok := loads[v.Op]; ok {
 		if narrow, ok := loads32[v.Op]; ok && v.Type == ssa.TypeI32 {
 			op = narrow
@@ -270,12 +224,12 @@ func (s *selector) compute(v *ssa.Value) {
 }
 
 // named selects the instruction op for v, with the operands first, and then x.
-func (s *selector) named(v, x *ssa.Value, op string, first ...string) {
+func (s a64) named(v, x *ssa.Value, op string, first ...string) {
 	s.unary(v, x, func(w *writer, d, n reg) { w.op(op, append(first[:len(first):len(first)], n.String(), d.String())...) })
 }
 
 // set selects the instructions that make the condition v an integer.
-func (s *selector) set(v *ssa.Value) {
+func (s a64) set(v *ssa.Value) {
 	t, _ := s.comparison(v)
 	s.add(&inst{dst: s.result(v), args: t.args, write: func(w *writer, d reg, a []reg) {
 		t.set(w, a)
@@ -284,7 +238,7 @@ func (s *selector) set(v *ssa.Value) {
 }
 
 // scalar selects the instructions of a helper that works on integers or floats.
-func (s *selector) scalar(v *ssa.Value) {
+func (s a64) scalar(v *ssa.Value) {
 	if op, ok := unaryHelpers[v.Aux]; ok {
 		s.named(v, v.Args[0], op)
 		return
@@ -350,14 +304,7 @@ func (s *selector) scalar(v *ssa.Value) {
 	s.fail("%v", v.Aux)
 }
 
-type division struct{ signed, rem bool }
-
-var divisions = map[any]division{
-	"i32_div_s": {signed: true}, "i64_div_s": {signed: true}, "i32_div_u_s": {}, "i64_div_u_s": {},
-	"i32_rem_s": {signed: true, rem: true}, "i64_rem_s": {signed: true, rem: true}, "i32_rem_u_s": {rem: true}, "i64_rem_u_s": {rem: true},
-}
-
-func (s *selector) divide(v *ssa.Value, div division, size string) {
+func (s a64) divide(v *ssa.Value, div division, size string) {
 	k, isConst := constantOf(v.Args[1])
 	if isConst && !div.signed && bits.OnesCount64(k.lo) == 1 {
 		n, op := uint64(bits.TrailingZeros64(k.lo)), "LSR"
@@ -371,14 +318,7 @@ func (s *selector) divide(v *ssa.Value, div division, size string) {
 		s.unary(v, v.Args[0], func(w *writer, d, x reg) { w.op(op+size, imm(n), x.String(), d.String()) })
 		return
 	}
-	minusOne := ^uint64(0) >> (64 - bitsOf(v.Type))
-	var zero, overflow Callee
-	if !isConst || k.lo == 0 {
-		zero = s.helper("wasm_trap_div_zero")
-	}
-	if div.signed && !div.rem && (!isConst || k.lo == minusOne) {
-		overflow = s.helper("wasm_trap_int_overflow")
-	}
+	zero, overflow := s.traps(v, div)
 	op := "UDIV"
 	if div.signed {
 		op = "SDIV"

@@ -47,14 +47,35 @@ type constant struct {
 	lo, hi uint64
 }
 
+// lowering selects the instructions that each architecture has its own for.
+type lowering interface {
+	// compute selects the instructions of an operation that neither calls nor uses
+	// a global.
+	compute(v *ssa.Value)
+	// choose selects the instruction that makes v what then is if cond is not zero,
+	// and what els is otherwise.
+	choose(v, cond, then, els *ssa.Value)
+	// branch returns what jumps to a label if cond is not zero, or with not if it
+	// is, and the arguments for it.
+	branch(cond *ssa.Value) ([]*value, func(w *writer, a []reg, not bool, label string))
+	// These select an operation on lanes: a vector whose lanes all are the
+	// argument, the lane i, a vector with another lane i, and a shift.
+	splat(v *ssa.Value, l lane)
+	extract(v *ssa.Value, l lane, i uint32)
+	replace(v *ssa.Value, l lane, i uint32)
+	shiftLanes(v *ssa.Value, l lane, kind shiftKind)
+}
+
 // selector turns the SSA form of a function into instructions. It goes through a
 // block from its end to its start: when it comes to an operation, it knows
 // whether anything needs its value, as an instruction may do the work of the
 // operations that its arguments come from, too.
 type selector struct {
-	env *Env
-	out *function
-	err error
+	lowering
+	arch *architecture
+	env  *Env
+	out  *function
+	err  error
 
 	values []*value // by ValueID
 	uses   []int    // by ValueID
@@ -180,6 +201,52 @@ func (s *selector) add(in *inst) {
 	s.insts = append(s.insts, in)
 }
 
+// base is the address of what is off bytes from an address of the program, which
+// several instructions of a block use.
+type base struct {
+	*inst
+	of    *value
+	off   uint64
+	first int // the place among the instructions of the block of the first use
+}
+
+// ordered returns the instructions of the block from the first to the last one,
+// with what makes each base before its first use.
+func (s *selector) ordered() []*inst {
+	slices.SortStableFunc(s.made, func(x, y *base) int { return y.first - x.first })
+	out := make([]*inst, 0, len(s.insts)+len(s.made))
+	for i, in := range slices.Backward(s.insts) {
+		for len(s.made) > 0 && s.made[0].first == i {
+			out = append(out, s.made[0].inst)
+			s.made = s.made[1:]
+		}
+		out = append(out, in)
+	}
+	return out
+}
+
+// place returns the value with the address of what is off bytes from the start of
+// the memory.
+func (s *selector) place(off uint64) *value {
+	if off == 0 {
+		return s.memory
+	}
+	v := s.places[off]
+	if v == nil {
+		v = s.out.newValue(ssa.TypeI64)
+		v.origin = s.memory
+		v.remake = func(w *writer, d, from reg) {
+			if from == noReg {
+				s.memory.remake(w, d, noReg)
+				from = d
+			}
+			w.add(d, from, off)
+		}
+		s.places[off] = v
+	}
+	return v
+}
+
 // helper notes that the function calls the helper of that name.
 func (s *selector) helper(name string) Callee {
 	if !slices.Contains(s.out.helpers, name) {
@@ -197,8 +264,8 @@ func (s *selector) global(index uint32, t ssa.Type) func(w *writer, m reg) strin
 		if !pointer {
 			return w.reach(t, field)
 		}
-		w.load(ssa.TypeI64, scratch, field)
-		return fmt.Sprintf("(%s)", scratch)
+		w.load(ssa.TypeI64, w.arch.scratch, field)
+		return fmt.Sprintf("(%s)", w.name(w.arch.scratch))
 	}
 }
 
@@ -236,28 +303,25 @@ var threeInts = ssa.FuncSig{Params: []ssa.Type{ssa.TypeI32, ssa.TypeI32, ssa.Typ
 
 // call selects the call v of a function that gets the instance, too.
 func (s *selector) call(c Callee, sig ssa.FuncSig, v *ssa.Value) {
-	if len(sig.Results) > 1 || !fits(sig.Params) || !fits(sig.Results) {
-		s.fail("a call with several results or references")
+	if !fits(sig) {
+		s.fail("a call with several results, references or too many arguments")
 		return
 	}
 	at := frameOf(sig)
 	s.out.outArgs = max(s.out.outArgs, (at.size+7)&^7)
 	if s.needed[v.ID] {
 		s.add(&inst{dst: s.result(v), write: func(w *writer, d reg, _ []reg) {
-			w.load(sig.Results[0], d, w.reach(sig.Results[0], outArg(at.result)))
+			w.load(sig.Results[0], d, w.reach(sig.Results[0], w.outArg(at.result)))
 		}})
 	}
 	s.add(&inst{call: true, write: func(w *writer, _ reg, _ []reg) { w.call(c) }})
 	for i, t := range sig.Params {
 		s.add(&inst{args: []*value{s.use(v.Args[i])}, write: func(w *writer, _ reg, a []reg) {
-			w.store(t, w.reach(t, outArg(at.params[i])), a[0])
+			w.store(t, w.reach(t, w.outArg(at.params[i])), a[0])
 		}})
 	}
-	s.add(&inst{args: []*value{s.instance}, write: func(w *writer, _ reg, a []reg) { w.store(ssa.TypeI64, outArg(0), a[0]) }})
+	s.add(&inst{args: []*value{s.instance}, write: func(w *writer, _ reg, a []reg) { w.store(ssa.TypeI64, w.outArg(0), a[0]) }})
 }
-
-// outArg is the operand for what is at off in the arguments of a call.
-func outArg(off int) string { return fmt.Sprintf("%d(%s)", outArgs+off, stackPointer) }
 
 // frame is where the arguments of a function and its result are, from the first
 // argument on, which is the instance.
@@ -292,22 +356,34 @@ func frameOf(sig ssa.FuncSig) (f frame) {
 	return f
 }
 
-// fits reports whether every type is one that a register can hold.
-func fits(types []ssa.Type) bool {
-	return !slices.ContainsFunc(types, func(t ssa.Type) bool { return t == ssa.TypeRef || t == ssa.TypeTuple })
+// MaxArgs is a size of arguments and result with which assembly can call a
+// function that has its Go body. The compiler's wrapper for such a call has them
+// in its frame and does not test the stack, and the linker allows 792 bytes to all
+// functions that do not and call each other.
+const MaxArgs = 700
+
+// fits reports whether this can be the signature of a function with assembly of
+// its own, or of one that it calls: with no more than one result, types that a
+// register can hold, and not too many parameters.
+func fits(sig ssa.FuncSig) bool {
+	return len(sig.Results) <= 1 && !slices.ContainsFunc(slices.Concat(sig.Params, sig.Results), isObject) && frameOf(sig).size <= MaxArgs
 }
 
+// isObject reports whether no register can hold a value of type t.
+func isObject(t ssa.Type) bool { return t == ssa.TypeRef || t == ssa.TypeTuple }
+
 // selectFunc selects the instructions of f.
-func selectFunc(f *ssa.Func, env *Env) (*function, error) {
-	if len(f.Sig.Results) > 1 || !fits(f.Sig.Params) || !fits(f.Sig.Results) || f.MutableLocals || len(f.TryRegions) > 0 {
-		return nil, Unsupported("several results, references or exceptions")
+func selectFunc(f *ssa.Func, env *Env, arch *architecture) (*function, error) {
+	if !fits(f.Sig) || f.MutableLocals || len(f.TryRegions) > 0 {
+		return nil, Unsupported("several results, references, exceptions or too many parameters")
 	}
 	at := frameOf(f.Sig)
 	s := &selector{
-		env: env, out: &function{args: at.size}, consts: map[constant]*value{}, results: f.Sig.Results,
+		arch: arch, env: env, out: &function{args: at.size}, consts: map[constant]*value{}, results: f.Sig.Results,
 		values: make([]*value, len(f.Values)), uses: make([]int, len(f.Values)), needed: make([]bool, len(f.Values)),
 		places: map[uint64]*value{}, products: map[*ssa.Value]*products{}, summed: map[*ssa.Value]bool{},
 	}
+	s.lowering = arch.lowering(s)
 	s.instance = s.out.newValue(ssa.TypeI64)
 	s.instance.remake = func(w *writer, d, _ reg) { w.load(ssa.TypeI64, d, "m+0(FP)") }
 	s.memory = s.out.newValue(ssa.TypeI64)
@@ -390,7 +466,7 @@ func (s *selector) count(f *ssa.Func) {
 	}
 	for _, b := range f.Blocks {
 		for _, v := range b.Values {
-			if !fits([]ssa.Type{v.Type}) {
+			if isObject(v.Type) {
 				s.fail("%v", v.Type)
 			}
 			if v != resolve(v) {
@@ -508,14 +584,14 @@ func (s *selector) leave(b *ssa.Block, out *block, result int) {
 		trap := s.helper("wasm_trap_unreachable")
 		out.term = &inst{write: func(w *writer, _ reg, _ []reg) { w.callTrap(trap) }}
 	case ssa.BlockIf:
-		t := s.test(b.Control)
-		out.term = &inst{args: t.args, write: func(w *writer, _ reg, a []reg) {
+		args, jump := s.branch(b.Control)
+		out.term = &inst{args: args, write: func(w *writer, _ reg, a []reg) {
 			then, els := w.goal(out.succs[0]), w.goal(out.succs[1])
 			if then == w.next {
-				t.not().jump(w, a, w.label(els))
+				jump(w, a, true, w.label(els))
 				return
 			}
-			t.jump(w, a, w.label(then))
+			jump(w, a, false, w.label(then))
 			w.jump(els)
 		}}
 	case ssa.BlockBrTable:

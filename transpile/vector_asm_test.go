@@ -655,8 +655,8 @@ func farVectors() string {
     (local.set $v (v128.xor (local.get $v) (i64x2.add (global.get $farA) (i64x2.shl (global.get $farB) (i32.const 20)))))
     (v128.store (i32.const 16) (local.get $v))
     (i64.sub (i64x2.extract_lane 0 (local.get $v)) (i64x2.extract_lane 1 (local.get $v))))`,
-		strings.Repeat("(global i64 (i64.const 0))", 600), strings.Repeat("i64 ", 600),
-		strings.Repeat("(local.get $n)", 600), strings.Repeat("(local.get $n)", 600))
+		strings.Repeat("(global i64 (i64.const 0))", 600), strings.Repeat("i64 ", 36),
+		strings.Repeat("(local.get $n)", 36), strings.Repeat("(local.get $n)", 36))
 }
 
 // controlWat has functions whose control flow, calls and globals have all that
@@ -834,53 +834,68 @@ var controlWat = `(module
 
   ` + manyLocals() + `)`
 
-// requireVectorAsm requires that the assembly for arm64 has want functions that
-// compute with vectors and are not made from their Go bodies. An output in one
-// package has the assembly for the architecture of the test only.
+// requireVectorAsm requires that the assembly has want functions that compute
+// with vectors and are not made from their Go bodies. An output in one package has
+// the assembly for the architecture of the test only.
 func requireVectorAsm(t *testing.T, want int, outputs ...map[string]string) {
 	t.Helper()
+	requireVectorAsmOf(t, map[string]int{"amd64": want, "arm64": want}, outputs...)
+}
+
+// requireVectorAsmOf is requireVectorAsm with a number for each architecture.
+func requireVectorAsmOf(t *testing.T, wanted map[string]int, outputs ...map[string]string) {
+	t.Helper()
 	for _, asm := range outputs {
-		if asm["arm64.s"] == "" && asm["amd64.s"] != "" {
-			continue
-		}
-		var got []string
-		for f := range strings.SplitSeq(asm["arm64.s"], "TEXT ") {
-			if strings.Contains(f, "const_wasm2goAtM(") {
-				name, _, _ := strings.Cut(f, "(")
-				got = append(got, name)
+		for arch, want := range wanted {
+			file := arch + ".s"
+			if asm[file] == "" && arch != runtime.GOARCH {
+				continue
 			}
-		}
-		if len(got) != want {
-			t.Errorf("%d functions have assembly of their own, not %d: %s", len(got), want, got)
+			var got []string
+			for f := range strings.SplitSeq(asm[file], "TEXT ") {
+				if strings.Contains(f, "const_wasm2goAtM(") {
+					name, _, _ := strings.Cut(f, "(")
+					got = append(got, name)
+				}
+			}
+			if len(got) != want {
+				t.Errorf("%s: %d functions have assembly of their own, not %d: %s", file, len(got), want, got)
+			}
 		}
 	}
 }
 
 // TestVectorAsmVet requires that the names, offsets and sizes of the arguments
-// in the assembly are those of the Go declarations. go vet does not look into
-// macros, so the assembly is spelled out for it.
+// in the assembly are those of the Go declarations. go vet looks neither into
+// macros nor past the first instruction of a line, so the assembly is spelled out
+// for it.
 func TestVectorAsmVet(t *testing.T) {
-	if runtime.GOARCH != "arm64" {
-		t.Skip("only arm64 has such assembly")
-	}
 	t.Parallel()
 	wat := strings.TrimSuffix(controlWat, ")") + farVectors() + ")"
 	dir, asm := writeProgram(t, testfixture.WasmOf(t, wat), transpile.Options{}, false, "package main\n\nfunc main() {}\n")
-	text := "//go:build arm64\n\n#include \"textflag.h\"\n#include \"funcdata.h\"\n#include \"go_asm.h\"\n" + asm["arm64.s"]
-	if err := os.WriteFile(filepath.Join(dir, "pkg", "arm64.s"), []byte(text), 0o644); err != nil {
+	file := runtime.GOARCH + ".s"
+	if asm[file] == "" {
+		t.Skip("there is no assembly for this architecture")
+	}
+	text := "//go:build " + runtime.GOARCH + "\n\n#include \"textflag.h\"\n#include \"funcdata.h\"\n#include \"go_asm.h\"\n" + strings.ReplaceAll(asm[file], ";", "\n")
+	if err := os.WriteFile(filepath.Join(dir, "pkg", file), []byte(text), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	env := append(os.Environ(), "GOARCH="+runtime.GOARCH)
 	cmd := exec.Command("go", "vet", "-asmdecl", "./pkg")
-	cmd.Dir, cmd.Env = dir, append(os.Environ(), "GOARCH=arm64")
+	cmd.Dir, cmd.Env = dir, env
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Errorf("%v\n%s", err, out)
+	}
+	if runtime.GOARCH != "arm64" {
+		return // no other assembler makes pools
 	}
 
 	// In a large function, the assembler could put a pool of constants between the
 	// jumps of a table. In others it is at the end: words after the last
 	// instruction.
 	cmd = exec.Command("go", "build", "-asmflags=-S", "./pkg")
-	cmd.Dir, cmd.Env = dir, append(os.Environ(), "GOARCH=arm64")
+	cmd.Dir, cmd.Env = dir, env
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
@@ -1024,20 +1039,25 @@ func run(name string, f func(x, y int32) int64) {
 }
 `)
 	requireVectorAsm(t, len(names), single, multi)
-	if runtime.GOARCH != "arm64" {
+	// A shuffle looks up its bytes in a table only if no instruction makes them.
+	arch, ok := map[string]struct{ symbol, direct string }{
+		"amd64": {"TEXT ·fn%davx(", "none zip extract"},
+		"arm64": {"TEXT ·fn%d(", "none zip unzip transpose splat insert reverse extract"},
+	}[runtime.GOARCH]
+	if !ok {
 		return
 	}
-	// A shuffle looks up its bytes in a table only if no instruction makes them.
 	for i, name := range names {
-		if !strings.HasPrefix(name, "shuffle ") {
+		kind, isShuffle := strings.CutPrefix(name, "shuffle ")
+		if !isShuffle || kind != "table" && !slices.Contains(strings.Fields(arch.direct), kind) {
 			continue
 		}
-		_, body, _ := strings.Cut(single["arm64.s"], fmt.Sprintf("TEXT ·fn%d(", i))
+		_, body, _ := strings.Cut(single[runtime.GOARCH+".s"], fmt.Sprintf(arch.symbol, i))
 		body, _, ok := strings.Cut(body, "TEXT ")
 		if !ok {
 			t.Fatalf("no assembly for %s", name)
 		}
-		tables := false
+		tables := strings.Contains(body, "VPSHUFB")
 		for inst := range strings.FieldsFuncSeq(body, func(r rune) bool { return r == ';' || r == '\n' }) {
 			if hex, ok := strings.CutPrefix(strings.TrimSpace(inst), "WORD $0x"); ok {
 				op, err := strconv.ParseUint(hex, 16, 32)
@@ -1047,7 +1067,7 @@ func run(name string, f func(x, y int32) int64) {
 				tables = tables || op&0xffe0dc00 == 0x4e000000 // TBL with one register or two
 			}
 		}
-		if want := name == "shuffle table"; tables != want {
+		if want := kind == "table"; tables != want {
 			t.Errorf("%s: looks up bytes in a table: %v, not %v", name, tables, want)
 		}
 	}
@@ -1160,9 +1180,6 @@ func printTrap() {
 // TestVectorAsmFarVectors runs functions whose vectors are far from what their
 // places are relative to.
 func TestVectorAsmFarVectors(t *testing.T) {
-	if runtime.GOARCH != "arm64" {
-		t.Skip("elsewhere Go's linker refuses assembly that calls a Go function with so many parameters")
-	}
 	single, multi := requireSameAsPure(t, testfixture.WasmOf(t, "(module (memory 1)"+farVectors()+")"), transpile.Options{}, `package main
 
 import (
@@ -1179,4 +1196,64 @@ func main() {
 }
 `)
 	requireVectorAsm(t, 2, single, multi)
+}
+
+// TestVectorAsmManyParameters calls a function with a vector and many other
+// parameters, directly, through a table and from Go. Its body for a CPU without
+// AVX is Go code, for which the compiler has wrappers with all the parameters in
+// their frames, and the linker limits what these take together.
+func TestVectorAsmManyParameters(t *testing.T) {
+	for n, want := range map[int]map[string]int{
+		37: {"amd64": 2, "arm64": 2},
+		80: {"amd64": 1, "arm64": 2}, // on amd64 the caller alone has assembly
+	} {
+		t.Run(strconv.Itoa(n), func(t *testing.T) {
+			bin, mainSrc := manyParameters(t, n)
+			single, multi := requireSameAsPure(t, bin, transpile.Options{}, mainSrc)
+			requireVectorAsmOf(t, want, single, multi)
+		})
+	}
+	// With these, assembly cannot call Go code at all, which the output in several
+	// packages does for every function that has a Go body.
+	t.Run("100", func(t *testing.T) {
+		t.Parallel()
+		bin, mainSrc := manyParameters(t, 100)
+		dir, asm := writeProgram(t, bin, transpile.Options{}, false, mainSrc)
+		requireOutput(t, dir, pureOutput(t, bin, transpile.Options{}, mainSrc))
+		requireVectorAsm(t, 0, asm)
+	})
+}
+
+// manyParameters returns a module with a function that has n parameters and two
+// more, and a program that calls it.
+func manyParameters(t *testing.T, n int) (bin []byte, mainSrc string) {
+	t.Helper()
+	args := strings.Repeat("(local.get $n)", n)
+	bin = testfixture.WasmOf(t, fmt.Sprintf(`(module (memory 1) (table funcref (elem $many))
+  (type $many (func (param i64) (param %[1]s) (param v128) (result v128)))
+  (func $many (export "many") (param $n i64) (param %[1]s) (param $v v128) (result v128)
+    (if (result v128) (i64.eqz (local.get $n))
+      (then (v128.load (i32.const 0)))
+      (else (i64x2.add (local.get $v) (call $many (i64.sub (local.get $n) (i64.const 1)) %[2]s (v128.not (local.get $v)))))))
+  (func (export "calls") (param $n i64) (param $v v128) (result v128)
+    (v128.store (i32.const 0) (local.get $v))
+    (call $many (local.get $n) %[2]s (v128.not (local.get $v))))
+  (func (export "indirect") (param $n i64) (param $v v128) (result v128)
+    (call_indirect (type $many) (local.get $n) %[2]s (local.get $v) (i32.const 0))))`,
+		strings.Repeat("i64 ", n), args))
+	return bin, `package main
+
+import (
+	"fmt"
+
+	"prog/pkg"
+)
+
+func main() {
+	m := pkg.New()
+	fmt.Println($CALL{Calls}(5, [2]uint64{6, 7}))
+	fmt.Println($CALL{Indirect}(4, [2]uint64{8, 9}))
+	fmt.Println($CALL{Many}(5, ` + strings.Repeat("5, ", n) + `[2]uint64{6, 7}))
+}
+`
 }

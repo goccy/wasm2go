@@ -2,30 +2,49 @@ package vecasm
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
 	"github.com/goccy/wasm2go/internal/ssa"
 )
 
-// Func is a function with its instructions and their registers.
-type Func struct {
-	f *function
-	a *allocation
+// architecture is what is different for each processor.
+type architecture struct {
+	target
+	scratch      reg    // an integer register that is not in regs, for one instruction
+	stackPointer string // as an operand
+	outArgs      int    // where the arguments of a call begin, from the stack pointer
+	lowering     func(*selector) lowering
+	instructions func(*writer) instructions
 }
 
-// Compile selects the instructions of f and allocates their registers. An error
-// says what there is no assembly for.
-func Compile(f *ssa.Func, env *Env) (*Func, error) {
-	out, err := selectFunc(f, env)
+// architectures has those that there is an assembly for, by their names in Go.
+var architectures = map[string]*architecture{"amd64": &amd64, "arm64": &arm64}
+
+// Architectures returns the names of the architectures that Compile knows.
+func Architectures() []string { return slices.Sorted(maps.Keys(architectures)) }
+
+// Func is a function with its instructions and their registers.
+type Func struct {
+	arch *architecture
+	f    *function
+	a    *allocation
+}
+
+// Compile selects the instructions of f for the architecture goarch and allocates
+// their registers. An error says what there is no assembly for.
+func Compile(f *ssa.Func, env *Env, goarch string) (*Func, error) {
+	arch := architectures[goarch]
+	out, err := selectFunc(f, env, arch)
 	if err != nil {
 		return nil, err
 	}
-	a, err := allocate(out, &arm64)
+	a, err := allocate(out, &arch.target)
 	if err != nil {
 		return nil, err
 	}
-	return &Func{f: out, a: a}, nil
+	return &Func{arch: arch, f: out, a: a}, nil
 }
 
 // Helpers returns the names of the helpers that f calls.
@@ -35,15 +54,19 @@ func (f *Func) Helpers() []string { return f.f.helpers }
 // instance, which the package of an assembly body has to declare.
 func FieldConst(field string) string { return "wasm2goAt" + field }
 
+// ArgBytes returns the size of the arguments and the result.
+func (f *Func) ArgBytes() int { return f.f.args }
+
 // Text returns f in Go's assembly as the function of the given name, and the
 // fields of the instance that it uses. symbol returns the operand for a callee,
 // and data the one for bytes that are in the memory of the program.
 func (f *Func) Text(name string, symbol func(Callee) (string, error), data func([]byte) string) (text string, fields []string, err error) {
-	w := &writer{f: f.f, a: f.a, symbol: symbol, data: data, goals: make([]*block, len(f.f.blocks)), named: make([]bool, len(f.f.blocks))}
+	w := &writer{arch: f.arch, f: f.f, a: f.a, symbol: symbol, data: data, goals: make([]*block, len(f.f.blocks)), named: make([]bool, len(f.f.blocks))}
+	w.instructions = f.arch.instructions(w)
 	size := f.f.outArgs
 	if f.a.size > 0 {
-		w.slots = (outArgs + size + 15) &^ 15
-		size = w.slots - outArgs + f.a.size
+		w.slots = (f.arch.outArgs + size + 15) &^ 15
+		size = w.slots - f.arch.outArgs + f.a.size
 	}
 
 	var written []*block
@@ -94,9 +117,30 @@ func (f *Func) Text(name string, symbol func(Callee) (string, error), data func(
 	return out.String(), w.fields, nil
 }
 
+// instructions writes what each architecture has its own instructions for.
+type instructions interface {
+	name(r reg) string // as an operand
+	// load and store move a value between a register and memory, and move between
+	// registers, of which one may be a vector register for an integer.
+	load(kind ssa.Type, d reg, from string)
+	store(kind ssa.Type, to string, s reg)
+	move(kind ssa.Type, d, s reg)
+	// reach returns the operand with which load and store get to what is in memory
+	// there. It may use the scratch register.
+	reach(kind ssa.Type, there string) string
+	constant(c constant, d reg)
+	// add writes what adds off to n, for an address.
+	add(d, n reg, off uint64)
+	// table goes to the block of to that x, an i32, counts, or to def if there is
+	// none.
+	table(x reg, to []*block, def *block)
+}
+
 // writer writes the instructions of a function.
 type writer struct {
 	strings.Builder
+	instructions
+	arch   *architecture
 	f      *function
 	a      *allocation
 	symbol func(Callee) (string, error)
@@ -106,6 +150,7 @@ type writer struct {
 	slots  int      // where the slots begin, from the stack pointer
 	goals  []*block // by block: what goal returns
 	named  []bool   // by block: whether something jumps to it
+	locals int      // how many labels local returned
 	next   *block   // the one that is written after the block at hand
 	traps  []Callee // the helpers to whose calls something jumps
 	fields []string
@@ -125,8 +170,14 @@ func (w *writer) op(name string, operands ...string) {
 	w.text("\n")
 }
 
+// atStack is the operand for what is off bytes from the stack pointer.
+func (w *writer) atStack(off int) string { return fmt.Sprintf("%d(%s)", off, w.arch.stackPointer) }
+
+// outArg is the operand for what is at off in the arguments of a call.
+func (w *writer) outArg(off int) string { return w.atStack(w.arch.outArgs + off) }
+
 func (w *writer) step(s step) {
-	slot := func() string { return fmt.Sprintf("%d(%s)", w.slots+w.a.slots[s.v.id], stackPointer) }
+	slot := func() string { return w.atStack(w.slots + w.a.slots[s.v.id]) }
 	switch s.op {
 	case stepInst:
 		s.in.write(w, s.d, s.args)
@@ -157,6 +208,12 @@ func (w *writer) goal(b *block) *block {
 func (w *writer) label(b *block) string {
 	w.named[b.id] = true
 	return fmt.Sprintf("L%d", b.id)
+}
+
+// local returns a label for a jump within an instruction of the form.
+func (w *writer) local() string {
+	w.locals++
+	return fmt.Sprintf("N%d", w.locals)
 }
 
 // jump goes to b at the end of a block.
@@ -194,5 +251,5 @@ func (w *writer) field(name string, m reg) string {
 	if !slices.Contains(w.fields, name) {
 		w.fields = append(w.fields, name)
 	}
-	return fmt.Sprintf("const_%s(%s)", FieldConst(name), m)
+	return fmt.Sprintf("const_%s(%s)", FieldConst(name), w.name(m))
 }

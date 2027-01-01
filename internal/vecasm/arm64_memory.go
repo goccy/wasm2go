@@ -2,7 +2,6 @@ package vecasm
 
 import (
 	"fmt"
-	"slices"
 
 	"github.com/goccy/wasm2go/internal/ssa"
 )
@@ -41,16 +40,9 @@ var (
 // register.
 func (op memoryOp) reaches(off uint64) bool { return off%op.size == 0 && off/op.size < 1<<12 }
 
-// location is where an instruction accesses the memory: at the sum of what its
-// registers have and of off.
-type location struct {
-	regs []*value
-	off  uint64
-}
-
 // locate returns how op gets to what is off bytes from addr, an address of the
 // program.
-func (s *selector) locate(addr *ssa.Value, op memoryOp, off uint64) location {
+func (s a64) locate(addr *ssa.Value, op memoryOp, off uint64) location {
 	k, isConst := constantOf(addr)
 	if isConst {
 		off += k.lo
@@ -69,28 +61,6 @@ func (s *selector) locate(addr *ssa.Value, op memoryOp, off uint64) location {
 		return location{[]*value{s.place(off), s.use(addr)}, 0}
 	}
 	return location{[]*value{s.base(s.use(addr), off-near)}, near}
-}
-
-// place returns the value with the address of what is off bytes from the start of
-// the memory.
-func (s *selector) place(off uint64) *value {
-	if off == 0 {
-		return s.memory
-	}
-	v := s.places[off]
-	if v == nil {
-		v = s.out.newValue(ssa.TypeI64)
-		v.origin = s.memory
-		v.remake = func(w *writer, d, from reg) {
-			if from == noReg {
-				s.memory.remake(w, d, noReg)
-				from = d
-			}
-			w.add(d, from, off)
-		}
-		s.places[off] = v
-	}
-	return v
 }
 
 // access writes op for r, with the registers of the location first in a.
@@ -113,18 +83,9 @@ func (w *writer) access(op memoryOp, r reg, p location, a []reg) {
 	}
 }
 
-// base is the address of what is off bytes from an address of the program, which
-// several instructions of a block use.
-type base struct {
-	*inst
-	of    *value
-	off   uint64
-	first int // the place among the instructions of the block of the first use
-}
-
 // base returns the value with the address of what is off bytes from of, for the
 // instruction that is selected next.
-func (s *selector) base(of *value, off uint64) *value {
+func (s a64) base(of *value, off uint64) *value {
 	for _, b := range s.bases[of] {
 		if b.off == off {
 			b.first = len(s.insts)
@@ -146,23 +107,7 @@ func (s *selector) base(of *value, off uint64) *value {
 	return b.dst
 }
 
-// ordered returns the instructions of the block from the first to the last one,
-// with what makes each base before its first use.
-func (s *selector) ordered() []*inst {
-	slices.SortStableFunc(s.made, func(x, y *base) int { return y.first - x.first })
-	out := make([]*inst, 0, len(s.insts)+len(s.made))
-	for i, in := range slices.Backward(s.insts) {
-		for len(s.made) > 0 && s.made[0].first == i {
-			out = append(out, s.made[0].inst)
-			s.made = s.made[1:]
-		}
-		out = append(out, in)
-	}
-	return out
-}
-
-// add writes what adds off to n, for an address.
-func (w *writer) add(d, n reg, off uint64) {
+func (w a64Writer) add(d, n reg, off uint64) {
 	if off < 1<<24 {
 		w.op("ADD", imm(off), n.String(), d.String())
 		return
@@ -173,7 +118,7 @@ func (w *writer) add(d, n reg, off uint64) {
 
 // load selects the load op for v, and then the instruction of that encoding for
 // its result, if it is not 0.
-func (s *selector) load(v *ssa.Value, op memoryOp, off uint64, then uint32) {
+func (s a64) load(v *ssa.Value, op memoryOp, off uint64, then uint32) {
 	p := s.locate(v.Args[0], op, off)
 	s.add(&inst{dst: s.result(v), args: p.regs, write: func(w *writer, d reg, a []reg) {
 		w.access(op, d, p, a)
@@ -183,7 +128,7 @@ func (s *selector) load(v *ssa.Value, op memoryOp, off uint64, then uint32) {
 	}})
 }
 
-func (s *selector) store(v, what *ssa.Value, op memoryOp, off uint64) {
+func (s a64) store(v, what *ssa.Value, op memoryOp, off uint64) {
 	p := s.locate(v.Args[0], op, off)
 	if k, ok := constantOf(what); ok && k.lo == 0 && op.size <= 8 {
 		switch k.kind {
@@ -201,7 +146,7 @@ func (s *selector) store(v, what *ssa.Value, op memoryOp, off uint64) {
 
 // pointer returns a value with the address of what is off bytes from addr, for
 // an instruction that adds nothing to it.
-func (s *selector) pointer(addr *ssa.Value, off uint64) *value {
+func (s a64) pointer(addr *ssa.Value, off uint64) *value {
 	if k, ok := constantOf(addr); ok {
 		return s.place(k.lo + off)
 	}

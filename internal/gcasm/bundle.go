@@ -8,6 +8,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -718,7 +719,10 @@ func buildPkg(
 	goForwardSig := map[string]goSigB{}
 	stdlibUsed := map[string]bool{}
 
-	fallbackNames := map[string]bool{}
+	// goBodies has the names under which the package declares the Go bodies of
+	// functions, by those of the functions: the same name, or another one if only
+	// some CPUs run it.
+	goBodies := map[string]string{}
 	// spelledRemote / pulledRemote record, per qualified symbol, every
 	// remote fn this package's ASM references by its spelled dotted
 	// name and every remote symbol this package's GO declares through
@@ -734,7 +738,7 @@ func buildPkg(
 	spelledRemote := map[string]bool{}
 	pulledRemote := map[string]bool{}
 	// textNames records every captured fn that emitted a TEXT body
-	// (transformed or gated-split). Together with fallbackNames it must
+	// (transformed or gated-split). Together with goBodies it must
 	// cover the whole capture — the invariant the post-loop check below
 	// enforces.
 	textNames := map[string]bool{}
@@ -902,6 +906,8 @@ func buildPkg(
 
 	sort.Slice(pfns, func(i, j int) bool { return pfns[i].Name < pfns[j].Name })
 	seenSynth := map[string]bool{}
+	// levelBody is a body named sym for a CPU that has featureVar.
+	type levelBody struct{ featureVar, sym, text string }
 	for _, f := range pfns {
 		name := f.Name[strings.LastIndex(f.Name, ".")+1:]
 		var params []ArgKind
@@ -909,6 +915,10 @@ func buildPkg(
 		var hasRes bool
 		var res ArgKind
 		var declParams []wasm.ValType
+		var argBytes string
+		var goBodyOnly bool   // whether the assembly cannot come from the Go body
+		var own *vecasm.Func  // that of cfg.VectorAsm
+		var vector *levelBody // its text
 		ov := overrideOf(name)
 		// useGoBody leaves the function to its Go body, which also takes the
 		// place of an assembly override: a body without a lowered one has
@@ -920,7 +930,7 @@ func buildPkg(
 			for _, sym := range syms {
 				jt.Drop(sym)
 			}
-			fallbackNames[name] = true
+			goBodies[name] = name
 			stats.Fallback++
 			if ov != nil {
 				fmt.Fprintf(os.Stderr, "wasm2go: assembly override %s (%s) is not used: the function has no lowered assembly body to go with it\n", ov.Export, arch.name)
@@ -963,8 +973,17 @@ func buildPkg(
 				return nil, nil, err
 			}
 			idx := uint32(idx64)
-			if body := cfg.VectorAsm[idx]; body != nil && arch.name == "arm64" && ov == nil {
-				text, fields, err := body.Text(name, func(c vecasm.Callee) (string, error) {
+			params, names, hasRes, res = fnKinds(idx)
+			declParams = mod.FuncTypeOf(idx).Params
+			goBodyOnly = isFallbackSig(idx)
+			if own = cfg.VectorAsm[arch.name][idx]; own != nil && ov == nil {
+				vector = &levelBody{featureVar: arch.simdVar, sym: name}
+				if arch.simdVar != "" {
+					vector.sym += arch.portableSuffix
+				}
+				argBytes = strconv.Itoa(own.ArgBytes())
+				var fields []string
+				vector.text, fields, err = own.Text(vector.sym, func(c vecasm.Callee) (string, error) {
 					owner := fnOwner[c.Name]
 					if c.Helper {
 						if owner = importPath; rel != "" {
@@ -980,11 +999,6 @@ func buildPkg(
 				if err != nil {
 					return nil, nil, err
 				}
-				asmB.WriteString(text + "\n")
-				stats.Transformed++
-				textNames[name] = true
-				_, _, hasRes, res = fnKinds(idx)
-				declFunc(name, declSig(rel, name, mod.FuncTypeOf(idx).Params, hasRes, res, synth))
 				for _, field := range fields {
 					key := vecasm.FieldConst(field)
 					if !fieldConsts[key] {
@@ -992,14 +1006,10 @@ func buildPkg(
 						decls = append(decls, declPart{key: key, text: fmt.Sprintf("const %s = unsafe.Offsetof((%s)(nil).%s)\n", key, moduleTypeName(rel), field)})
 					}
 				}
-				continue
-			}
-			if isFallbackSig(idx) {
+			} else if goBodyOnly {
 				useGoBody()
 				continue
 			}
-			params, names, hasRes, res = fnKinds(idx)
-			declParams = mod.FuncTypeOf(idx).Params
 		}
 		// transformAs transforms the listing into a body named sym: with
 		// the splices of the architecture's highest level, of the level
@@ -1041,6 +1051,71 @@ func buildPkg(
 			_, isSynth := synth[name]
 			return !isSynth && (errors.Is(err, errUnsupportedDuff) || errors.Is(err, errUnsupportedJumpTable) || errors.Is(err, errSimdPairUnspliced))
 		}
+		// emit writes the function: a body of its name alone, or a dispatch stub and
+		// one body per CPU level, most specific first, of which the last one tests
+		// nothing.
+		emit := func(levels ...levelBody) {
+			if slices.ContainsFunc(levels, func(l levelBody) bool { return strings.Contains(l.text, arch.jtMarker) }) {
+				stats.JumpTables++
+			}
+			stats.Transformed++
+			textNames[name] = true
+			sig := declSig(rel, name, declParams, hasRes, res, synth)
+			if last := len(levels) - 1; levels[last].sym != name {
+				var tested [][2]string
+				for _, l := range levels[:last] {
+					mirror := "gcasm" + l.featureVar
+					if !mirrorVars[mirror] {
+						mirrorVars[mirror] = true
+						ref := l.featureVar
+						if rel != "" && rel != "base" {
+							ref = "base." + ref
+						}
+						declMirror(mirror, ref)
+					}
+					tested = append(tested, [2]string{mirror, l.sym})
+				}
+				asmB.WriteString(dispatchStub(arch.name, name, tested, levels[last].sym, argBytes) + "\n")
+			}
+			for _, l := range levels {
+				if l.text == "" {
+					continue // goBodies has it
+				}
+				asmB.WriteString(l.text + "\n")
+				if l.sym != name {
+					declFunc(l.sym, sig)
+				}
+			}
+			declFunc(name, sig)
+		}
+		if vector != nil && vector.featureVar == "" {
+			emit(*vector)
+			continue
+		}
+		if vector != nil {
+			// What a CPU without the feature runs is made from the Go body, or is it.
+			sym := name + "noavx"
+			text, err := "", error(nil)
+			if !goBodyOnly {
+				text, _, err = transformAs(sym, true, true)
+			}
+			if fallsBack(err) {
+				jt.Drop(sym)
+			} else if err != nil {
+				return nil, nil, fmt.Errorf("transform %s (twin that calls the SIMD helpers): %w", f.Name, err)
+			}
+			if text == "" {
+				// Go calls the stub through a wrapper of the compiler, too, so there
+				// are two of them that do not test the stack.
+				if own.ArgBytes() > vecasm.MaxArgs/2 {
+					useGoBody()
+					continue
+				}
+				goBodies[name] = sym
+			}
+			emit(*vector, levelBody{"", sym, text})
+			continue
+		}
 		body, st, err := transformAs(name, false, false)
 		if fallsBack(err) {
 			useGoBody(name)
@@ -1048,16 +1123,6 @@ func buildPkg(
 		}
 		if err != nil {
 			return nil, nil, fmt.Errorf("transform %s: %w", f.Name, err)
-		}
-		sig := declSig(rel, name, declParams, hasRes, res, synth)
-		// emitted records that the function has its assembly.
-		emitted := func() {
-			if strings.Contains(body, arch.jtMarker) {
-				stats.JumpTables++
-			}
-			stats.Transformed++
-			textNames[name] = true
-			declFunc(name, sig)
 		}
 		// An assembly override rides the same split as a feature-gated
 		// body: its bodies become the feature-selected symbols, and the
@@ -1067,22 +1132,18 @@ func buildPkg(
 		}
 		gated := strings.Contains(body, arch.gatedMarker)
 		if ov == nil && !gated && (st.Spliced == 0 || arch.simdVar == "") {
-			asmB.WriteString(body)
-			asmB.WriteString("\n")
-			emitted()
+			emit(levelBody{"", name, body})
 			continue
 		}
 
-		// The function is a dispatch stub and one body per CPU level, most
-		// specific first; the last level tests nothing. Each body
-		// registers its jump tables under its own symbol.
+		// The function has one body per CPU level. Each body registers its jump
+		// tables under its own symbol.
 		jt.Drop(name)
 		m := textArgBytesRe.FindStringSubmatch(body)
 		if m == nil {
 			return nil, nil, fmt.Errorf("transform %s: no arg size in the TEXT header", f.Name)
 		}
-		argBytes := m[1]
-		type levelBody struct{ featureVar, sym, text string }
+		argBytes = m[1]
 		var levels []levelBody
 		switch {
 		case ov != nil:
@@ -1151,28 +1212,7 @@ func buildPkg(
 		if ov != nil {
 			stats.AsmOverrides++
 		}
-		last := levels[len(levels)-1]
-		var tested [][2]string
-		for _, l := range levels[:len(levels)-1] {
-			mirror := "gcasm" + l.featureVar
-			if !mirrorVars[mirror] {
-				mirrorVars[mirror] = true
-				ref := l.featureVar
-				if rel != "" && rel != "base" {
-					ref = "base." + ref
-				}
-				declMirror(mirror, ref)
-			}
-			tested = append(tested, [2]string{mirror, l.sym})
-		}
-		asmB.WriteString(dispatchStub(arch.name, name, tested, last.sym, argBytes))
-		asmB.WriteString("\n")
-		for _, l := range levels {
-			asmB.WriteString(l.text)
-			asmB.WriteString("\n")
-			declFunc(l.sym, sig)
-		}
-		emitted()
+		emit(levels...)
 	}
 	// Every outlined function must have surfaced in the capture and
 	// been transformed; a missing one would silently keep a pure-Go
@@ -1192,7 +1232,7 @@ func buildPkg(
 	// that forgets.
 	for _, f := range pfns {
 		name := f.Name[strings.LastIndex(f.Name, ".")+1:]
-		if !textNames[name] && !fallbackNames[name] {
+		if !textNames[name] && goBodies[name] == "" {
 			return nil, nil, fmt.Errorf("%s: dropped by the %s build: neither transformed to asm nor registered as a pure-Go fallback", name, arch.name)
 		}
 	}
@@ -1212,12 +1252,14 @@ func buildPkg(
 	// fallback fn is ever made and the anchor would be pure dead
 	// weight — skip it there, and in the root package, which has
 	// functions only if it is the only package.
-	if len(fallbackNames) > 0 && rel != "" && asmhost.Plan9AsmPathSafe(importPath) {
-		var names []string
-		for n := range fallbackNames {
+	var names []string
+	for n, body := range goBodies {
+		if n == body {
 			names = append(names, n)
 		}
-		sort.Strings(names)
+	}
+	sort.Strings(names)
+	if len(names) > 0 && rel != "" && asmhost.Plan9AsmPathSafe(importPath) {
 		asmB.WriteString("// gcasmABI0Keep: asm references forcing ABI0 wrappers for the\n// pure-Go fallback fns, so cross-chunk direct CALLs link.\nTEXT ·gcasmABI0Keep(SB), NOSPLIT, $0-0\n")
 		for _, n := range names {
 			asmB.WriteString("\tJMP ·" + n + "(SB)\n")
@@ -1231,12 +1273,8 @@ func buildPkg(
 	var fallbackBodies []declPart
 	remoteFallbackLN := map[string]string{} // local FnN name → remote qualified (unspellable owner paths)
 	remoteTramp := map[string]string{}      // local FnN name → owner import path (spellable)
-	if len(fallbackNames) > 0 {
-		var names []string
-		for n := range fallbackNames {
-			names = append(names, n)
-		}
-		sort.Strings(names)
+	if len(goBodies) > 0 {
+		names := slices.Sorted(maps.Keys(goBodies))
 		// A package's function bodies may span several files (codegen
 		// keeps each below the compiler's line limit), so a body is looked
 		// for in every pure file of the package.
@@ -1274,7 +1312,8 @@ func buildPkg(
 			if err != nil {
 				return nil, nil, fmt.Errorf("fallback body %s: %w", n, err)
 			}
-			fallbackBodies = append(fallbackBodies, declPart{key: n, text: body + "\n\n", imports: imports})
+			renamed := "func " + goBodies[n] + body[len(decl)-1:]
+			fallbackBodies = append(fallbackBodies, declPart{key: goBodies[n], text: renamed + "\n\n", imports: imports})
 			// Cross-chunk references from Go code. On a plan-9-spellable
 			// owner path the reference goes through a LOCAL bodyless
 			// decl implemented by a NOSPLIT tail-JMP trampoline to the

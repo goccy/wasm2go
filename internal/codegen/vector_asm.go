@@ -16,24 +16,30 @@ func (t *translator) addVectorAsm(f *ssa.Func, funcIdx uint32) error {
 		t.goBodies[funcIdx] || t.tailReached(funcIdx) || !vecasm.HasVectors(f) {
 		return nil
 	}
-	body, err := vecasm.Compile(f, &vecasm.Env{
+	env := &vecasm.Env{
 		Name:   t.fieldName,
 		Global: t.globalField,
 		Func: func(idx uint32) (string, ssa.FuncSig) {
 			ft := t.mod.FuncTypeOf(idx)
 			return t.funcName(idx), ssa.FuncSig{Params: ssaTypesOf(ft.Params), Results: ssaTypesOf(ft.Results)}
 		},
-	})
-	if unsupported := (vecasm.Unsupported)(""); errors.As(err, &unsupported) {
-		return nil
 	}
-	if err != nil {
-		return err
+	for _, arch := range vecasm.Architectures() {
+		body, err := vecasm.Compile(f, env, arch)
+		if unsupported := (vecasm.Unsupported)(""); errors.As(err, &unsupported) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		for _, name := range body.Helpers() {
+			t.useHelper(name)
+		}
+		if t.vectorAsm[arch] == nil {
+			t.vectorAsm[arch] = map[uint32]*vecasm.Func{}
+		}
+		t.vectorAsm[arch][funcIdx] = body
 	}
-	for _, name := range body.Helpers() {
-		t.useHelper(name)
-	}
-	t.vectorAsm[funcIdx] = body
 	return nil
 }
 

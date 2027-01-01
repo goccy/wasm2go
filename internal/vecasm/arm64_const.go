@@ -57,8 +57,7 @@ var repeated = sync.OnceValue(func() map[uint64]uint32 {
 	return all
 })
 
-// constant sets d to c.
-func (w *writer) constant(c constant, d reg) {
+func (w a64Writer) constant(c constant, d reg) {
 	if d < vec0 {
 		w.op("MOVD", imm(c.lo), d.String())
 		return

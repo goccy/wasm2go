@@ -291,9 +291,9 @@ type Result struct {
 	// results, of those that use references, and of those in a cycle of tail
 	// calls: the asm bundle keeps their Go bodies on every GOARCH.
 	GoBodies map[uint32]bool
-	// VectorAsm has the arm64 assembly of functions that compute with vectors,
-	// by index.
-	VectorAsm map[uint32]*vecasm.Func
+	// VectorAsm has the assembly of functions that compute with vectors, by GOARCH
+	// and index.
+	VectorAsm map[string]map[uint32]*vecasm.Func
 }
 
 // Translate parses helpers, walks the module, and emits Go source for
@@ -342,7 +342,7 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 		helpers:      map[string]bool{},
 		sidecars:     map[string][]byte{},
 		goBodies:     map[uint32]bool{},
-		vectorAsm:    map[uint32]*vecasm.Func{},
+		vectorAsm:    map[string]map[uint32]*vecasm.Func{},
 		multiPackage: autoMultiPackage,
 	}
 	if err := validateMemory64Limit(m, opts); err != nil {
@@ -999,7 +999,7 @@ type translator struct {
 	outlinedSigs map[string]OutlinedSig
 	// goBodies collects Result.GoBodies, and vectorAsm Result.VectorAsm.
 	goBodies  map[uint32]bool
-	vectorAsm map[uint32]*vecasm.Func
+	vectorAsm map[string]map[uint32]*vecasm.Func
 
 	// multiPackage records the auto-derived decision to emit the
 	// chunked, linkname-split layout. Set in Translate based on the

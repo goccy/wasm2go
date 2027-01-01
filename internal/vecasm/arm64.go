@@ -18,16 +18,23 @@ const (
 	// zero is where an instruction reads 0, if it does not take it for the stack
 	// pointer.
 	zero reg = 31
-
-	stackPointer = "RSP"
-	// outArgs is where the arguments of a call begin: after the return address.
-	outArgs = 8
 )
 
-var arm64 = target{
-	regs: (1<<27-1)&^(1<<18) | (1<<30-1)<<vec0,
-	via:  vec0 + 30, parked: vecScratch,
+var arm64 = architecture{
+	target:  target{regs: (1<<27-1)&^(1<<18) | (1<<30-1)<<vec0, via: vec0 + 30, parked: vecScratch},
+	scratch: scratch, stackPointer: "RSP",
+	outArgs:      8, // after the return address
+	lowering:     func(s *selector) lowering { return a64{s} },
+	instructions: func(w *writer) instructions { return a64Writer{w} },
 }
+
+// a64 selects the instructions of arm64, and a64Writer writes them.
+type (
+	a64       struct{ *selector }
+	a64Writer struct{ *writer }
+)
+
+func (w a64Writer) name(r reg) string { return r.String() }
 
 // String returns the register as an operand for its whole width, or for the
 // lowest lane of a vector.
@@ -70,11 +77,10 @@ func moveOp(kind ssa.Type, r reg) string {
 	return "MOVWU"
 }
 
-// reach returns the operand for what is in memory there. That of a vector may be
-// no multiple of 16 bytes from the register. An instruction reaches only the near
-// ones of these, and for a far one the assembler would use a pool of constants,
-// which it may put between the jumps of a table.
-func (w *writer) reach(kind ssa.Type, there string) string {
+// reach: a vector may be no multiple of 16 bytes from the register. An instruction
+// reaches only the near ones of these, and for a far one the assembler would use a
+// pool of constants, which it may put between the jumps of a table.
+func (w a64Writer) reach(kind ssa.Type, there string) string {
 	if kind != ssa.TypeV128 {
 		return there
 	}
@@ -82,9 +88,9 @@ func (w *writer) reach(kind ssa.Type, there string) string {
 	return "(" + scratch.String() + ")"
 }
 
-func (w *writer) load(kind ssa.Type, d reg, from string) { w.op(moveOp(kind, d), from, d.String()) }
+func (w a64Writer) load(kind ssa.Type, d reg, from string) { w.op(moveOp(kind, d), from, d.String()) }
 
-func (w *writer) store(kind ssa.Type, to string, s reg) {
+func (w a64Writer) store(kind ssa.Type, to string, s reg) {
 	op := moveOp(kind, s)
 	if op == "MOVWU" {
 		op = "MOVW"
@@ -92,8 +98,7 @@ func (w *writer) store(kind ssa.Type, to string, s reg) {
 	w.op(op, s.String(), to)
 }
 
-// move copies s to d, of which one may be a vector register for an integer.
-func (w *writer) move(kind ssa.Type, d, s reg) {
+func (w a64Writer) move(kind ssa.Type, d, s reg) {
 	switch {
 	case d >= vec0 && s >= vec0:
 		w.op("VMOV", s.bytes(), d.bytes())
@@ -104,10 +109,9 @@ func (w *writer) move(kind ssa.Type, d, s reg) {
 	}
 }
 
-// table goes to the block of to that x, an i32, counts, or to def if there is
-// none. The jump to a register leads to one of the jumps that follow it, each of
+// table: the jump to a register leads to one of the jumps that follow it, each of
 // which is one instruction.
-func (w *writer) table(x reg, to []*block, def *block) {
+func (w a64Writer) table(x reg, to []*block, def *block) {
 	n := imm(uint64(len(to)))
 	if len(to) >= 1<<12 {
 		w.op("MOVD", n, scratch.String())
@@ -195,9 +199,18 @@ func (t test) set(w *writer, a []reg) {
 	}
 }
 
-// choose selects the instruction that makes v what then is if cond is not zero,
-// and what els is otherwise.
-func (s *selector) choose(v, cond, then, els *ssa.Value) {
+func (s a64) branch(cond *ssa.Value) ([]*value, func(w *writer, a []reg, not bool, label string)) {
+	t := s.test(cond)
+	return t.args, func(w *writer, a []reg, not bool, label string) {
+		if not {
+			t.not().jump(w, a, label)
+			return
+		}
+		t.jump(w, a, label)
+	}
+}
+
+func (s a64) choose(v, cond, then, els *ssa.Value) {
 	t, dst := s.test(cond), s.result(v)
 	in := &inst{dst: dst, args: t.args}
 	s.add(in)
@@ -263,7 +276,7 @@ var floatComparisons = map[any]struct {
 }
 
 // test returns the condition that v is not zero.
-func (s *selector) test(v *ssa.Value) test {
+func (s a64) test(v *ssa.Value) test {
 	if v = resolve(v); s.only(v) {
 		if t, ok := s.comparison(v); ok {
 			return t
@@ -276,7 +289,7 @@ func (s *selector) test(v *ssa.Value) test {
 }
 
 // bitTest returns the condition that v, which a logical and makes, is not zero.
-func (s *selector) bitTest(v *ssa.Value) test {
+func (s a64) bitTest(v *ssa.Value) test {
 	size := sizeOf(v.Type)
 	if x, k, ok := constantArg(v); ok && isMask(k, bitsOf(v.Type)) {
 		if bits.OnesCount64(k) == 1 {
@@ -290,7 +303,7 @@ func (s *selector) bitTest(v *ssa.Value) test {
 }
 
 // comparison returns the condition that v is, if it is one.
-func (s *selector) comparison(v *ssa.Value) (test, bool) {
+func (s a64) comparison(v *ssa.Value) (test, bool) {
 	if cond, ok := comparisons[v.Op]; ok {
 		x, y := v.Args[0], v.Args[1]
 		if _, ok := constantOf(x); ok {

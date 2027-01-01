@@ -2,8 +2,6 @@ package vecasm
 
 import (
 	"fmt"
-	"maps"
-	"slices"
 
 	"github.com/goccy/wasm2go/internal/ssa"
 )
@@ -129,14 +127,6 @@ func widening(name string, op uint32, sizes [3]uint32) map[any]uint32 {
 	return out
 }
 
-func union(all ...map[any]uint32) map[any]uint32 {
-	out := map[any]uint32{}
-	for _, m := range all {
-		maps.Copy(out, m)
-	}
-	return out
-}
-
 var (
 	// vectorBinary has the instruction of an operation with two arguments.
 	vectorBinary = union(integers(map[string]uint32{
@@ -188,12 +178,6 @@ var (
 	}
 )
 
-// lane is the size of the lanes of an operation, as the logarithm of the bytes.
-type lane uint32
-
-func (l lane) bits() uint32  { return 8 << l }
-func (l lane) count() uint32 { return 16 >> l }
-
 // at returns what an instruction that works on the lane i has in addition.
 func (l lane) at(i uint32) uint32 { return (i<<1 | 1) << l << 16 }
 
@@ -202,39 +186,18 @@ func (l lane) at(i uint32) uint32 { return (i<<1 | 1) << l << 16 }
 func (l lane) shiftLeft(n uint32) uint32  { return (l.bits() + n) << 16 }
 func (l lane) shiftRight(n uint32) uint32 { return (2*l.bits() - n) << 16 }
 
-// The operations on one lane and the shifts.
-var (
-	splats = map[any]lane{"simd_i8x16_splat": 0, "simd_i16x8_splat": 1, "simd_i32x4_splat": 2, "simd_i64x2_splat": 3, "simd_f32x4_splat": 2, "simd_f64x2_splat": 3}
-
-	extracts = map[any]lane{
-		"simd_i8x16_extract_lane_s": 0, "simd_i8x16_extract_lane_u": 0, "simd_i16x8_extract_lane_s": 1, "simd_i16x8_extract_lane_u": 1,
-		"simd_i32x4_extract_lane": 2, "simd_i64x2_extract_lane": 3, "simd_f32x4_extract_lane": 2, "simd_f64x2_extract_lane": 3,
-	}
-	replaces = map[any]lane{
-		"simd_i8x16_replace_lane": 0, "simd_i16x8_replace_lane": 1, "simd_i32x4_replace_lane": 2, "simd_i64x2_replace_lane": 3,
-		"simd_f32x4_replace_lane": 2, "simd_f64x2_replace_lane": 3,
-	}
-	shiftsLeft          = map[any]lane{"simd_i8x16_shl": 0, "simd_i16x8_shl": 1, "simd_i32x4_shl": 2, "simd_i64x2_shl": 3}
-	shiftsRight         = map[any]lane{"simd_i8x16_shr_s": 0, "simd_i16x8_shr_s": 1, "simd_i32x4_shr_s": 2, "simd_i64x2_shr_s": 3}
-	shiftsRightUnsigned = map[any]lane{"simd_i8x16_shr_u": 0, "simd_i16x8_shr_u": 1, "simd_i32x4_shr_u": 2, "simd_i64x2_shr_u": 3}
-
-	// The conditions that a lane, or that every one, is not zero.
-	anyTrue = "simd_v128_any_true"
-	allTrue = map[any]lane{"simd_i8x16_all_true": 0, "simd_i16x8_all_true": 1, "simd_i32x4_all_true": 2, "simd_i64x2_all_true": 3}
-
-	// bitmasks has the instructions that gather the signs of the lanes of a half:
-	// they move next to each other, twice as many of them with each instruction.
-	bitmasks = map[any][]uint32{
-		"simd_i8x16_bitmask": {opSSHR | unsigned | lane(0).shiftRight(7), opSSRA | unsigned | lane(1).shiftRight(7), opSSRA | unsigned | lane(2).shiftRight(14), opSSRA | unsigned | lane(3).shiftRight(28)},
-		"simd_i16x8_bitmask": {opSSHR | unsigned | lane(1).shiftRight(15), opSSRA | unsigned | lane(2).shiftRight(15), opSSRA | unsigned | lane(3).shiftRight(30)},
-		"simd_i32x4_bitmask": {opSSHR | unsigned | lane(2).shiftRight(31), opSSRA | unsigned | lane(3).shiftRight(31)},
-		"simd_i64x2_bitmask": {opSSHR | unsigned | lane(3).shiftRight(63)},
-	}
-)
+// bitmasks has the instructions that gather the signs of the lanes of a half:
+// they move next to each other, twice as many of them with each instruction.
+var bitmasks = map[any][]uint32{
+	"simd_i8x16_bitmask": {opSSHR | unsigned | lane(0).shiftRight(7), opSSRA | unsigned | lane(1).shiftRight(7), opSSRA | unsigned | lane(2).shiftRight(14), opSSRA | unsigned | lane(3).shiftRight(28)},
+	"simd_i16x8_bitmask": {opSSHR | unsigned | lane(1).shiftRight(15), opSSRA | unsigned | lane(2).shiftRight(15), opSSRA | unsigned | lane(3).shiftRight(30)},
+	"simd_i32x4_bitmask": {opSSHR | unsigned | lane(2).shiftRight(31), opSSRA | unsigned | lane(3).shiftRight(31)},
+	"simd_i64x2_bitmask": {opSSHR | unsigned | lane(3).shiftRight(63)},
+}
 
 // words selects the instruction op for v, and then the second one for its
 // result, if it is not 0.
-func (s *selector) words(v *ssa.Value, op, then uint32, args ...*ssa.Value) {
+func (s a64) words(v *ssa.Value, op, then uint32, args ...*ssa.Value) {
 	in := &inst{dst: s.result(v), write: func(w *writer, d reg, a []reg) {
 		w.word(op, d, a[0], secondOf(a))
 		if then != 0 {
@@ -258,7 +221,7 @@ func secondOf(a []reg) reg {
 
 // update selects an instruction whose result begins as what the first argument
 // has.
-func (s *selector) update(v *ssa.Value, op uint32, args ...*ssa.Value) {
+func (s a64) update(v *ssa.Value, op uint32, args ...*ssa.Value) {
 	in := &inst{dst: s.result(v), tied: true, write: func(w *writer, d reg, a []reg) {
 		w.word(op, d, a[1], secondOf(a[1:]))
 	}}
@@ -267,8 +230,6 @@ func (s *selector) update(v *ssa.Value, op uint32, args ...*ssa.Value) {
 	}
 	s.add(in)
 }
-
-const dotProduct = "simd_i32x4_dot_i16x8_s"
 
 // products is a sum of several dot products. What the lower lanes of their
 // arguments give and what the upper ones give is summed up apart, and only the
@@ -280,7 +241,7 @@ type products struct {
 
 // sum selects the end of a sum with several dot products, and reports whether v
 // is one.
-func (s *selector) sum(v *ssa.Value) bool {
+func (s a64) sum(v *ssa.Value) bool {
 	if vectorBinary[v.Aux] != opADD|lanes32 || s.summed[v] {
 		return false
 	}
@@ -322,7 +283,7 @@ func (s *selector) sum(v *ssa.Value) bool {
 }
 
 // dot selects the instructions of a dot product.
-func (s *selector) dot(v *ssa.Value) {
+func (s a64) dot(v *ssa.Value) {
 	x, y := s.use(v.Args[0]), s.use(v.Args[1])
 	p := s.products[v]
 	if p == nil {
@@ -353,7 +314,7 @@ func (s *selector) dot(v *ssa.Value) {
 // reports whether v is one. Wasm has no operation for it, and compilers write the
 // larger one minus the smaller one, or combine the differences both ways, of which
 // one is 0 as it stops there.
-func (s *selector) difference(v *ssa.Value) bool {
+func (s a64) difference(v *ssa.Value) bool {
 	if len(v.Args) != 2 {
 		return false
 	}
@@ -380,7 +341,7 @@ func (s *selector) difference(v *ssa.Value) bool {
 }
 
 // vector selects the instructions of an operation on vectors.
-func (s *selector) vector(v *ssa.Value) {
+func (s a64) vector(v *ssa.Value) {
 	if s.sum(v) || s.accumulate(v) || s.difference(v) {
 		return
 	}
@@ -465,69 +426,52 @@ func (s *selector) vector(v *ssa.Value) {
 	}
 }
 
-// laneOperation selects the instructions of an operation that is a shift or
-// works on one lane, and reports whether v is one.
-func (s *selector) laneOperation(v *ssa.Value) bool {
-	if l, ok := splats[v.Aux]; ok {
-		op := opDUPInt | l.at(0)
-		if v.Args[0].Type.IsFloat() {
-			op = opDUP | l.at(0)
-		}
-		s.words(v, op, 0, v.Args[0])
-		return true
+func (s a64) splat(v *ssa.Value, l lane) {
+	op := uint32(opDUPInt)
+	if v.Args[0].Type.IsFloat() {
+		op = opDUP
 	}
-	if l, ok := shiftsLeft[v.Aux]; ok {
-		s.shift(v, l, opSHL, opSSHL|unsigned)
-		return true
-	}
-	if l, ok := shiftsRight[v.Aux]; ok {
-		s.shift(v, l, opSSHR, opSSHL)
-		return true
-	}
-	if l, ok := shiftsRightUnsigned[v.Aux]; ok {
-		s.shift(v, l, opSSHR|unsigned, opSSHL|unsigned)
-		return true
-	}
-	l, isReplace := replaces[v.Aux]
-	if !isReplace {
-		var ok bool
-		if l, ok = extracts[v.Aux]; !ok {
-			return false
-		}
-	}
-	k, ok := constantOf(v.Args[1])
-	if !ok {
-		s.fail("a lane that is not constant")
-		return true
-	}
-	at := l.at(uint32(k.lo) % l.count())
-	switch {
-	case isReplace && v.Args[2].Type.IsFloat():
-		s.update(v, opINS|at, v.Args[0], v.Args[2])
-	case isReplace:
-		s.update(v, opINSInt|at, v.Args[0], v.Args[2])
-	case v.Type.IsFloat():
-		s.words(v, opDUPScalar|at, 0, v.Args[0])
-	case v.Aux == "simd_i8x16_extract_lane_s" || v.Aux == "simd_i16x8_extract_lane_s":
-		s.words(v, opSMOV|at, 0, v.Args[0])
-	case l == 3:
-		s.words(v, opUMOV|upper|at, 0, v.Args[0])
-	default:
-		s.words(v, opUMOV|at, 0, v.Args[0])
-	}
-	return true
+	s.words(v, op|l.at(0), 0, v.Args[0])
 }
 
-// shift selects the shift v, by a number of bits that an instruction of its own
+func (s a64) replace(v *ssa.Value, l lane, i uint32) {
+	op := uint32(opINSInt)
+	if v.Args[2].Type.IsFloat() {
+		op = opINS
+	}
+	s.update(v, op|l.at(i), v.Args[0], v.Args[2])
+}
+
+func (s a64) extract(v *ssa.Value, l lane, i uint32) {
+	op := uint32(opUMOV)
+	switch {
+	case v.Type.IsFloat():
+		op = opDUPScalar
+	case signedExtracts[v.Aux]:
+		op = opSMOV
+	case l == 3:
+		op |= upper
+	}
+	s.words(v, op|l.at(i), 0, v.Args[0])
+}
+
+// shiftLanes selects a shift by a number of bits that an instruction of its own
 // takes, constant, or by one from a register, for which byVector shifts to the
 // left, or for a negative number to the right.
-func (s *selector) shift(v *ssa.Value, l lane, constant, byVector uint32) {
+func (s a64) shiftLanes(v *ssa.Value, l lane, kind shiftKind) {
+	constant, byVector := uint32(opSSHR), uint32(opSSHL)
+	if kind != shiftRight {
+		constant, byVector = constant|unsigned, byVector|unsigned
+	}
+	if kind == shiftLeft {
+		constant = opSHL
+	}
 	if k, ok := constantOf(v.Args[1]); ok {
 		n := uint32(k.lo) % l.bits()
 		switch {
 		case n == 0:
 			s.unary(v, v.Args[0], func(w *writer, d, n reg) { w.move(ssa.TypeV128, d, n) })
-		case constant == opSHL:
+		case kind == shiftLeft:
 			s.words(v, constant|l.shiftLeft(n), 0, v.Args[0])
 		default:
 			s.words(v, constant|l.shiftRight(n), 0, v.Args[0])
@@ -536,7 +480,7 @@ func (s *selector) shift(v *ssa.Value, l lane, constant, byVector uint32) {
 	}
 	s.add(&inst{dst: s.result(v), args: []*value{s.use(v.Args[0]), s.use(v.Args[1])}, write: func(w *writer, d reg, a []reg) {
 		w.op("ANDW", imm(uint64(l.bits()-1)), a[1].String(), scratch.String())
-		if constant != opSHL {
+		if kind != shiftLeft {
 			w.op("NEG", scratch.String(), scratch.String())
 		}
 		w.word(opDUPInt|l.at(0), vecScratch, scratch, 0)
@@ -545,7 +489,7 @@ func (s *selector) shift(v *ssa.Value, l lane, constant, byVector uint32) {
 }
 
 // laneTest returns the condition of a test of lanes.
-func (s *selector) laneTest(v *ssa.Value) (test, bool) {
+func (s a64) laneTest(v *ssa.Value) (test, bool) {
 	l, all := allTrue[v.Aux]
 	if !all && v.Aux != anyTrue {
 		return test{}, false
@@ -570,7 +514,7 @@ func (s *selector) laneTest(v *ssa.Value) (test, bool) {
 // accumulate selects one instruction for a sum or a difference and the
 // operation that its second argument comes from, and reports whether there is
 // one.
-func (s *selector) accumulate(v *ssa.Value) bool {
+func (s a64) accumulate(v *ssa.Value) bool {
 	sum, ok := vectorBinary[v.Aux]
 	minus := sum&unsigned != 0
 	size := sum & lanes64
@@ -610,10 +554,10 @@ func (s *selector) accumulate(v *ssa.Value) bool {
 			s.words(v, op, 0, x, y.Args[0])
 			return true
 		}
-		l, right := shiftsRight[y.Aux]
+		l, right := laneShifts[shiftRight][y.Aux]
 		op = opSSRA
 		if !right {
-			l, right = shiftsRightUnsigned[y.Aux]
+			l, right = laneShifts[shiftRightUnsigned][y.Aux]
 			op |= unsigned
 		}
 		if !right || minus || uint32(l)<<22 != size {
@@ -630,40 +574,9 @@ func (s *selector) accumulate(v *ssa.Value) bool {
 // shuffle selects the instructions of a shuffle that takes the bytes p of its
 // two arguments: one instruction for a pattern that there is one for, and else a
 // lookup in a table.
-func (s *selector) shuffle(v *ssa.Value, p constant) {
-	x, y := v.Args[0], v.Args[1]
-	var idx [16]int
-	for i := range idx {
-		idx[i] = int([2]uint64{p.lo, p.hi}[i/8]>>(8*(i%8))) & 31
-	}
-	if resolve(x) == resolve(y) {
-		for i := range idx {
-			idx[i] &= 15
-		}
-	}
-	if !slices.ContainsFunc(idx[:], func(i int) bool { return i >= 16 }) {
-		y = x
-	} else if !slices.ContainsFunc(idx[:], func(i int) bool { return i < 16 }) {
-		x = y
-		for i := range idx {
-			idx[i] -= 16
-		}
-	}
-	same := resolve(x) == resolve(y)
-	// is reports whether the byte i of the result is the byte want(i), counted
-	// from the first one of from, for each.
-	is := func(from int, want func(i int) int) bool {
-		for i, got := range idx {
-			k := (want(i) + from) % 32
-			if same {
-				k %= 16
-			}
-			if got != k {
-				return false
-			}
-		}
-		return true
-	}
+func (s a64) shuffle(v *ssa.Value, p constant) {
+	f := shuffledBy(v.Args[0], v.Args[1], p)
+	x, y, idx, is := f.x, f.y, f.idx, f.is
 	if is(0, func(i int) int { return i }) {
 		s.unary(v, x, func(w *writer, d, n reg) { w.move(ssa.TypeV128, d, n) })
 		return
@@ -744,7 +657,7 @@ func (s *selector) shuffle(v *ssa.Value, p constant) {
 		table.lo |= uint64(idx[i]) << (8 * i)
 		table.hi |= uint64(idx[i+8]) << (8 * i)
 	}
-	if same {
+	if f.same {
 		s.add(&inst{dst: s.result(v), args: []*value{s.use(x), s.constant(table)}, write: func(w *writer, d reg, a []reg) {
 			w.word(opTBL, d, a[0], a[1])
 		}})
@@ -770,9 +683,6 @@ var (
 		"simd_v128_load16x4_s": {loads[ssa.OpLoadF64], opSSHLL | from16}, "simd_v128_load16x4_u": {loads[ssa.OpLoadF64], opSSHLL | from16 | unsigned},
 		"simd_v128_load32x2_s": {loads[ssa.OpLoadF64], opSSHLL | from32}, "simd_v128_load32x2_u": {loads[ssa.OpLoadF64], opSSHLL | from32 | unsigned},
 	}
-	loadSplats = map[any]lane{"simd_v128_load8_splat": 0, "simd_v128_load16_splat": 1, "simd_v128_load32_splat": 2, "simd_v128_load64_splat": 3}
-	loadLanes  = map[any]lane{"simd_v128_load8_lane": 0, "simd_v128_load16_lane": 1, "simd_v128_load32_lane": 2, "simd_v128_load64_lane": 3}
-	storeLanes = map[any]lane{"simd_v128_store8_lane": 0, "simd_v128_store16_lane": 1, "simd_v128_store32_lane": 2, "simd_v128_store64_lane": 3}
 )
 
 // access returns the instruction that stores the lane i. With 1<<22 it loads it.
@@ -788,46 +698,34 @@ func (l lane) access(i uint32) uint32 {
 // vectorMemory selects the instructions of a load or a store of a vector. What
 // is out of bounds traps as it does for the other accesses, so those that leave
 // it to one before them to trap are no different here.
-func (s *selector) vectorMemory(v *ssa.Value) {
-	off, ok := constantOf(v.Args[1])
-	if !ok {
-		s.fail("an offset that is not constant")
-		return
-	}
+func (s a64) vectorMemory(v *ssa.Value) {
+	off := s.number(v.Args[1])
 	if l, ok := vectorLoads[v.Aux]; ok {
-		s.load(v, l.memoryOp, off.lo, l.then)
+		s.load(v, l.memoryOp, off, l.then)
 		return
 	}
 	if v.Aux == "simd_v128_store" {
-		s.store(v, v.Args[2], vectorStore, off.lo)
+		s.store(v, v.Args[2], vectorStore, off)
 		return
 	}
 	if l, ok := loadSplats[v.Aux]; ok {
-		s.add(&inst{dst: s.result(v), args: []*value{s.pointer(v.Args[0], off.lo)}, write: func(w *writer, d reg, a []reg) {
+		s.add(&inst{dst: s.result(v), args: []*value{s.pointer(v.Args[0], off)}, write: func(w *writer, d reg, a []reg) {
 			w.word(0x4D40C000|uint32(l)<<10, d, a[0], 0)
 		}})
 		return
 	}
-	l, isLoad := loadLanes[v.Aux]
-	if !isLoad {
-		if l, ok = storeLanes[v.Aux]; !ok {
-			s.fail("%v", v.Aux)
-			return
-		}
-	}
-	k, ok := constantOf(v.Args[2])
+	l, i, isLoad, ok := s.laneAccess(v)
 	if !ok {
-		s.fail("a lane that is not constant")
 		return
 	}
-	op := l.access(uint32(k.lo) % l.count())
+	op := l.access(i)
 	if isLoad {
-		s.add(&inst{dst: s.result(v), args: []*value{s.use(v.Args[3]), s.pointer(v.Args[0], off.lo)}, tied: true, write: func(w *writer, d reg, a []reg) {
+		s.add(&inst{dst: s.result(v), args: []*value{s.use(v.Args[3]), s.pointer(v.Args[0], off)}, tied: true, write: func(w *writer, d reg, a []reg) {
 			w.word(op|1<<22, d, a[1], 0)
 		}})
 		return
 	}
-	s.add(&inst{args: []*value{s.use(v.Args[3]), s.pointer(v.Args[0], off.lo)}, write: func(w *writer, _ reg, a []reg) {
+	s.add(&inst{args: []*value{s.use(v.Args[3]), s.pointer(v.Args[0], off)}, write: func(w *writer, _ reg, a []reg) {
 		w.word(op, a[0], a[1], 0)
 	}})
 }
