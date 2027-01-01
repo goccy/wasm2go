@@ -2,11 +2,43 @@ package codegen
 
 import (
 	"bytes"
+	"maps"
 	"testing"
 
 	"github.com/goccy/wasm2go/internal/testfixture"
 	"github.com/goccy/wasm2go/internal/wasm"
 )
+
+// TestLeavesOfTables: of the functions in a table, those that a call, an export
+// or a call of their own gives another use are left out, and so are imported
+// ones. A call of an import is no call of a function of the module.
+func TestLeavesOfTables(t *testing.T) {
+	mod, err := wasm.Parse(bytes.NewReader(testfixture.WasmOf(t, `(module
+  (import "env" "first" (func $first))
+  (import "env" "second" (func $second))
+  (table 8 funcref)
+  (elem (i32.const 0) func $second $leaf $called $caller $exported)
+  (elem func $passive $host)
+  (func $leaf)
+  (func $called)
+  (func $caller (call $called))
+  (func $exported (export "exported"))
+  (func $passive)
+  (func $host (call $first))
+  (func $untabled))`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	callees, err := buildCallGraph(mod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const leaf, passive, host = 2, 6, 7
+	want := map[uint32]bool{leaf: true, passive: true, host: true}
+	if got := leavesOfTables(mod, callees); !maps.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
 
 // TestComputeReachableFuncs checks whole-function reachability on the
 // deadfunc.wasm fixture:

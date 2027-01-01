@@ -40,7 +40,8 @@ type Config struct {
 	// 0 or 1 means no in-splice unrolling; 2..8 unroll.
 	FuseLoopUnroll int
 	// GoBodies has the indexes of the functions that keep their Go bodies
-	// because the transform cannot marshal a call in them.
+	// because the transform cannot marshal a call in them, or because only Go
+	// values lead to them.
 	GoBodies map[uint32]bool
 	// VectorAsm has the assembly of functions that compute with vectors, by GOARCH
 	// and index. It is not made from their Go bodies. That for amd64 needs AVX.
