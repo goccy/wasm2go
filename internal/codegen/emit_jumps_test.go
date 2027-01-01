@@ -326,6 +326,41 @@ L5:
 }`,
 		},
 		{
+			name: "a jump after another one goes, also at the end of a list",
+			in: `
+	L0:
+		for {
+			for {
+				if a > 3 {
+					continue
+				}
+				break
+				break
+			}
+			if a > 4 {
+				a++
+				continue
+				break L0
+			}
+		}
+		return a`,
+			want: `{
+	for {
+		for {
+			if a > 3 {
+				continue
+			}
+			break
+		}
+		if a > 4 {
+			a++
+			continue
+		}
+	}
+	return a
+}`,
+		},
+		{
 			name: "the last statement of a dead run stays",
 			in: `
 	L0:
