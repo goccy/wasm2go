@@ -3,6 +3,7 @@ package vecasm
 import (
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/goccy/wasm2go/internal/ssa"
 )
@@ -14,6 +15,22 @@ import (
 type location struct {
 	regs []*value
 	off  uint64
+}
+
+// split returns the address of what is off bytes from addr as another one and how
+// far it is from that: without the constants that are added to it for this access
+// alone. An address of 32 bits keeps them, as it wraps.
+func (s *selector) split(addr *ssa.Value, off uint64) (*ssa.Value, uint64) {
+	for {
+		if addr = resolve(addr); addr.Op != ssa.OpAdd64 || !s.only(addr) {
+			return addr, off
+		}
+		x, k, ok := constantArg(addr)
+		if !ok || k >= 1<<31 {
+			return addr, off
+		}
+		addr, off = x, off+k
+	}
 }
 
 // operand returns the value for v, of whose register an instruction reads 32 bits
@@ -174,11 +191,35 @@ func (s *selector) laneOperation(v *ssa.Value) bool {
 	return ok
 }
 
-// laneAccess returns which lane v loads or stores. It fails if v does neither.
-func (s *selector) laneAccess(v *ssa.Value) (l lane, i uint32, isLoad, ok bool) {
-	if l, isLoad = loadLanes[v.Aux]; !isLoad {
-		if l, ok = storeLanes[v.Aux]; !ok {
-			s.fail("%v", v.Aux)
+const vectorStoreName = "simd_v128_store"
+
+// memory64Accesses has the names above and those of the other accesses of
+// vectors, by the ones they have for a memory with 64-bit addresses.
+var memory64Accesses = func() map[any]any {
+	names := slices.Concat(slices.Collect(maps.Keys(vectorLoads)), slices.Collect(maps.Keys(loadSplats)),
+		slices.Collect(maps.Keys(loadLanes)), slices.Collect(maps.Keys(storeLanes)), []any{vectorStoreName})
+	out := map[any]any{}
+	for _, name := range names {
+		out["simd_m64"+strings.TrimPrefix(name.(string), "simd")] = name
+	}
+	return out
+}()
+
+// accessOf returns the name of v, an access of a vector, for a memory with 32-bit
+// addresses.
+func accessOf(v *ssa.Value) any {
+	if name, ok := memory64Accesses[v.Aux]; ok {
+		return name
+	}
+	return v.Aux
+}
+
+// laneAccess returns which lane v, whose name is access, loads or stores. If v
+// does neither, it is done by a Go function.
+func (s *selector) laneAccess(v *ssa.Value, access any) (l lane, i uint32, isLoad, ok bool) {
+	if l, isLoad = loadLanes[access]; !isLoad {
+		if l, ok = storeLanes[access]; !ok {
+			s.callGo(v)
 			return 0, 0, false, false
 		}
 	}

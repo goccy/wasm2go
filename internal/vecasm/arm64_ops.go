@@ -219,7 +219,7 @@ func (s a64) compute(v *ssa.Value) {
 	case ssa.OpSimdMemCall:
 		s.vectorMemory(v)
 	default:
-		s.fail("%v", v.Op)
+		s.callGo(v)
 	}
 }
 
@@ -301,7 +301,7 @@ func (s a64) scalar(v *ssa.Value) {
 		s.binary(v, op)
 		return
 	}
-	s.fail("%v", v.Aux)
+	s.callGo(v)
 }
 
 func (s a64) divide(v *ssa.Value, div division, size string) {

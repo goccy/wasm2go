@@ -536,23 +536,24 @@ func vectorModule() (wat string, names []string) {
 
 // memoryModule returns a module with a function for each load and store of wasm
 // for which there is assembly, and a far offset and a near one, whose number it
-// returns, too. A function copies what is at an address.
-func memoryModule() (wat string, n int) {
+// returns, too. A function copies what is at an address. An address is an i32 or an
+// i64.
+func memoryModule(address string) (wat string, n int) {
 	var b strings.Builder
-	b.WriteString(`(module (memory 260)
-  (func (export "sum") (result i64) (local $i i32) (local $sum i64)
+	b.WriteString(`(module (memory ADDR 260 300)
+  (func (export "sum") (result i64) (local $i ADDR) (local $sum i64)
     (loop $again
       (local.set $sum (i64.add (i64.mul (local.get $sum) (i64.const 31)) (i64.load (local.get $i))))
-      (br_if $again (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 8))) (i32.const 17039360))))
+      (br_if $again (ADDR.lt_u (local.tee $i (ADDR.add (local.get $i) (ADDR.const 8))) (ADDR.const 17039360))))
     (local.get $sum))
-  (data (i32.const 32) "\80\81\82\83\84\85\86\87\88\89\8a\8b\8c\8d\8e\8f\f0\f1\f2\f3\f4\f5\f6\f7\f8\f9\fa\fb\fc\fd\fe\ff")
-  (data (i32.const 16777249) "\90\91\92\93\94\95\96\97\98\99\9a\9b\9c\9d\9e\9f\f0\f1\f2\f3\f4\f5\f6\f7\f8\f9\fa\fb\fc\fd\fe\ff")
+  (data (ADDR.const 32) "\80\81\82\83\84\85\86\87\88\89\8a\8b\8c\8d\8e\8f\f0\f1\f2\f3\f4\f5\f6\f7\f8\f9\fa\fb\fc\fd\fe\ff")
+  (data (ADDR.const 16777249) "\90\91\92\93\94\95\96\97\98\99\9a\9b\9c\9d\9e\9f\f0\f1\f2\f3\f4\f5\f6\f7\f8\f9\fa\fb\fc\fd\fe\ff")
 `)
 	// add adds the functions for a load, with the lane that follows the offset and
 	// another operand, and for a store.
 	add := func(load, lane, operand, store, storeLane string) {
 		for _, off := range []string{"", "offset=3", "offset=48", "offset=4096", "offset=1052720", "offset=16777217", "offset=4294967295"} {
-			fmt.Fprintf(&b, "  (func (export \"f%d\") (param i32 i32) (v128.store (i32.const 64) (v128.not (v128.const i64x2 1 2)))\n", n)
+			fmt.Fprintf(&b, "  (func (export \"f%d\") (param ADDR ADDR) (v128.store (ADDR.const 64) (v128.not (v128.const i64x2 1 2)))\n", n)
 			fmt.Fprintf(&b, "    (%s %s (local.get 1) (%s %s %s (local.get 0) %s))\n", store, storeLane, load, off, lane, operand)
 			fmt.Fprintf(&b, "    (%s %s %s (local.get 1) (%s %s (local.get 0) %s)))\n", store, off, storeLane, load, lane, operand)
 			n++
@@ -562,25 +563,34 @@ func memoryModule() (wat string, n int) {
 	for _, store := range []string{
 		"i32.store8 X (i32.const 0)", "i32.store16 X (i32.const 0)", "i32.store X (i32.const 0)", "i64.store X (i64.const 0)", "i64.store8 X (i64.const 256)",
 		"f32.store X (f32.const 0)", "f64.store X (f64.const 0)", "f32.store X (f32.const -0)", "f64.store X (f64.const -0)", "v128.store X (v128.const i64x2 0 0)",
-		"i32.store8 X (i32.wrap_i64 (i64.load (i32.const 64)))", "i32.store X (i32.wrap_i64 (i64.load (i32.const 64)))",
+		"i32.store8 X (i32.wrap_i64 (i64.load (ADDR.const 64)))", "i32.store X (i32.wrap_i64 (i64.load (ADDR.const 64)))",
 	} {
-		fmt.Fprintf(&b, "  (func (export \"f%d\") (param i32 i32) (v128.store (i32.const 64) (v128.not (v128.const i64x2 1 2)))\n", n)
+		fmt.Fprintf(&b, "  (func (export \"f%d\") (param ADDR ADDR) (v128.store (ADDR.const 64) (v128.not (v128.const i64x2 1 2)))\n", n)
 		for _, off := range []string{"", "offset=32", "offset=8195"} {
 			fmt.Fprintf(&b, "    (%s)\n", strings.Replace(store, "X", off+" (local.get 1)", 1))
 		}
-		fmt.Fprintf(&b, "    (%s))\n", strings.Replace(store, "X", "offset=16777216 (i32.const 48)", 1))
+		fmt.Fprintf(&b, "    (%s))\n", strings.Replace(store, "X", "offset=16777216 (ADDR.const 48)", 1))
 		n++
 	}
 	// Places near each other, before and after a call, and constant ones.
-	b.WriteString(`  (func $touch (param $depth i32) (v128.store offset=80 (i32.const 0) (v128.const i64x2 5 6)) (if (local.get $depth) (then (call $touch (i32.sub (local.get $depth) (i32.const 1))))))` + "\n")
-	fmt.Fprintf(&b, `  (func (export "f%d") (param $from i32) (param $to i32) (local $v v128)
+	b.WriteString(`  (func $touch (param $depth i32) (v128.store offset=80 (ADDR.const 0) (v128.const i64x2 5 6)) (if (local.get $depth) (then (call $touch (i32.sub (local.get $depth) (i32.const 1))))))` + "\n")
+	fmt.Fprintf(&b, `  (func (export "f%d") (param $from ADDR) (param $to ADDR) (local $v v128)
     (local.set $v (i8x16.add (v128.load offset=1052688 (local.get $from)) (v128.load offset=1052704 (local.get $from))))
     (i32.store offset=70000 (local.get $to) (i32.load offset=70004 (local.get $from)))
-    (i64.store offset=70008 (local.get $to) (i64.load offset=16777249 (i32.const 0)))
+    (i64.store offset=70008 (local.get $to) (i64.load offset=16777249 (ADDR.const 0)))
     (call $touch (i32.const 2))
     (local.set $v (i8x16.add (local.get $v) (v128.load offset=1052720 (local.get $from))))
-    (v128.store offset=16777300 (i32.const 7) (v128.load8_splat offset=70001 (local.get $to)))
-    (v128.store offset=70016 (local.get $to) (i8x16.add (local.get $v) (v128.load32_splat offset=40 (i32.const 65536)))))
+    (v128.store offset=16777300 (ADDR.const 7) (v128.load8_splat offset=70001 (local.get $to)))
+    (v128.store offset=70016 (local.get $to) (i8x16.add (local.get $v) (v128.load32_splat offset=40 (ADDR.const 65536)))))
+`, n)
+	n++
+	// Constants that are added to an address, and small ones to one near the last.
+	fmt.Fprintf(&b, `  (func (export "f%d") (param $from ADDR) (param $to ADDR) (local $v v128)
+    (local.set $v (v128.load offset=8 (ADDR.add (ADDR.add (local.get $from) (ADDR.const 24)) (ADDR.const 16))))
+    (local.set $v (i8x16.add (local.get $v) (v128.load8_splat offset=3 (ADDR.add (local.get $from) (ADDR.const 5)))))
+    (local.set $v (i8x16.add (local.get $v) (v128.load32_zero (ADDR.add (local.get $from) (ADDR.const -12)))))
+    (i64.store16 (ADDR.add (local.get $to) (ADDR.const 4098)) (i64.load (ADDR.add (ADDR.const 1048576) (local.get $from))))
+    (v128.store (ADDR.add (local.get $to) (ADDR.const 1000000)) (local.get $v)))
 `, n)
 	n++
 	for load, store := range map[string]string{
@@ -596,12 +606,12 @@ func memoryModule() (wat string, n int) {
 	for _, size := range []int{8, 16, 32, 64} {
 		for _, lane := range []int{1, 128/size - 2} {
 			i := strconv.Itoa(lane)
-			add(fmt.Sprintf("v128.load%d_lane", size), i, "(v128.load (i32.const 64))", "v128.store", "")
+			add(fmt.Sprintf("v128.load%d_lane", size), i, "(v128.load (ADDR.const 64))", "v128.store", "")
 			add("v128.load", "", "", fmt.Sprintf("v128.store%d_lane", size), i)
 		}
 	}
 	b.WriteString(")")
-	return b.String(), n
+	return strings.ReplaceAll(b.String(), "ADDR", address), n
 }
 
 // manyLocals is a function with so many values on the stack that an instruction
@@ -660,7 +670,7 @@ func farVectors() string {
 }
 
 // controlWat has functions whose control flow, calls and globals have all that
-// assembly of their own can have, and some with what it cannot have yet.
+// assembly of their own can have, and two that have none.
 var controlWat = `(module
   (import "env" "shared" (global $shared (mut i64)))
   (import "env" "fixed" (global $fixed f64))
@@ -671,8 +681,8 @@ var controlWat = `(module
   (global $f64 (mut f64) (f64.const 8.5))
   (global $v128 (mut v128) (v128.const i64x2 9 10))
 
-  ;; The assembly of these comes from their Go bodies: several results, a call of a
-  ;; function with such results, a reference, and one that only moves a vector.
+  ;; The assembly of the last two comes from their Go bodies: one has a reference,
+  ;; the other only moves a vector.
   (func $several (export "several") (param $x i32) (result i32 i32)
     (v128.store (i32.const 0) (v128.not (v128.load (i32.const 0))))
     (local.get $x) (i32.load (i32.const 0)))
@@ -1076,10 +1086,21 @@ func run(name string, f func(x, y int32) int64) {
 // TestVectorAsmMemory runs the loads and stores, also where they are out of
 // bounds.
 func TestVectorAsmMemory(t *testing.T) {
-	wat, n := memoryModule()
+	requireMemoryModule(t, "i32", "int32", "")
+}
+
+// TestVectorAsmMemory64 is TestVectorAsmMemory with addresses of 64 bits, also such
+// that no memory of the module reaches.
+func TestVectorAsmMemory64(t *testing.T) {
+	requireMemoryModule(t, "i64", "int64", ", 300*65536 - 1, 300 * 65536, 1<<33, -1<<40")
+}
+
+func requireMemoryModule(t *testing.T, address, goType, far string) {
+	t.Helper()
+	wat, n := memoryModule(address)
 	var calls strings.Builder
 	for i := range n {
-		fmt.Fprintf(&calls, "\t\tfunc(from, to int32) { $CALL{F%d}(from, to) },\n", i)
+		fmt.Fprintf(&calls, "\t\tfunc(from, to address) { $CALL{F%d}(from, to) },\n", i)
 	}
 	single, multi := requireSameAsPure(t, testfixture.WasmOf(t, wat), transpile.Options{}, `package main
 
@@ -1089,12 +1110,14 @@ import (
 	"prog/pkg"
 )
 
+type address = `+goType+`
+
 func main() {
 	m := pkg.New()
-	for i, f := range []func(from, to int32) {
+	for i, f := range []func(from, to address) {
 `+calls.String()+`	} {
-		for _, from := range []int32{32, 33, 38, 1, 260*65536 - 16, 260*65536 - 4, 260*65536 - 1, -2, -16777216} {
-			for _, to := range []int32{1000, 1003, 260*65536 - 20, 260*65536 - 3, -1} {
+		for _, from := range []address{32, 33, 38, 1, 260*65536 - 16, 260*65536 - 4, 260*65536 - 1, -2, -16777216`+far+`} {
+			for _, to := range []address{1000, 1003, 260*65536 - 20, 260*65536 - 3, -1`+far+`} {
 				fmt.Println(i, from, to, trap(f, from, to))
 			}
 		}
@@ -1102,7 +1125,7 @@ func main() {
 	fmt.Println($CALL{Sum}())
 }
 
-func trap(f func(from, to int32), from, to int32) (trapped bool) {
+func trap(f func(from, to address), from, to address) (trapped bool) {
 	defer setTrap(&trapped)
 	f(from, to)
 	return false
@@ -1171,10 +1194,10 @@ func printTrap() {
 	}
 }
 `)
-	// loops, $callMixed, $callNothing, $mixed, $nothing, calls, globals, bulk, trap,
-	// empty, sameTarget, choices, table, wideTable and manyLocals, and $callSeveral,
-	// in which the body of $several replaces the call.
-	requireVectorAsm(t, 16, single, multi)
+	// $several, difference, loops, $callMixed, $callNothing, $mixed, $nothing, calls,
+	// globals, bulk, trap, empty, sameTarget, choices, table, wideTable and
+	// manyLocals, and $callSeveral, in which the body of $several replaces the call.
+	requireVectorAsm(t, 18, single, multi)
 }
 
 // TestVectorAsmFarVectors runs functions whose vectors are far from what their

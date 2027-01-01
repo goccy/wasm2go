@@ -79,6 +79,7 @@ func (o x64Op) write(w *writer, rs ...reg) {
 // locate returns how an instruction gets to what is off bytes from addr, an
 // address of the program.
 func (s x64) locate(addr *ssa.Value, off uint64) location {
+	addr, off = s.split(addr, off)
 	k, isConst := constantOf(addr)
 	if isConst {
 		off += k.lo
@@ -167,7 +168,7 @@ func (s x64) compute(v *ssa.Value) {
 	case ssa.OpSimdMemCall:
 		s.vectorMemory(v)
 	default:
-		s.fail("%v", v.Op)
+		s.callGo(v)
 	}
 }
 
@@ -410,7 +411,7 @@ func (s x64) scalar(v *ssa.Value) {
 	case "f32_convert_i64_u", "f64_convert_i64_u":
 		s.fromUnsigned(v, float)
 	default:
-		s.fail("%v", v.Aux)
+		s.callGo(v)
 	}
 }
 

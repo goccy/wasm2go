@@ -385,7 +385,7 @@ func (s a64) vector(v *ssa.Value) {
 	case "simd_i8x16_shuffle":
 		p, ok := constantOf(v.Args[2])
 		if !ok {
-			s.fail("a shuffle whose lanes are not constant")
+			s.callGo(v)
 			return
 		}
 		s.shuffle(v, p)
@@ -422,7 +422,7 @@ func (s a64) vector(v *ssa.Value) {
 			w.word(opORR, d, vecScratch, vecScratch)
 		}})
 	default:
-		s.fail("%v", v.Aux)
+		s.callGo(v)
 	}
 }
 
@@ -699,22 +699,22 @@ func (l lane) access(i uint32) uint32 {
 // is out of bounds traps as it does for the other accesses, so those that leave
 // it to one before them to trap are no different here.
 func (s a64) vectorMemory(v *ssa.Value) {
-	off := s.number(v.Args[1])
-	if l, ok := vectorLoads[v.Aux]; ok {
+	off, access := s.number(v.Args[1]), accessOf(v)
+	if l, ok := vectorLoads[access]; ok {
 		s.load(v, l.memoryOp, off, l.then)
 		return
 	}
-	if v.Aux == "simd_v128_store" {
+	if access == vectorStoreName {
 		s.store(v, v.Args[2], vectorStore, off)
 		return
 	}
-	if l, ok := loadSplats[v.Aux]; ok {
+	if l, ok := loadSplats[access]; ok {
 		s.add(&inst{dst: s.result(v), args: []*value{s.pointer(v.Args[0], off)}, write: func(w *writer, d reg, a []reg) {
 			w.word(0x4D40C000|uint32(l)<<10, d, a[0], 0)
 		}})
 		return
 	}
-	l, i, isLoad, ok := s.laneAccess(v)
+	l, i, isLoad, ok := s.laneAccess(v, access)
 	if !ok {
 		return
 	}

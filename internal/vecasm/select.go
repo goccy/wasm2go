@@ -17,6 +17,9 @@ type Env struct {
 	// Func returns the name of a function of the module in the output, and its
 	// signature.
 	Func func(index uint32) (string, ssa.FuncSig)
+	// Operation returns the name of a Go function that does v alone and is where
+	// the helpers are, and its signature.
+	Operation func(v *ssa.Value) (string, ssa.FuncSig)
 }
 
 // Callee is what an assembly body calls, by its name in the output: a helper, or
@@ -24,6 +27,7 @@ type Env struct {
 type Callee struct {
 	Name   string
 	Helper bool
+	Index  uint32 // of the function of the module
 }
 
 // Unsupported is the error for a function that has something for which there is
@@ -84,6 +88,7 @@ type selector struct {
 
 	params  []*value
 	results []ssa.Type
+	frame   frame // of the function
 	// The instance, the start of its linear memory, and places in the memory, by
 	// how far they are from its start. A call may move the memory. As it clobbers
 	// every register, too, all of them are made again after each.
@@ -269,50 +274,90 @@ func (s *selector) global(index uint32, t ssa.Type) func(w *writer, m reg) strin
 	}
 }
 
+// pending is the operand for the field that tells whether the function returned
+// with an exception.
+func (s *selector) pending(w *writer, m reg) string { return w.field(s.env.Name("excPending"), m) }
+
 // operation selects the instructions of v, whose value something needs, or which
 // does something else, too.
 func (s *selector) operation(v *ssa.Value) {
-	switch v.Op {
-	case ssa.OpGlobalGet:
-		operand := s.global(uint32(v.AuxInt), v.Type)
+	get := func(operand func(*writer, reg) string) {
 		s.add(&inst{dst: s.result(v), args: []*value{s.instance}, write: func(w *writer, d reg, a []reg) {
 			w.load(kindOf(v.Type), d, operand(w, a[0]))
 		}})
-	case ssa.OpGlobalSet:
-		operand := s.global(uint32(v.AuxInt), v.Args[0].Type)
-		s.add(&inst{args: []*value{s.instance, s.use(v.Args[0])}, write: func(w *writer, _ reg, a []reg) {
-			w.store(kindOf(v.Args[0].Type), operand(w, a[0]), a[1])
+	}
+	set := func(operand func(*writer, reg) string, x *value) {
+		s.add(&inst{args: []*value{s.instance, x}, write: func(w *writer, _ reg, a []reg) {
+			w.store(x.kind, operand(w, a[0]), a[1])
 		}})
+	}
+	switch v.Op {
+	case ssa.OpGlobalGet:
+		get(s.global(uint32(v.AuxInt), v.Type))
+	case ssa.OpGlobalSet:
+		set(s.global(uint32(v.AuxInt), v.Args[0].Type), s.use(v.Args[0]))
+	case ssa.OpExcPending:
+		get(s.pending)
+	case ssa.OpExcRearm:
+		set(s.pending, s.constant(constant{kind: ssa.TypeI32, lo: 1}))
+	case ssa.OpExcClear:
+		set(s.pending, s.constant(constant{kind: ssa.TypeI32}))
 	case ssa.OpCallDirect:
 		if v.Aux != nil {
 			s.fail("a call of an outlined function")
 			return
 		}
-		name, sig := s.env.Func(uint32(v.AuxInt))
-		s.call(Callee{Name: name}, sig, v)
-	case ssa.OpMemoryCopy:
-		s.call(s.helper("memoryCopy"), threeInts, v)
-	case ssa.OpMemoryFill:
-		s.call(s.helper("memoryFill"), threeInts, v)
+		index := uint32(v.AuxInt)
+		name, sig := s.env.Func(index)
+		s.call(Callee{Name: name, Index: index}, sig, v)
+	case ssa.OpMemoryCopy, ssa.OpMemoryFill:
+		name, sig := map[ssa.Op]string{ssa.OpMemoryCopy: "memoryCopy", ssa.OpMemoryFill: "memoryFill"}[v.Op], ssa.FuncSig{}
+		for _, x := range v.Args {
+			sig.Params = append(sig.Params, x.Type)
+		}
+		if sig.Params[0] == ssa.TypeI64 {
+			name += "64"
+		}
+		s.call(s.helper(name), sig, v)
+	case ssa.OpSelect: // comes with the call
+	case ssa.OpInMemory:
+		args, jump := s.branch(v.Args[0])
+		trap := s.helper("wasm_trap_memory_oob")
+		s.add(&inst{args: args, write: func(w *writer, _ reg, a []reg) { jump(w, a, true, w.trap(trap)) }})
 	default:
 		s.compute(v)
 	}
 }
 
-var threeInts = ssa.FuncSig{Params: []ssa.Type{ssa.TypeI32, ssa.TypeI32, ssa.TypeI32}}
+// callGo selects the call of the Go function that does v, for which there are no
+// instructions here.
+func (s *selector) callGo(v *ssa.Value) {
+	name, sig := s.env.Operation(v)
+	s.call(Callee{Name: name, Helper: true}, sig, v)
+}
 
 // call selects the call v of a function that gets the instance, too.
 func (s *selector) call(c Callee, sig ssa.FuncSig, v *ssa.Value) {
 	if !fits(sig) {
-		s.fail("a call with several results, references or too many arguments")
+		s.fail("a call with references or too many arguments")
 		return
 	}
 	at := frameOf(sig)
 	s.out.outArgs = max(s.out.outArgs, (at.size+7)&^7)
-	if s.needed[v.ID] {
+	result := func(v *ssa.Value, i int64) {
 		s.add(&inst{dst: s.result(v), write: func(w *writer, d reg, _ []reg) {
-			w.load(sig.Results[0], d, w.reach(sig.Results[0], w.outArg(at.result)))
+			w.load(sig.Results[i], d, w.reach(sig.Results[i], w.outArg(at.results[i])))
 		}})
+	}
+	switch {
+	case len(sig.Results) > 1:
+		for _, r := range v.Block.Values {
+			if r.Op == ssa.OpSelect && r.Args[0] == v && s.needed[r.ID] {
+				result(r, r.AuxInt)
+			}
+		}
+	case s.needed[v.ID]:
+		result(v, 0)
 	}
 	s.add(&inst{call: true, write: func(w *writer, _ reg, _ []reg) { w.call(c) }})
 	for i, t := range sig.Params {
@@ -323,12 +368,11 @@ func (s *selector) call(c Callee, sig ssa.FuncSig, v *ssa.Value) {
 	s.add(&inst{args: []*value{s.instance}, write: func(w *writer, _ reg, a []reg) { w.store(ssa.TypeI64, w.outArg(0), a[0]) }})
 }
 
-// frame is where the arguments of a function and its result are, from the first
+// frame is where the arguments of a function and its results are, from the first
 // argument on, which is the instance.
 type frame struct {
-	params []int
-	result int
-	size   int // of all
+	params, results []int
+	size            int // of all
 }
 
 func frameOf(sig ssa.FuncSig) (f frame) {
@@ -349,37 +393,33 @@ func frameOf(sig ssa.FuncSig) (f frame) {
 		f.params = append(f.params, place(t))
 	}
 	f.size = (f.size + 7) &^ 7
-	f.result = f.size
 	for _, t := range sig.Results {
-		place(t)
+		f.results = append(f.results, place(t))
 	}
 	return f
 }
 
-// MaxArgs is a size of arguments and result with which assembly can call a
+// MaxArgs is a size of arguments and results with which assembly can call a
 // function that has its Go body. The compiler's wrapper for such a call has them
 // in its frame and does not test the stack, and the linker allows 792 bytes to all
 // functions that do not and call each other.
 const MaxArgs = 700
 
 // fits reports whether this can be the signature of a function with assembly of
-// its own, or of one that it calls: with no more than one result, types that a
-// register can hold, and not too many parameters.
+// its own, or of one that it calls: with no references, for which the collector
+// would have to know where they are, and not too many parameters.
 func fits(sig ssa.FuncSig) bool {
-	return len(sig.Results) <= 1 && !slices.ContainsFunc(slices.Concat(sig.Params, sig.Results), isObject) && frameOf(sig).size <= MaxArgs
+	return !slices.Contains(slices.Concat(sig.Params, sig.Results), ssa.TypeRef) && frameOf(sig).size <= MaxArgs
 }
-
-// isObject reports whether no register can hold a value of type t.
-func isObject(t ssa.Type) bool { return t == ssa.TypeRef || t == ssa.TypeTuple }
 
 // selectFunc selects the instructions of f.
 func selectFunc(f *ssa.Func, env *Env, arch *architecture) (*function, error) {
-	if !fits(f.Sig) || f.MutableLocals || len(f.TryRegions) > 0 {
-		return nil, Unsupported("several results, references, exceptions or too many parameters")
+	if !fits(f.Sig) {
+		return nil, Unsupported("references or too many parameters")
 	}
 	at := frameOf(f.Sig)
 	s := &selector{
-		arch: arch, env: env, out: &function{args: at.size}, consts: map[constant]*value{}, results: f.Sig.Results,
+		arch: arch, env: env, out: &function{args: at.size}, consts: map[constant]*value{}, results: f.Sig.Results, frame: at,
 		values: make([]*value, len(f.Values)), uses: make([]int, len(f.Values)), needed: make([]bool, len(f.Values)),
 		places: map[uint64]*value{}, products: map[*ssa.Value]*products{}, summed: map[*ssa.Value]bool{},
 	}
@@ -401,10 +441,12 @@ func selectFunc(f *ssa.Func, env *Env, arch *architecture) (*function, error) {
 		s.params = append(s.params, v)
 	}
 	heads := s.layout(f)
-	s.count(f)
+	if s.count(f); s.err != nil {
+		return nil, s.err
+	}
 	s.graph(f, heads)
 	for _, b := range heads {
-		if s.selectBlock(b, at.result); s.err != nil {
+		if s.selectBlock(b); s.err != nil {
 			return nil, s.err
 		}
 	}
@@ -464,14 +506,16 @@ func (s *selector) count(f *ssa.Func) {
 			s.needed[v.ID] = true
 		}
 	}
+	tested := false // whether there are tests of addresses
 	for _, b := range f.Blocks {
 		for _, v := range b.Values {
-			if isObject(v.Type) {
+			if v.Type == ssa.TypeRef {
 				s.fail("%v", v.Type)
 			}
 			if v != resolve(v) {
 				continue // whatever uses it uses what it stands for
 			}
+			tested = tested || v.Op == ssa.OpInMemory
 			for _, x := range v.Args {
 				if v.Op == ssa.OpPhi {
 					use(x, nil)
@@ -483,18 +527,25 @@ func (s *selector) count(f *ssa.Func) {
 		if b.Control != nil {
 			use(b.Control, b)
 		}
-		if v := s.returned(b); v != nil {
+		for _, v := range s.returned(b) {
 			use(v, b)
+		}
+	}
+	// A load may be what tests the address of another access, for which there is
+	// no test then. So it takes place even if nothing needs what it loads.
+	for _, v := range f.Values {
+		if v != nil && tested && loads[v.Op].size != 0 {
+			s.needed[v.ID] = true
 		}
 	}
 }
 
-// returned returns the result of the function that b returns, if it does.
-func (s *selector) returned(b *ssa.Block) *ssa.Value {
-	if b.Kind != ssa.BlockRet || len(s.results) == 0 {
+// returned returns the results of the function that b returns, if it does.
+func (s *selector) returned(b *ssa.Block) []*ssa.Value {
+	if b.Kind != ssa.BlockRet {
 		return nil
 	}
-	return b.Values[len(b.Values)-1]
+	return b.Values[len(b.Values)-len(s.results):]
 }
 
 // graph makes the phis of the blocks that begin with heads and the edges between
@@ -539,8 +590,7 @@ func (s *selector) graph(f *ssa.Func, heads []*ssa.Block) {
 }
 
 // selectBlock selects the instructions of b and of those that only follow it.
-// result is where the result of the function goes.
-func (s *selector) selectBlock(b *ssa.Block, result int) {
+func (s *selector) selectBlock(b *ssa.Block) {
 	out := s.blocks[b]
 	s.block, s.insts, s.bases, s.made = out, nil, map[*value][]*base{}, nil
 	all := []*ssa.Block{b}
@@ -548,7 +598,7 @@ func (s *selector) selectBlock(b *ssa.Block, result int) {
 		b = s.after[b]
 		all = append(all, b)
 	}
-	s.leave(b, out, result)
+	s.leave(b, out)
 	for _, b := range slices.Backward(all) {
 		if post := s.after[b]; post != nil && b.Kind == ssa.BlockIf {
 			then, els := b.Succs[0].Block.Succs[0].Index, b.Succs[1].Block.Succs[0].Index
@@ -570,14 +620,15 @@ func (s *selector) selectBlock(b *ssa.Block, result int) {
 }
 
 // leave selects the instructions that end b.
-func (s *selector) leave(b *ssa.Block, out *block, result int) {
+func (s *selector) leave(b *ssa.Block, out *block) {
 	switch b.Kind {
 	case ssa.BlockPlain:
 	case ssa.BlockRet:
 		out.term = &inst{write: func(w *writer, _ reg, _ []reg) { w.op("RET") }}
-		if v := s.returned(b); v != nil {
+		for i, v := range s.returned(b) {
+			t := s.results[i]
 			s.add(&inst{args: []*value{s.use(v)}, write: func(w *writer, _ reg, a []reg) {
-				w.store(s.results[0], w.reach(s.results[0], fmt.Sprintf("r0+%d(FP)", result)), a[0])
+				w.store(t, w.reach(t, fmt.Sprintf("r%d+%d(FP)", i, s.frame.results[i])), a[0])
 			}})
 		}
 	case ssa.BlockUnreachable:

@@ -230,7 +230,7 @@ func (s x64) vector(v *ssa.Value) {
 	case "simd_i8x16_shuffle":
 		p, ok := constantOf(v.Args[2])
 		if !ok {
-			s.fail("a shuffle whose lanes are not constant")
+			s.callGo(v)
 			return
 		}
 		s.shuffle(v, p)
@@ -303,7 +303,7 @@ func (s x64) vector(v *ssa.Value) {
 	case "simd_f32x4_min", "simd_f32x4_max", "simd_f64x2_min", "simd_f64x2_max":
 		s.minMax(v, x64Floats{double: v.Aux == "simd_f64x2_min" || v.Aux == "simd_f64x2_max"}, v.Aux == "simd_f32x4_max" || v.Aux == "simd_f64x2_max")
 	default:
-		s.fail("%v", v.Aux)
+		s.callGo(v)
 	}
 }
 
@@ -781,25 +781,25 @@ var x64VectorLoads = map[any]string{
 // is out of bounds traps as it does for the other accesses, so those that leave
 // it to one before them to trap are no different here.
 func (s x64) vectorMemory(v *ssa.Value) {
-	off := s.number(v.Args[1])
-	if op, ok := x64VectorLoads[v.Aux]; ok {
+	off, access := s.number(v.Args[1]), accessOf(v)
+	if op, ok := x64VectorLoads[access]; ok {
 		s.load(v, op, off)
 		return
 	}
-	if v.Aux == "simd_v128_store" {
+	if access == vectorStoreName {
 		s.store(v, v.Args[2], "VMOVDQU", off)
 		return
 	}
 	p := s.locate(v.Args[0], off)
 	n := len(p.regs)
-	if l, ok := loadSplats[v.Aux]; ok {
+	if l, ok := loadSplats[access]; ok {
 		s.add(&inst{dst: s.result(v), args: append(p.regs, s.zeroVector()), early: true, write: func(w *writer, d reg, a []reg) {
 			w.with("VPINSR"+l.letter(), []string{"$0", p.there(w, a)}, a[n], d)
 			w.spread(l, d, d, a[n:])
 		}})
 		return
 	}
-	l, i, isLoad, ok := s.laneAccess(v)
+	l, i, isLoad, ok := s.laneAccess(v, access)
 	if !ok {
 		return
 	}

@@ -85,12 +85,12 @@ func goRunAtCPULevels(t *testing.T, dir string, args ...string) map[string]strin
 }
 
 // writeProgram translates bin with opts into package pkg of a module named
-// prog and writes it with mainSrc as a runnable program. $CALL{Name}( in
-// mainSrc becomes a call of the export on the module m, which is a method in
-// single-package output and a function in multi-package output. It requires
-// what holds for the assembly of every translation, and returns the
-// program's directory and the text of the package's assembly by its file's
-// base name.
+// prog, or into the one that opts name there, and writes it with mainSrc as a
+// runnable program. $CALL{Name}( in mainSrc becomes a call of the export on the
+// module m, which is a method in single-package output and a function in
+// multi-package output. It requires what holds for the assembly of every
+// translation, and returns the program's directory and the text of the
+// package's assembly by its file's base name.
 func writeProgram(t *testing.T, bin []byte, opts transpile.Options, multi bool, mainSrc string) (dir string, asm map[string]string) {
 	t.Helper()
 	if multi {
@@ -101,7 +101,11 @@ func writeProgram(t *testing.T, bin []byte, opts transpile.Options, multi bool, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	opts.Package, opts.OutputImportPath = "pkg", "prog/pkg"
+	opts.Package = "pkg"
+	if opts.OutputImportPath == "" {
+		opts.OutputImportPath = "prog/pkg"
+	}
+	pkgDir := strings.TrimPrefix(opts.OutputImportPath, "prog/")
 	var buf bytes.Buffer
 	res, err := transpile.Translate(&buf, m, opts)
 	if err != nil {
@@ -124,7 +128,7 @@ func writeProgram(t *testing.T, bin []byte, opts transpile.Options, multi bool, 
 	}
 	write("main.go", []byte(call.Replace(mainSrc)))
 	if buf.Len() > 0 {
-		write("pkg/gen.go", buf.Bytes())
+		write(pkgDir+"/gen.go", buf.Bytes())
 	}
 	files := map[string][]byte{}
 	for _, set := range []map[string][]byte{res.Files, res.Sidecars, res.AuxFiles} {
@@ -132,7 +136,7 @@ func writeProgram(t *testing.T, bin []byte, opts transpile.Options, multi bool, 
 	}
 	asm = map[string]string{}
 	for name, data := range files {
-		write("pkg/"+name, data)
+		write(pkgDir+"/"+name, data)
 		// An assembly file's text is in the file it includes, with the
 		// instructions it repeats behind macros.
 		if base := filepath.Base(name); filepath.Ext(base) == ".h" {

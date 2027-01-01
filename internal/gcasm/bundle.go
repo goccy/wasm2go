@@ -670,7 +670,7 @@ var (
 // declSig renders the Go declaration signature shared by the plain
 // decl and the gated stub decls. Packed boundaries carry only the
 // module pointer; their values ride the per-module scratch.
-func declSig(rel, name string, declParams []wasm.ValType, hasRes bool, res ArgKind, synth map[string]SynthSig) string {
+func declSig(rel, name string, declParams, declResults []wasm.ValType, synth map[string]SynthSig) string {
 	var sigB strings.Builder
 	fmt.Fprintf(&sigB, "(m %s", moduleTypeName(rel))
 	if ss, isSynth := synth[name]; !isSynth || !ss.Packed {
@@ -679,8 +679,11 @@ func declSig(rel, name string, declParams []wasm.ValType, hasRes bool, res ArgKi
 		}
 	}
 	sigB.WriteString(")")
-	if hasRes {
-		fmt.Fprintf(&sigB, " (r0 %s)", goTypeName(res))
+	for i, r := range declResults {
+		fmt.Fprintf(&sigB, "%s%d %s", []string{" (r", ", r"}[min(i, 1)], i, goTypeName(wasmKind(r)))
+	}
+	if len(declResults) > 0 {
+		sigB.WriteString(")")
 	}
 	return sigB.String()
 }
@@ -828,6 +831,44 @@ func buildPkg(
 		}
 		return macros.name("Fn"+idx, sym)
 	}
+	// fnOperand returns how the asm names the function name, of index idx, of the
+	// module, which is in the package at path cpkg.
+	fnOperand := func(cpkg, cname string, idx uint32) string {
+		if cpkg == selfPath {
+			return "·" + cname
+		}
+		// Remote fn (transformed or fallback): CALL the remote
+		// symbol directly. The plan 9 lexer maps U+00B7 to "." and
+		// U+2215 to "/", so a dotted import path is spellable in an
+		// asm operand and the linker sees the canonical symbol —
+		// no forwarding frame. Transformed remotes resolve against
+		// the remote TEXT (ABI0, the exact layout the marshalling
+		// below stages); fallback remotes resolve against the ABI0
+		// wrapper their own package's gcasmABI0Keep anchor forces
+		// the compiler to emit. Imports still cannot be used (chunk
+		// call graphs are cyclic), but no import is needed: every
+		// chunk is linked via the root package's import chain, the
+		// same guarantee the old //go:linkname forwards relied on.
+		// A path plan 9 cannot spell (e.g. a hyphenated host repo)
+		// or a callee outside the capture keeps the historical
+		// Go-wrapper hop.
+		sym := cpkg + "." + cname
+		if fnOwner[cname] == cpkg && asmhost.Plan9AsmPathSafe(cpkg) {
+			spelledRemote[sym] = true
+			return remoteName(cpkg, cname, strconv.FormatUint(uint64(idx), 10), callRefs[sym])
+		}
+		wrap := "gcasmFwd" + cname
+		params, _, hasRes, res := fnKinds(idx)
+		sig := goSigB{params: params, hasRes: hasRes, res: res, ok: true}
+		if !hasRes {
+			for _, r := range mod.FuncTypeOf(idx).Results {
+				sig.results = append(sig.results, wasmKind(r))
+			}
+		}
+		goForwards[wrap] = sym
+		goForwardSig[wrap] = sig
+		return "·" + wrap
+	}
 	calleeSig := func(sym string) ([]ArgKind, bool, ArgKind, string, bool) {
 		if std, ok := stdlibWrapperTable[sym]; ok {
 			stdlibUsed[sym] = true
@@ -848,32 +889,7 @@ func buildPkg(
 			if len(mod.FuncTypeOf(uint32(idx)).Results) > 1 || res == ArgRef || slices.Contains(params, ArgRef) {
 				return nil, false, 0, "", false // cfg.GoBodies has its callers
 			}
-			if cpkg == selfPath {
-				return params, hasRes, res, "·" + cname, true
-			}
-			// Remote fn (transformed or fallback): CALL the remote
-			// symbol directly. The plan 9 lexer maps U+00B7 to "." and
-			// U+2215 to "/", so a dotted import path is spellable in an
-			// asm operand and the linker sees the canonical symbol —
-			// no forwarding frame. Transformed remotes resolve against
-			// the remote TEXT (ABI0, the exact layout the marshalling
-			// below stages); fallback remotes resolve against the ABI0
-			// wrapper their own package's gcasmABI0Keep anchor forces
-			// the compiler to emit. Imports still cannot be used (chunk
-			// call graphs are cyclic), but no import is needed: every
-			// chunk is linked via the root package's import chain, the
-			// same guarantee the old //go:linkname forwards relied on.
-			// A path plan 9 cannot spell (e.g. a hyphenated host repo)
-			// or a callee outside the capture keeps the historical
-			// Go-wrapper hop.
-			if fnOwner[cname] == cpkg && asmhost.Plan9AsmPathSafe(cpkg) {
-				spelledRemote[sym] = true
-				return params, hasRes, res, remoteName(cpkg, cname, m[1], callRefs[sym]), true
-			}
-			wrap := "gcasmFwd" + cname
-			goForwards[wrap] = sym
-			goForwardSig[wrap] = goSigB{params: params, hasRes: hasRes, res: res, ok: true}
-			return params, hasRes, res, "·" + wrap, true
+			return params, hasRes, res, fnOperand(cpkg, cname, uint32(idx)), true
 		}
 		// Helper (plain Go function). Same package: direct. Other
 		// package (base): local Go wrapper via linkname.
@@ -886,9 +902,10 @@ func buildPkg(
 		}
 		return hs.params, hs.hasRes, hs.res, helperOperand(sym, hs), true
 	}
-	// simdCall resolves the pair-form SIMD helper sym for a body that
-	// calls it (TransformOptions.SimdCall).
-	simdCall := func(sym string) (params, results []ArgKind, localSym string, ok bool) {
+	// helperSig resolves the helper sym, which may have several results, for
+	// a body that calls it: the assembly of cfg.VectorAsm, and one that
+	// calls the pair-form SIMD helpers (TransformOptions.SimdCall).
+	helperSig := func(sym string) (params, results []ArgKind, localSym string, ok bool) {
 		i := strings.LastIndex(sym, ".")
 		if i < 0 || !strings.HasPrefix(sym, importPath) {
 			return nil, nil, "", false
@@ -914,7 +931,7 @@ func buildPkg(
 		var names []string
 		var hasRes bool
 		var res ArgKind
-		var declParams []wasm.ValType
+		var declParams, declResults []wasm.ValType
 		var argBytes string
 		var goBodyOnly bool   // whether the assembly cannot come from the Go body
 		var own *vecasm.Func  // that of cfg.VectorAsm
@@ -951,6 +968,7 @@ func buildPkg(
 			}
 			if ss.Result != nil {
 				hasRes, res = true, wasmKind(*ss.Result)
+				declResults = []wasm.ValType{*ss.Result}
 			}
 			declParams = ss.Params
 			// Pure-Go bodies are forbidden on the asm GOARCHs, so a
@@ -974,7 +992,7 @@ func buildPkg(
 			}
 			idx := uint32(idx64)
 			params, names, hasRes, res = fnKinds(idx)
-			declParams = mod.FuncTypeOf(idx).Params
+			declParams, declResults = mod.FuncTypeOf(idx).Params, mod.FuncTypeOf(idx).Results
 			goBodyOnly = isFallbackSig(idx)
 			if own = cfg.VectorAsm[arch.name][idx]; own != nil && ov == nil {
 				vector = &levelBody{featureVar: arch.simdVar, sym: name}
@@ -984,13 +1002,14 @@ func buildPkg(
 				argBytes = strconv.Itoa(own.ArgBytes())
 				var fields []string
 				vector.text, fields, err = own.Text(vector.sym, func(c vecasm.Callee) (string, error) {
-					owner := fnOwner[c.Name]
-					if c.Helper {
-						if owner = importPath; rel != "" {
-							owner += "/base"
-						}
+					if !c.Helper {
+						return fnOperand(fnOwner[c.Name], c.Name, c.Index), nil
 					}
-					_, _, _, operand, ok := calleeSig(owner + "." + c.Name)
+					owner := importPath
+					if rel != "" {
+						owner += "/base"
+					}
+					_, _, operand, ok := helperSig(owner + "." + c.Name)
 					if !ok {
 						return "", fmt.Errorf("%s: no way to call %s", name, c.Name)
 					}
@@ -1035,7 +1054,7 @@ func buildPkg(
 				PortableSIMD: portable,
 			}
 			if calls {
-				opts.SimdCall = simdCall
+				opts.SimdCall = helperSig
 			}
 			text, err := arch.transform(f, opts)
 			return text, st, err
@@ -1060,7 +1079,7 @@ func buildPkg(
 			}
 			stats.Transformed++
 			textNames[name] = true
-			sig := declSig(rel, name, declParams, hasRes, res, synth)
+			sig := declSig(rel, name, declParams, declResults, synth)
 			if last := len(levels) - 1; levels[last].sym != name {
 				var tested [][2]string
 				for _, l := range levels[:last] {

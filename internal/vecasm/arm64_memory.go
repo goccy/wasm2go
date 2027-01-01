@@ -43,6 +43,7 @@ func (op memoryOp) reaches(off uint64) bool { return off%op.size == 0 && off/op.
 // locate returns how op gets to what is off bytes from addr, an address of the
 // program.
 func (s a64) locate(addr *ssa.Value, op memoryOp, off uint64) location {
+	addr, off = s.split(addr, off)
 	k, isConst := constantOf(addr)
 	if isConst {
 		off += k.lo
@@ -147,6 +148,7 @@ func (s a64) store(v, what *ssa.Value, op memoryOp, off uint64) {
 // pointer returns a value with the address of what is off bytes from addr, for
 // an instruction that adds nothing to it.
 func (s a64) pointer(addr *ssa.Value, off uint64) *value {
+	addr, off = s.split(addr, off)
 	if k, ok := constantOf(addr); ok {
 		return s.place(k.lo + off)
 	}
