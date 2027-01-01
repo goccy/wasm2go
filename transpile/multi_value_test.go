@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/goccy/wasm2go/internal/codegen"
 	"github.com/goccy/wasm2go/internal/testfixture"
 	"github.com/goccy/wasm2go/transpile"
 )
@@ -12,6 +13,7 @@ import (
 // results, give what a WebAssembly engine gives, in the single- and the
 // multi-package output, pure and asm alike.
 func TestMultiValue(t *testing.T) {
+	t.Parallel()
 	const src = `package main
 
 import (
@@ -82,11 +84,9 @@ func requireOfEachLayout(t *testing.T, bin []byte, src, want string, entryExport
 		{name: "multi/asm", src: src, packageBytes: 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			c.opts.EntryExports = entryExports
-			dir := buildWithPackageBytes(c.packageBytes, func() string {
-				return buildMem64Bin(t, bin, c.src, c.opts)
-			})
 			t.Parallel()
+			c.opts.EntryExports = entryExports
+			dir := buildMem64Bin(t, bin, c.src, codegen.WithMultiPackageThreshold(c.opts, c.packageBytes))
 			if got := runMem64(t, dir); got != want {
 				t.Fatalf("got:\n%s\nwant:\n%s", got, want)
 			}

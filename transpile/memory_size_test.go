@@ -10,6 +10,7 @@ import (
 // Each memory.size gives the size at its place in the program, wherever its
 // value is used.
 func TestMemorySizeAroundAGrowth(t *testing.T) {
+	t.Parallel()
 	const wat = `(module
   (memory %[1]s 1 100)
   (func $grow (param i32) (if (local.get 0) (then (drop (memory.grow (%[2]s.const 1))))))

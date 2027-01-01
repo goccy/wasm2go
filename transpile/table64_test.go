@@ -22,6 +22,7 @@ func fromHex(t *testing.T, s string) []byte {
 }
 
 func TestInstructionsOn64BitTable(t *testing.T) {
+	t.Parallel()
 	// (module
 	//   (type $number (func (result i32)))
 	//   (import "env" "unused" (table 1 funcref)) ;; counts in the indexes of the others

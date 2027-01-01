@@ -173,6 +173,7 @@ func TestTranspileEHTryExitFlag(t *testing.T) {
 // as they were thrown when some are vectors, also after another exception was
 // thrown and caught on the way.
 func TestTranspileEHVectorOperands(t *testing.T) {
+	t.Parallel()
 	const wat = `(module
   (tag $one (param i32 v128 i64))
   (tag $two (param v128 f64 v128))

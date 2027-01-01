@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/goccy/wasm2go/internal/codegen"
 	"github.com/goccy/wasm2go/internal/testfixture"
 	"github.com/goccy/wasm2go/transpile"
 )
@@ -179,6 +180,7 @@ host reads ok
 limit from host ok`
 
 func TestStepBudget(t *testing.T) {
+	t.Parallel()
 	entry := []string{"count", "spin", "down", "ticks", "nested"}
 	for _, c := range []struct {
 		name string
@@ -382,10 +384,8 @@ func TestStepBudgetStopsEveryThread(t *testing.T) {
 				if l.module == "pkg" { // the exports are methods
 					src = strings.NewReplacer("\t\"m64test/pkg/base\"\n", "", "base.", "pkg.", "pkg.New", "pkg.New", "pkg.", "(*pkg.Module).").Replace(src)
 				}
-				dir := buildWithPackageBytes(l.packageBytes, func() string {
-					return buildMem64Bin(t, bin, src, transpile.Options{PureOnly: pure, StepBudget: true})
-				})
 				t.Parallel()
+				dir := buildMem64Bin(t, bin, src, codegen.WithMultiPackageThreshold(transpile.Options{PureOnly: pure, StepBudget: true}, l.packageBytes))
 				if got := runMem64(t, dir); got != stopThreadsWant {
 					t.Errorf("got:\n%s\nwant:\n%s", got, stopThreadsWant)
 				}

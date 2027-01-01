@@ -11,6 +11,7 @@ import (
 // from imported globals, and from the globals that are defined with such a
 // value.
 func TestConstantExpressionsOnImportedGlobals(t *testing.T) {
+	t.Parallel()
 	// wat2wasm refuses the globals that read a defined one:
 	//
 	// (module
@@ -113,6 +114,7 @@ wasm: memory access out of bounds`
 // The child of a fork has the globals of its parent, whatever the host gives
 // for the imported ones that they were computed from.
 func TestForkKeepsComputedGlobals(t *testing.T) {
+	t.Parallel()
 	// (module
 	//   (import "env" "base" (global $base i32))
 	//   (import "wasip1_posix_extension" "proc_fork" (func $fork (param i32) (result i32)))

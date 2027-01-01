@@ -23,6 +23,7 @@ func tryTableModule(t *testing.T, name string) []byte {
 // The clauses of a try_table take the exceptions of its body, with the
 // operands and with a reference that throw_ref raises again.
 func TestTryTable(t *testing.T) {
+	t.Parallel()
 	const src = `package main
 
 import (

@@ -12,6 +12,7 @@ import (
 // another choice gave, often -1 or 0, is zero. The Go compiler fails on arm64
 // where it sees such a test.
 func TestSelectByMask(t *testing.T) {
+	t.Parallel()
 	const c, less = "(local.get $c)", "(i32.lt_s (local.get $c) (i32.const 7))"
 	mask := func(typ string, a, b int, c string) string {
 		return fmt.Sprintf("(select (%s.const %d) (%s.const %d) %s)", typ, a, typ, b, c)

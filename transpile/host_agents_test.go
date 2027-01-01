@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/goccy/wasm2go/internal/codegen"
 	"github.com/goccy/wasm2go/transpile"
 )
 
@@ -23,6 +24,7 @@ import (
 //   - the joined instance's ReleaseMemory leaves the first's memory alone,
 //     and EndAgents ends an agent's wait with the end given.
 func TestHostAgentsShareAMemory(t *testing.T) {
+	t.Parallel()
 	const want = `reservation 196608
 grow -1 2
 globals 1 2
@@ -117,10 +119,8 @@ ended stopped`
 `)
 				src := "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime\"\n\t\"sync\"\n\t\"sync/atomic\"\n\n" + imports + ")\n\nfunc main() {\n" + body + "}\n"
 				opts := transpile.Options{PureOnly: backend == "pure", Memory64InstanceLimit: true}
-				dir := buildWithPackageBytes(threshold, func() string {
-					return buildMem64Main(t, "cg_host_agents.wasm", src, opts)
-				})
 				t.Parallel()
+				dir := buildMem64Main(t, "cg_host_agents.wasm", src, codegen.WithMultiPackageThreshold(opts, threshold))
 				if got := runMem64(t, dir); got != want {
 					t.Fatalf("results =\n%s\nwant\n%s\nprogram:\n%s", got, want, fmt.Sprint(src))
 				}

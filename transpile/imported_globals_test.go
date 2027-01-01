@@ -13,6 +13,7 @@ import (
 // constant, the address of a variable, which the guest, the host and another
 // instance read and write.
 func TestImportedGlobals(t *testing.T) {
+	t.Parallel()
 	const wat = `(module
   (import "env" "start" (global $start i32))
   (import "env" "unused" (global i32))
@@ -154,6 +155,7 @@ func main() {
 // function runs, whichever constructor makes the instance, and where segments
 // overlap, the last one counts.
 func TestSegmentsAtImportedGlobals(t *testing.T) {
+	t.Parallel()
 	const module = `(module
   (import "env" "data" (global $data ADDR))
   (import "env" "table" (global $table i32))
@@ -252,6 +254,7 @@ wasm: table access out of bounds`
 // A host can give the child of a fork another global, at which its constructor
 // must not place elements: the fork fails with ENOSYS.
 func TestForkWithElementsAtImportedGlobal(t *testing.T) {
+	t.Parallel()
 	const wat = `(module
   (import "env" "table" (global $table i32))
   (import "wasip1_posix_extension" "proc_fork" (func $fork (param i32) (result i32)))

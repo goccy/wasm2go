@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/goccy/wasm2go/internal/codegen"
 	"github.com/goccy/wasm2go/internal/testfixture"
 	"github.com/goccy/wasm2go/transpile"
 )
@@ -13,6 +14,7 @@ import (
 // the guest, and a later call does not find it: in an export, an export of
 // the bulk prefix, the start function and the child of a fork.
 func TestUncaughtExceptionTraps(t *testing.T) {
+	t.Parallel()
 	const wat = `(module
   (import "wasi_snapshot_preview1" "args_sizes_get" (func $args_sizes_get (param i32 i32) (result i32)))
   (import "wasip1_posix_extension" "proc_fork" (func $fork (param i32) (result i32)))
@@ -126,11 +128,8 @@ func forEachLayout(t *testing.T, bin []byte, src string, f func(t *testing.T, di
 			if l.module == "pkg" { // the exports are methods
 				src = strings.NewReplacer("\t\"m64test/pkg/base\"\n", "", "base.", "pkg.", "pkg.New", "pkg.New", "pkg.Inv_", "pkg.Inv_", "pkg.", "(*pkg.Module).").Replace(src)
 			}
-			dir := buildWithPackageBytes(l.packageBytes, func() string {
-				return buildMem64Bin(t, bin, src, transpile.Options{BulkExportPrefix: "w_"})
-			})
 			t.Parallel()
-			f(t, dir)
+			f(t, buildMem64Bin(t, bin, src, codegen.WithMultiPackageThreshold(transpile.Options{BulkExportPrefix: "w_"}, l.packageBytes)))
 		})
 	}
 }

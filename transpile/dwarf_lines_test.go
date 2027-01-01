@@ -360,6 +360,7 @@ func TestDWARFLinesOfBranchResults(t *testing.T) {
 // made a function of its own, a spent step budget. It has them where the
 // translation could merge accesses, or test several at once.
 func TestDWARFLinesOfTraps(t *testing.T) {
+	t.Parallel()
 	bin := withDWARF(t, testfixture.WasmOf(t, `(module (memory i64 1 4) (global (mut i32) (i32.const 0))
   (func (export "loop") (param i32 i32 i32) (result i32) (local i32)
     local.get 0

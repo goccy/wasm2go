@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/goccy/wasm2go/internal/codegen"
 	"github.com/goccy/wasm2go/internal/simdfuse"
 	"github.com/goccy/wasm2go/internal/testfixture"
 	"github.com/goccy/wasm2go/transpile"
@@ -39,6 +40,7 @@ done`)
 // TestAddressPlusOffsetPast4GiBTraps: the sum of an address and the static
 // offset of an access does not wrap at 2^32, while the address itself does.
 func TestAddressPlusOffsetPast4GiBTraps(t *testing.T) {
+	t.Parallel()
 	loads := 0
 	for _, tree := range translateFused(t, "cg_oob_sum.wasm", transpile.Options{}).FusedSimd {
 		for _, n := range tree.Nodes {
@@ -157,12 +159,12 @@ func runOOBPrograms(t *testing.T, fixture, mainSrc string, fns []int, want strin
 				name += "/gcasm"
 			}
 			t.Run(name, func(t *testing.T) {
+				t.Parallel()
 				var names []string
 				for _, fn := range fns {
 					names = append(names, fmt.Sprintf(format, fn))
 				}
 				dir := buildOOBProgram(t, bin, multi, pure, mainSrc)
-				t.Parallel()
 				if !pure {
 					requireAsmBodies(t, dir, names)
 				}
@@ -205,15 +207,11 @@ func requireAsmBodies(t *testing.T, dir string, names []string) {
 // OOBTrap.
 func buildOOBProgram(t *testing.T, bin []byte, multi, pure bool, mainSrc string) string {
 	t.Helper()
-	if multi {
-		defer transpile.SetMultiPackageThreshold(0)()
-	}
 	m, err := transpile.Parse(bytes.NewReader(bin))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var buf bytes.Buffer
-	res, err := transpile.Translate(&buf, m, transpile.Options{
+	opts := transpile.Options{
 		Package:          "pkg",
 		OutputImportPath: "oobtest/pkg",
 		BulkExportPrefix: "w_",
@@ -222,7 +220,12 @@ func buildOOBProgram(t *testing.T, bin []byte, multi, pure bool, mainSrc string)
 		// past a wasm32 reservation, so that its image's ceiling can be
 		// longer than one. A wasm32 module is unaffected.
 		Memory64Max: 16 << 30,
-	})
+	}
+	if multi {
+		opts = codegen.WithMultiPackageThreshold(opts, 0)
+	}
+	var buf bytes.Buffer
+	res, err := transpile.Translate(&buf, m, opts)
 	if err != nil {
 		t.Fatalf("translate: %v", err)
 	}

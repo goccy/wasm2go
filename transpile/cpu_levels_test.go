@@ -14,7 +14,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/goccy/wasm2go/internal/gcasm"
+	"github.com/goccy/wasm2go/internal/codegen"
 	"github.com/goccy/wasm2go/internal/testfixture"
 	"github.com/goccy/wasm2go/transpile"
 )
@@ -94,8 +94,7 @@ func goRunAtCPULevels(t *testing.T, dir string, args ...string) map[string]strin
 func writeProgram(t *testing.T, bin []byte, opts transpile.Options, multi bool, mainSrc string) (dir string, asm map[string]string) {
 	t.Helper()
 	if multi {
-		defer transpile.SetMultiPackageThreshold(64)()
-		defer gcasm.SetArchs("amd64", "arm64")()
+		opts = codegen.WithMultiPackageThreshold(opts, 64)
 	}
 	m, err := transpile.Parse(bytes.NewReader(bin))
 	if err != nil {
@@ -151,18 +150,29 @@ func writeProgram(t *testing.T, bin []byte, opts transpile.Options, multi bool, 
 
 // requireSameAsPure runs the program at every CPU level, in single- and
 // multi-package output, and requires the output of the pure Go bodies. It
-// returns the assembly of both outputs. The test goes on in parallel once
-// it has translated into several packages: the size of a package is a
-// setting of the process.
+// returns the assembly of both outputs. The test goes on in parallel.
 func requireSameAsPure(t *testing.T, bin []byte, opts transpile.Options, mainSrc string) (single, multi map[string]string) {
 	t.Helper()
-	multiDir, multi := writeProgram(t, bin, opts, true, mainSrc)
 	t.Parallel()
+	multiDir, multi := writeProgram(t, bin, opts, true, mainSrc)
 	singleDir, single := writeProgram(t, bin, opts, false, mainSrc)
 	want := pureOutput(t, bin, opts, mainSrc)
 	requireOutput(t, singleDir, want)
 	requireOutput(t, multiDir, want)
 	return single, multi
+}
+
+// requireSameAsPureInOnePackage is requireSameAsPure for the single-package
+// output alone. It is for modules with a function for each instruction, which
+// are costly to build: in the other output only the constants and the Go
+// functions that the assembly calls have other names. TestVectorAsmControl and
+// TestVectorAsmGoOperations use some of them in both.
+func requireSameAsPureInOnePackage(t *testing.T, bin []byte, opts transpile.Options, mainSrc string) map[string]string {
+	t.Helper()
+	t.Parallel()
+	dir, asm := writeProgram(t, bin, opts, false, mainSrc)
+	requireOutput(t, dir, pureOutput(t, bin, opts, mainSrc))
+	return asm
 }
 
 // pureOutput returns the output of the program with the pure Go bodies, whose
@@ -192,12 +202,3 @@ func fusedLoops(asm map[string]string) int {
 }
 
 var fusedLoopLabel = regexp.MustCompile(`gcasmfxlm?[0-9]+:`)
-
-// buildWithPackageBytes runs build, which translates into packages of at
-// most n bytes of function bodies. The size is a setting of the process:
-// the caller must not run in parallel yet.
-func buildWithPackageBytes(n int, build func() string) string {
-	defer transpile.SetMultiPackageThreshold(n)()
-	defer gcasm.SetArchs("amd64", "arm64")()
-	return build()
-}

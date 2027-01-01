@@ -59,7 +59,7 @@ import (
 //  6. Serialize base file (using snapshot)
 //  7. Serialize main file (using full t.imports for stdlib)
 func (t *translator) translateLinknameMulti() (Result, error) {
-	plan, err := planLinknamePackagesWith(t.mod, packageBytes(), t.reachable, t.callees)
+	plan, err := planLinknamePackagesWith(t.mod, t.opts.packageBytes(), t.reachable, t.callees)
 	if err != nil {
 		return Result{}, fmt.Errorf("linkname-split plan: %w", err)
 	}

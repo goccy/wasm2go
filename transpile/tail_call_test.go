@@ -123,6 +123,7 @@ func TestTailCallOfNothingIsAnError(t *testing.T) {
 }
 
 func TestCyclesOfTailCalls(t *testing.T) {
+	t.Parallel()
 	const wat = `(module
   (type $step (func (param i32 i64) (result i32)))
   (import "env" "host" (func $host (type $step)))

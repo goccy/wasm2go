@@ -4,6 +4,7 @@ import "testing"
 
 // A module with one memory whose instructions name it all the same.
 func TestExplicitMemoryIndex(t *testing.T) {
+	t.Parallel()
 	// The function f stores 7 and adds what an i32.load, an i32.atomic.load and
 	// a v128.load read there. wat2wasm leaves the index 0 out.
 	bin := []byte("\x00asm\x01\x00\x00\x00" +

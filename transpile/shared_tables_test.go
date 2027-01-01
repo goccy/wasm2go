@@ -293,6 +293,7 @@ func main() {
 // The child of a fork has copies of the tables that others have, in which the
 // functions of its parent are its own.
 func TestSharedTablesOfAForkChild(t *testing.T) {
+	t.Parallel()
 	const wat = `(module
   (import "wasip1_posix_extension" "proc_fork" (func $fork (param i32) (result i32)))
   (import "wasip1_posix_extension" "proc_wait" (func $wait (param i32 i32 i32) (result i32)))

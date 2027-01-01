@@ -11,6 +11,7 @@ import (
 // Vectors get to a function and back as they are, whether it is called
 // directly, through a table, as an import or by the host.
 func TestVectorParametersAndResults(t *testing.T) {
+	t.Parallel()
 	bin := testfixture.Wasm(t, "cg_v128_calls.wasm")
 	const main = `package main
 

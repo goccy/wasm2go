@@ -9,6 +9,7 @@ import (
 // Globals of the type v128 have their initial values, and keep what a loop, a
 // callee and a swap put into them.
 func TestV128Globals(t *testing.T) {
+	t.Parallel()
 	const src = `package main
 
 import (

@@ -3,6 +3,7 @@ package transpile_test
 import (
 	"testing"
 
+	"github.com/goccy/wasm2go/internal/codegen"
 	"github.com/goccy/wasm2go/internal/testfixture"
 	"github.com/goccy/wasm2go/transpile"
 )
@@ -60,8 +61,8 @@ func main() {
 	fmt.Println($CALL{Run}())
 }
 `
+	t.Parallel()
 	multi, _ := writeProgram(t, bin, transpile.Options{}, true, mainSrc)
-	t.Parallel() // now: the size of a package is a setting of the process
 	single, _ := writeProgram(t, bin, transpile.Options{}, false, mainSrc)
 	requireOutput(t, multi, "126\n")
 	requireOutput(t, single, "126\n")
@@ -129,10 +130,8 @@ func main() {
 			if c.multi {
 				mainSrc, packageBytes = multi, 0
 			}
-			dir := buildWithPackageBytes(packageBytes, func() string {
-				return buildMem64Main(t, "cg_func_import_refs.wasm", mainSrc, c.opts)
-			})
 			t.Parallel()
+			dir := buildMem64Main(t, "cg_func_import_refs.wasm", mainSrc, codegen.WithMultiPackageThreshold(c.opts, packageBytes))
 			if got := runMem64(t, dir); got != "1 101 102" {
 				t.Fatalf("start calls, export and call_indirect = %q, want %q", got, "1 101 102")
 			}

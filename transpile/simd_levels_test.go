@@ -49,6 +49,7 @@ func main() {
 // product, at every CPU level against the pure Go bodies: the register the
 // arm64 body needs for a permutation must not be one of the sources'.
 func TestGcasmSimdDotOfLocals(t *testing.T) {
+	t.Parallel()
 	bin := testfixture.Wasm(t, "cg_simd_dot8_locals.wasm")
 	for name, opts := range map[string]transpile.Options{
 		"default":         {},
@@ -80,6 +81,7 @@ func main() {
 // TestGcasmSimdMemory64 runs the SIMD loads and stores of a memory64 module,
 // past 4 GiB, at every CPU level against the pure Go bodies.
 func TestGcasmSimdMemory64(t *testing.T) {
+	t.Parallel()
 	bin := testfixture.Wasm(t, "simd_m64_word_gather_high.wasm")
 	for name, opts := range map[string]transpile.Options{"table": {}, "converted": {F16Table: true}} {
 		t.Run(name, func(t *testing.T) {

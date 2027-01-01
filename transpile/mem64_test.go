@@ -6,9 +6,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/goccy/wasm2go/internal/codegen"
 	"github.com/goccy/wasm2go/internal/testfixture"
 	"github.com/goccy/wasm2go/transpile"
 )
@@ -141,6 +143,7 @@ func TestMem64Semantics(t *testing.T) {
 // TestMem64LoadsAndStores runs the loads and stores of every type and width
 // at i64 addresses. The bytes that they read, or leave, differ from each other.
 func TestMem64LoadsAndStores(t *testing.T) {
+	t.Parallel()
 	const src = `package main
 
 import (
@@ -253,26 +256,24 @@ func TestMem64BeyondFourGiB(t *testing.T) {
 // host is: each of those files reaches the output.
 func TestMem64Wasip1Hello(t *testing.T) {
 	const want = "hello wasm64: sizeof(void*)=8 sizeof(size_t)=8\nmalloc(67108864) ok, p[last]=-91"
-	dir := buildWithPackageBytes(0, func() string {
-		return writeMem64Wasip1(t, "../testdata/wasip1_mem64_hello.wasm", "pkg.Start(pkg.NewWithWASI(base.NewWASI(base.HostWASIConfig())))", "m64wasi/pkg/base")
-	})
 	t.Parallel()
+	dir := writeMem64Wasip1(t, "../testdata/wasip1_mem64_hello.wasm", "pkg.Start(pkg.NewWithWASI(base.NewWASI(base.HostWASIConfig())))",
+		codegen.WithMultiPackageThreshold(transpile.Options{}, 0), "m64wasi/pkg/base")
 	if got := runMem64(t, dir); got != want {
 		t.Errorf("multi-package output:\ngot:  %q\nwant: %q", got, want)
 	}
 	if got := runMem64Wasip1(t, "../testdata/wasip1_mem64_hello.wasm", "m := pkg.NewWithWASI(pkg.NewWASI(pkg.HostWASIConfig()))\n\tm.Start()"); got != want {
 		t.Errorf("single-file output:\ngot:  %q\nwant: %q", got, want)
 	}
-	for _, target := range [][]string{
-		{"GOOS=linux", "GOARCH=amd64"},
-		{"GOOS=linux", "GOARCH=arm64"},
-		{"GOOS=linux", "GOARCH=386"},
-		{"GOOS=darwin", "GOARCH=arm64"},
-		{"GOOS=windows", "GOARCH=amd64"},
+	for _, target := range []struct{ os, arch string }{
+		{"linux", runtime.GOARCH}, // the output has no assembly for other architectures (TestMain)
+		{"darwin", runtime.GOARCH},
+		{"windows", runtime.GOARCH},
+		{"linux", "386"},
 	} {
 		cmd := exec.Command("go", "build", "-o", os.DevNull, ".")
 		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), append(target, "CGO_ENABLED=0")...)
+		cmd.Env = append(os.Environ(), "GOOS="+target.os, "GOARCH="+target.arch, "CGO_ENABLED=0")
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Errorf("%v go build: %v\n%s", target, err, out)
 		}
@@ -346,12 +347,13 @@ func TestMem64Wasip1CppException(t *testing.T) {
 // imports are the packages main.go imports besides m64wasi/pkg.
 func runMem64Wasip1(t *testing.T, fixture, mainBody string, imports ...string) string {
 	t.Helper()
-	return runMem64(t, writeMem64Wasip1(t, fixture, mainBody, imports...))
+	return runMem64(t, writeMem64Wasip1(t, fixture, mainBody, transpile.Options{}, imports...))
 }
 
-// writeMem64Wasip1 writes the program runMem64Wasip1 runs into a new
-// directory and returns it.
-func writeMem64Wasip1(t *testing.T, fixture, mainBody string, imports ...string) string {
+// writeMem64Wasip1 writes the program runMem64Wasip1 runs, translated with opts
+// (Package and OutputImportPath are set here), into a new directory and returns
+// it.
+func writeMem64Wasip1(t *testing.T, fixture, mainBody string, opts transpile.Options, imports ...string) string {
 	t.Helper()
 	bin, err := os.ReadFile(fixture)
 	if err != nil {
@@ -362,7 +364,8 @@ func writeMem64Wasip1(t *testing.T, fixture, mainBody string, imports ...string)
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer
-	res, err := transpile.Translate(&buf, m, transpile.Options{Package: "pkg", OutputImportPath: "m64wasi/pkg"})
+	opts.Package, opts.OutputImportPath = "pkg", "m64wasi/pkg"
+	res, err := transpile.Translate(&buf, m, opts)
 	if err != nil {
 		t.Fatalf("translate: %v", err)
 	}

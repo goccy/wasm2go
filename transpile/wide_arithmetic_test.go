@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/goccy/wasm2go/internal/codegen"
 	"github.com/goccy/wasm2go/transpile"
 )
 
@@ -58,6 +59,7 @@ func wideArithmeticModule() []byte {
 // The instructions give what math/big gives, for numbers whose halves are at
 // and around the ends of their ranges.
 func TestWideArithmetic(t *testing.T) {
+	t.Parallel()
 	const src = `package main
 
 import (
@@ -128,9 +130,8 @@ func main() {
 		{name: "multi/asm", src: src, packageBytes: 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			dir := buildWithPackageBytes(c.packageBytes, func() string {
-				return buildMem64Bin(t, wideArithmeticModule(), c.src, c.opts)
-			})
+			t.Parallel()
+			dir := buildMem64Bin(t, wideArithmeticModule(), c.src, codegen.WithMultiPackageThreshold(c.opts, c.packageBytes))
 			if got, want := strings.TrimSpace(runMem64(t, dir)), "30200 0"; got != want {
 				t.Errorf("got\n%s\nwant %s", got, want)
 			}
