@@ -1,6 +1,7 @@
 package gcasm
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
@@ -69,15 +70,52 @@ func Capture(pkgDir, pkgPath string) ([]*Fn, []*DataSym, error) {
 // GOAMD64 is pinned to v1 for the same reason: the amd64 assembly serves
 // every GOAMD64, and at v1, Go's default, gc tests for POPCNT, SSE4.1 and
 // FMA before it uses them.
-func captureArch(pkgDir, pkgPath, arch string) ([]*Fn, []*DataSym, error) {
-	cmd := exec.Command("go", "build", "-gcflags", pkgPath+"=-S", "./...")
-	cmd.Dir = pkgDir
-	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+arch, "GOARM64=v8.0", "GOAMD64=v1")
-	out, err := cmd.CombinedOutput()
+//
+// The listing has the packages pkgs, import paths. For a package in the Go
+// build cache (GOFLAGS=-trimpath lets the go command find it there), the go
+// command prints what the compiler printed when it made the package. If this
+// is no longer in the cache, whose old files the go command deletes one by
+// one, it prints nothing, and succeeds. Then "-a" makes it compile them all.
+func captureArch(pkgDir, pkgPath, arch string, pkgs ...string) ([]*Fn, []*DataSym, error) {
+	out, err := printedByBuild(pkgDir, pkgPath, arch)
+	if err == nil && unlistedPackage(out, pkgs) != "" {
+		out, err = printedByBuild(pkgDir, pkgPath, arch, "-a")
+	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("gcasm capture: go build: %w\n%s", err, diagnostics(out))
 	}
+	if pkg := unlistedPackage(out, pkgs); pkg != "" {
+		return nil, nil, fmt.Errorf("gcasm capture: go build printed no assembly of package %s", pkg)
+	}
 	return ParseListing(string(out))
+}
+
+// printedByBuild returns what go build prints with the listings of the
+// packages that pkgPath matches.
+func printedByBuild(pkgDir, pkgPath, arch string, flags ...string) ([]byte, error) {
+	args := append([]string{"build"}, flags...)
+	cmd := exec.Command("go", append(args, "-gcflags", pkgPath+"=-S", "./...")...)
+	cmd.Dir = pkgDir
+	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+arch, "GOARM64=v8.0", "GOAMD64=v1")
+	return cmd.CombinedOutput()
+}
+
+// unlistedPackage returns one of pkgs whose listing is not in out, or "". The
+// go command prints the line "# <import path>" before a listing, and the
+// compiler lists something for an empty package, too.
+func unlistedPackage(out []byte, pkgs []string) string {
+	headers := map[string]bool{}
+	for line := range bytes.Lines(out) {
+		if bytes.HasPrefix(line, []byte("# ")) {
+			headers[string(line)] = true
+		}
+	}
+	for _, pkg := range pkgs {
+		if !headers["# "+pkg+"\n"] {
+			return pkg
+		}
+	}
+	return ""
 }
 
 var (

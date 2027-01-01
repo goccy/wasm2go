@@ -1,12 +1,86 @@
 package gcasm
 
 import (
+	"bytes"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
+
+// TestBuildWithoutCachedListing: the bundle is the same where the Go build
+// cache has the packages, but for one of them, or for all, no longer what the
+// compiler printed: the go command leaves it out without a word. Where it is
+// all there, nothing is compiled again, also for an import path that the
+// compiler spells in another way in the names of the functions ("pkg%2ev1").
+func TestBuildWithoutCachedListing(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds a bundle")
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("the go command of the test is a shell script")
+	}
+	goCmd, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const importPath = "github.com/gentest/pkg.v1"
+	want := buildMultiChunk(t, "cg_crosscall", importPath)
+	// With -a, the go command of the test prints all packages, for which it
+	// need not compile any again.
+	const printAll = `shift 2; exec "$go" build "$@"`
+	for _, tc := range []struct {
+		name  string
+		left  string // the condition for the header line of a package it prints
+		again string // what it does with -a
+	}{
+		{"without one package", `$2 != "` + importPath + `/p1"`, printAll},
+		{"without all packages", "0", printAll},
+		{"complete", "1", "echo compiled again; exit 1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			script := `#!/bin/sh
+go='` + goCmd + `'
+if [ "$2" = -a ]; then ` + tc.again + `; fi
+"$go" "$@" 2>&1 | awk '/^# / { left = ` + tc.left + ` } left'
+`
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "go"), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			got := buildMultiChunk(t, "cg_crosscall", importPath)
+			if !maps.EqualFunc(got, want, bytes.Equal) {
+				t.Error("the bundle is not the one with the whole listing")
+			}
+		})
+	}
+}
+
+// TestCaptureWithoutListing: it is an error if the go command succeeds, but
+// prints no listing even where it compiles all packages again. GOFLAGS=-json
+// makes it print something else.
+func TestCaptureWithoutListing(t *testing.T) {
+	dir := t.TempDir()
+	for name, text := range map[string]string{
+		"go.mod": "module unlisted\n\ngo 1.25.0\n",
+		"a.go":   "package unlisted\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := captureArch(dir, "unlisted", runtime.GOARCH, "unlisted"); err != nil {
+		t.Errorf("an empty package: %v", err)
+	}
+	t.Setenv("GOFLAGS", os.Getenv("GOFLAGS")+" -json")
+	if _, _, err := captureArch(dir, "unlisted", runtime.GOARCH, "unlisted"); err == nil {
+		t.Error("no error without a listing")
+	}
+}
 
 // TestCaptureAmd64AtV1: the amd64 assembly is the same whatever GOAMD64
 // the environment sets, and is compiled at v1, since every level uses it,
