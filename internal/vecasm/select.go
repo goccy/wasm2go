@@ -215,11 +215,13 @@ func (s *selector) add(in *inst) {
 }
 
 // part is a step of the work of an instruction of the program: the address of what
-// is off bytes from the address x, or what the instruction op makes of x and y.
+// is off bytes from the address x, what the instruction op makes of x and y, or the
+// bytes of x in another order.
 type part struct {
-	x, y *value
-	off  uint64
-	op   x64Op
+	x, y  *value
+	off   uint64
+	op    x64Op
+	bytes [2]uint64
 }
 
 // shared is an instruction that does a part of the work of several others of a

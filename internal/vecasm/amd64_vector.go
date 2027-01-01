@@ -62,15 +62,15 @@ var (
 	// x64Extensions has those of one that widens lanes. Two of the upper ones are
 	// first the upper halves of lanes of twice the size, which a shift brings down.
 	x64Extensions = map[any]x64Extension{
-		"simd_i16x8_extend_low_i8x16_s": {op: x64Op{name: "VPMOVSXBW"}}, "simd_i16x8_extend_low_i8x16_u": {op: x64Op{name: "VPMOVZXBW"}},
-		"simd_i32x4_extend_low_i16x8_s": {op: x64Op{name: "VPMOVSXWD"}}, "simd_i32x4_extend_low_i16x8_u": {op: x64Op{name: "VPMOVZXWD"}},
-		"simd_i64x2_extend_low_i32x4_s": {op: x64Op{name: "VPMOVSXDQ"}}, "simd_i64x2_extend_low_i32x4_u": {op: x64Op{name: "VPMOVZXDQ"}},
+		"simd_i16x8_extend_low_i8x16_s": {op: x64Op{name: "VPMOVSXBW"}}, "simd_i16x8_extend_low_i8x16_u": {op: x64Op{name: "VPMOVZXBW"}, size: 1},
+		"simd_i32x4_extend_low_i16x8_s": {op: x64Op{name: "VPMOVSXWD"}}, "simd_i32x4_extend_low_i16x8_u": {op: x64Op{name: "VPMOVZXWD"}, size: 2},
+		"simd_i64x2_extend_low_i32x4_s": {op: x64Op{name: "VPMOVSXDQ"}}, "simd_i64x2_extend_low_i32x4_u": {op: x64Op{name: "VPMOVZXDQ"}, size: 4},
 		"simd_i16x8_extend_high_i8x16_s": {op: x64Op{name: "VPUNPCKHBW"}, twice: true, then: x64Op{"VPSRAW", "$8"}},
 		"simd_i32x4_extend_high_i16x8_s": {op: x64Op{name: "VPUNPCKHWD"}, twice: true, then: x64Op{"VPSRAD", "$16"}},
 		"simd_i64x2_extend_high_i32x4_s": {op: x64Op{"VPSHUFD", "$0xee"}, then: x64Op{name: "VPMOVSXDQ"}},
-		"simd_i16x8_extend_high_i8x16_u": {op: x64Op{name: "VPUNPCKHBW"}, zero: true},
-		"simd_i32x4_extend_high_i16x8_u": {op: x64Op{name: "VPUNPCKHWD"}, zero: true},
-		"simd_i64x2_extend_high_i32x4_u": {op: x64Op{name: "VPUNPCKHDQ"}, zero: true},
+		"simd_i16x8_extend_high_i8x16_u": {op: x64Op{name: "VPUNPCKHBW"}, zero: true, size: 1},
+		"simd_i32x4_extend_high_i16x8_u": {op: x64Op{name: "VPUNPCKHWD"}, zero: true, size: 2},
+		"simd_i64x2_extend_high_i32x4_u": {op: x64Op{name: "VPUNPCKHDQ"}, zero: true, size: 4},
 	}
 
 	// x64Inverted has the comparison whose contrary an operation is.
@@ -121,10 +121,12 @@ var (
 
 // x64Extension has the instruction that widens lanes of an argument, and one for
 // its result, if that is not all. Besides the argument the first one has that
-// again if twice is set, or a vector of zeros if zero is.
+// again if twice is set, or a vector of zeros if zero is: then it takes the upper
+// lanes. If zeros widen the lanes, size is that of one before, in bytes.
 type x64Extension struct {
 	op, then    x64Op
 	twice, zero bool
+	size        int
 }
 
 // step returns what the instruction op makes of x, and of y if that is not nil,
@@ -145,8 +147,46 @@ func (s x64) combine(v *ssa.Value, op string, x, y *value) {
 	s.add(&inst{dst: s.result(v), args: []*value{x, y}, write: func(w *writer, d reg, a []reg) { w.on(op, a[1], a[0], d) }})
 }
 
+// widenedShuffle is like widened for a shuffle of one vector, whose instruction can
+// put in the zeros, too. It returns nil if x is none, or is there for others.
+func (s x64) widenedShuffle(x *ssa.Value, e x64Extension) *value {
+	x = resolve(x)
+	if e.size == 0 || x.Aux != shuffleName || s.needed[x.ID] != 0 {
+		return nil
+	}
+	k, ok := constantOf(x.Args[2])
+	if !ok {
+		return nil
+	}
+	f := shuffledBy(x.Args[0], x.Args[1], k)
+	if !f.same {
+		return nil
+	}
+	var bytes [2]uint64
+	for i := range 16 {
+		b := 0x80 // for a zero
+		if lane := i / e.size; lane%2 == 0 {
+			at := lane/2*e.size + i%e.size
+			if e.zero {
+				at += 8
+			}
+			b = f.idx[at]
+		}
+		bytes[i/8] |= uint64(b) << (8 * (i % 8))
+	}
+	from := s.use(f.x)
+	return s.share(part{x: from, bytes: bytes}, func() *inst {
+		return &inst{dst: s.out.newValue(ssa.TypeV128), args: []*value{from}, write: func(w *writer, d reg, a []reg) {
+			w.with("VPSHUFB", w.both(bytes[0], bytes[1]), a[0], d)
+		}}
+	})
+}
+
 // widened returns x with its lanes widened by e.
 func (s x64) widened(x *ssa.Value, e x64Extension) *value {
+	if wide := s.widenedShuffle(x, e); wide != nil {
+		return wide
+	}
 	from := s.use(x)
 	var other *value
 	switch {
@@ -273,7 +313,7 @@ func (s x64) vector(v *ssa.Value) {
 	}
 	x := v.Args[0]
 	switch v.Aux {
-	case "simd_i8x16_shuffle":
+	case shuffleName:
 		p, ok := constantOf(v.Args[2])
 		if !ok {
 			s.callGo(v)

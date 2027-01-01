@@ -197,7 +197,7 @@ func (s *selector) reads(v, x *ssa.Value) int {
 	if l, ok := extracts[v.Aux]; ok {
 		return int(uint32(s.number(v.Args[1]))%l.count()+1) << l
 	}
-	if v.Aux != "simd_i8x16_shuffle" {
+	if v.Aux != shuffleName {
 		return whole
 	}
 	p, _ := constantOf(v.Args[2])
@@ -211,7 +211,10 @@ func (s *selector) reads(v, x *ssa.Value) int {
 	return n
 }
 
-const vectorStoreName = "simd_v128_store"
+const (
+	vectorStoreName = "simd_v128_store"
+	shuffleName     = "simd_i8x16_shuffle"
+)
 
 // memory64Accesses has the names above and those of the other accesses of
 // vectors, by the ones they have for a memory with 64-bit addresses.

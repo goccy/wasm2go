@@ -398,7 +398,7 @@ func (s a64) vector(v *ssa.Value) {
 	switch v.Aux {
 	case anyTrue, "simd_i8x16_all_true", "simd_i16x8_all_true", "simd_i32x4_all_true", "simd_i64x2_all_true":
 		s.set(v)
-	case "simd_i8x16_shuffle":
+	case shuffleName:
 		p, ok := constantOf(v.Args[2])
 		if !ok {
 			s.callGo(v)

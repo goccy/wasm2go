@@ -183,6 +183,19 @@ func combinedModule() (wat string, names []string) {
 			}
 		})
 	}
+	function("constants less leading zeros", func() {
+		for _, t := range []string{"i32", "i64"} {
+			for _, k := range []string{"0", "1", "31", "32", "33", "63", "64", "0x7fffffff", "0x80000000", "-1", "-0x80000000"} {
+				mix(t, strings.ReplaceAll("(T.sub (T.const "+k+") (T.clz FRESH.T))", "T", t))
+				// What is not that of the subtraction alone.
+				mix(t, strings.ReplaceAll("(T.mul (local.tee $T (T.clz FRESH.T)) (T.sub (T.const "+k+") (local.get $T)))", "T", t))
+			}
+			mix(t, strings.ReplaceAll("(T.sub (T.clz FRESH.T) (T.const 32))", "T", t))
+			mix(t, strings.ReplaceAll("(T.sub SAME.T (T.clz FRESH.T))", "T", t))
+		}
+		mix("i32", "(i32.sub (i32.const 64) (i32.wrap_i64 (i64.clz FRESH.i64)))")
+		mix("i64", "(i64.sub (i64.const 32) (i64.extend_i32_u (i32.clz FRESH.i32)))")
+	})
 	// An instruction for 64 bits cannot do the work of one for 32, too, although
 	// what extends the value is no instruction.
 	function("extended operations of 32 bits", func() {
@@ -537,6 +550,24 @@ func vectorModule() (wat string, names []string) {
 			}
 		})
 	}
+	// One instruction can move the lanes of a vector and widen them.
+	function("widened lanes of shuffles", "v128", func(mix func(op string, operands ...string)) {
+		for _, kind := range slices.Sorted(maps.Keys(patterns)) {
+			p := patterns[kind][len(patterns[kind])-1]
+			shuffle := "(i8x16.shuffle " + strings.Trim(fmt.Sprint(p), "[]") + " "
+			x := shuffle + fresh + " (local.get $b))" // of one vector, as $b is the same by then
+			for _, op := range []string{"i16x8.extend_%s_i8x16_u", "i32x4.extend_%s_i16x8_u", "i64x2.extend_%s_i32x4_u"} {
+				low, high := fmt.Sprintf(op, "low"), fmt.Sprintf(op, "high")
+				mix(low, x)
+				mix(high, x)
+				mix(low, shuffle+fresh+" (local.get $a))")
+				fmt.Fprintf(&b, "  (local.set $c %s)\n", x)
+				mix("v128.xor", "(local.get $c)", "(i8x16.sub ("+low+" (local.get $c)) ("+high+" (local.get $c)))")
+			}
+			mix("i16x8.extmul_low_i8x16_u", x, "(local.get $b)")
+			mix("i16x8.extmul_high_i8x16_u", "(local.get $b)", x)
+		}
+	})
 	// What counts of one is what counts of the lanes that the next one reads of it.
 	function("lanes of lanes", "i64", func(mix func(op string, operands ...string)) {
 		ops := []string{"i8x16.narrow_i16x8_s", "i16x8.narrow_i32x4_s"}

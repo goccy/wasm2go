@@ -246,9 +246,20 @@ func (s x64) integer(v *ssa.Value) {
 		return
 	}
 	isSub := v.Op == ssa.OpSub32 || v.Op == ssa.OpSub64
-	if k, ok := constantOf(v.Args[0]); ok && isSub && k.lo == 0 {
-		s.changed(v, v.Args[1], "NEG"+size)
-		return
+	if k, ok := constantOf(v.Args[0]); ok && isSub {
+		y := resolve(v.Args[1])
+		switch {
+		case k.lo < 1<<31 && s.only(y) && (y.Aux == "i32_clz" || y.Aux == "i64_clz"):
+			s.highestBit(v, y, func(w *writer, d reg, n int64) {
+				if n = int64(k.lo) - n; n != 0 {
+					w.with("ADD"+size, []string{number(n)}, d)
+				}
+			})
+			return
+		case k.lo == 0:
+			s.changed(v, y, "NEG"+size)
+			return
+		}
 	}
 	s.add(&inst{dst: s.result(v), args: []*value{s.operand(v.Args[0]), s.operand(v.Args[1])}, tied: true, commute: !isSub, write: func(w *writer, d reg, a []reg) {
 		w.on(op, a[1], d)
@@ -324,6 +335,25 @@ func (s x64) shift(v *ssa.Value, op string) {
 	}})
 }
 
+// highestBit selects the instructions of v, which depends on zeros, the number of
+// those above the highest bit of a value: what then writes for the register that
+// has n less that number.
+func (s x64) highestBit(v, zeros *ssa.Value, then func(w *writer, d reg, n int64)) {
+	s.add(&inst{dst: s.result(v), args: []*value{s.use(zeros.Args[0])}, write: func(w *writer, d reg, a []reg) {
+		if zeros.Type == ssa.TypeI64 {
+			w.op("MOVQ", "$-1", w.name(x64Scratch))
+			w.on("BSRQ", a[0], d)
+			w.on("CMOVQEQ", x64Scratch, d)
+			then(w, d, 63)
+			return
+		}
+		// That of 2x+1, which is never zero.
+		w.op("LEAQ", fmt.Sprintf("1(%s)(%s*1)", w.name(a[0]), w.name(a[0])), w.name(d))
+		w.on("BSRQ", d, d)
+		then(w, d, 32)
+	}})
+}
+
 // scalar selects the instructions of a helper that works on integers or floats.
 func (s x64) scalar(v *ssa.Value) {
 	if op, ok := x64Unary[v.Aux]; ok {
@@ -364,21 +394,11 @@ func (s x64) scalar(v *ssa.Value) {
 	}
 	float := x64Floats{double: v.Type == ssa.TypeF64}
 	switch v.Aux {
-	case "i32_clz":
-		// The place of the highest bit of 2x+1 is 32 less the zeros above that of x.
-		s.add(&inst{dst: s.result(v), args: []*value{s.use(v.Args[0])}, write: func(w *writer, d reg, a []reg) {
-			w.op("LEAQ", fmt.Sprintf("1(%s)(%s*1)", w.name(a[0]), w.name(a[0])), w.name(d))
-			w.on("BSRQ", d, d)
-			w.on("NEGL", d)
-			w.op("ADDL", "$32", w.name(d))
-		}})
-	case "i64_clz":
-		s.unary(v, v.Args[0], func(w *writer, d, x reg) {
-			w.op("MOVQ", "$-1", w.name(x64Scratch))
-			w.on("BSRQ", x, d)
-			w.on("CMOVQEQ", x64Scratch, d)
-			w.on("NEGQ", d)
-			w.op("ADDQ", "$63", w.name(d))
+	case "i32_clz", "i64_clz":
+		size := x64Size(v.Type)
+		s.highestBit(v, v, func(w *writer, d reg, n int64) {
+			w.on("NEG"+size, d)
+			w.with("ADD"+size, []string{number(n)}, d)
 		})
 	case "i32_ctz":
 		s.unary(v, v.Args[0], func(w *writer, d, x reg) {
