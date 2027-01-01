@@ -38,6 +38,16 @@ func newReservedModule(t *testing.T, minBytes uint64) *Module {
 	return m
 }
 
+// newSharedModule returns a module with a shared memory of one page that may grow
+// to ceiling bytes.
+func newSharedModule(ceiling uint64) *Module {
+	m := &Module{maxMem: ceiling, memMu: &sync.Mutex{}, memSize: &atomic.Uint64{}, threads: &threadPool{}, memShared: true}
+	m.memory = initLinearMemory(m, page, ceiling)
+	m.M = unsafe.Pointer(unsafe.SliceData(m.memory))
+	m.memSize.Store(page)
+	return m
+}
+
 func TestNewLinearMemoryIsGuarded(t *testing.T) {
 	m := newReservedModule(t, page)
 	if got, want := uint64(len(m.memReserve)), linearMemoryReserve; got != want {
@@ -142,14 +152,10 @@ func TestMemoryGrowRelocatesIntoReservation(t *testing.T) {
 }
 
 // A shared memory's ceiling past the memory's limit is cut to it.
-func TestNewLinearMemoryClampsToAddressSpace(t *testing.T) {
-	mem, reserve, err := newLinearMemory(16<<30, linearMemoryLimit)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer releaseLinearMemory(reserve)
-	if len(mem) != 1<<32 {
-		t.Fatalf("memory len = %d, want %d", len(mem), uint64(1)<<32)
+func TestSharedMemoryClampsToAddressSpace(t *testing.T) {
+	m := newSharedModule(16 << 30)
+	if len(m.memory) != 1<<32 {
+		t.Fatalf("memory len = %d, want %d", len(m.memory), uint64(1)<<32)
 	}
 }
 
@@ -171,7 +177,7 @@ func TestReleaseLinearMemory(t *testing.T) {
 // guest's, as a constructor does.
 func adoptedModule(memory []byte, memSize uint64, shared bool) *Module {
 	m := &Module{maxMem: 1 << 32, memMu: &sync.Mutex{}, memSize: &atomic.Uint64{}, threads: &threadPool{}, memShared: shared}
-	m.memory = adoptCallerMemory(m, memory, memSize, shared)
+	m.memory = adoptCallerMemory(m, memory, memSize)
 	m.M = unsafe.Pointer(unsafe.SliceData(m.memory))
 	m.memSize.Store(memSize)
 	return m
@@ -247,8 +253,63 @@ func takenInPlace(t *testing.T, mem []byte) {
 	}
 }
 
-// A shared memory's mapping is taken as it is: other agents use its pages
-// as memory.size grows.
+// A shared memory's slice spans its ceiling from the start, but only its size is
+// accessible. An instance that joins it takes the same memory, and when one
+// grows it, the other reaches the new pages, too.
+func TestSharedMemoryGrowsForAllAgents(t *testing.T) {
+	m := newSharedModule(4 * page)
+	joined := adoptedModule(m.memory, page, true)
+	joined.maxMem = m.maxMem
+	joinAgentState(joined, m.memMu, m.memSize, m.threads)
+	if joined.M != m.M || len(joined.memory) != 4*page || len(m.memory) != 4*page {
+		t.Fatalf("memories of %d and %d bytes, the same: %v; want one of %d", len(m.memory), len(joined.memory), joined.M == m.M, 4*page)
+	}
+	for size, grown := range []*Module{1: m, 2: joined, 3: m} {
+		if grown == nil {
+			continue
+		}
+		end := uint64(size) * page
+		for _, agent := range []*Module{m, joined} {
+			if got := faultAt(agent, end-1); got != nil {
+				t.Fatalf("read below the size of %#x: %v", end, got)
+			}
+			for _, off := range []uint64{end, 4*page - 1} {
+				if got := faultAt(agent, off); got != (memoryOutOfBounds{}) {
+					t.Fatalf("read at %#x with a size of %#x: got %v, want the out-of-bounds trap", off, end, got)
+				}
+			}
+		}
+		if prev := memoryGrow(grown, 1); prev != int32(size) {
+			t.Fatalf("memoryGrow returned %d, want %d", prev, size)
+		}
+	}
+	if prev := memoryGrow(joined, 1); prev != -1 {
+		t.Fatalf("growing past the ceiling returned %d, want -1", prev)
+	}
+	if got := faultAt(m, 4*page-1); got != nil {
+		t.Fatalf("read of the last byte: %v", got)
+	}
+}
+
+// Heap memory handed to a constructor as a shared one is copied into a
+// reservation, too, and spans the memory handed in.
+func TestAdoptCallerMemoryCopiesSharedHeapMemory(t *testing.T) {
+	heap := make([]byte, 2*page)
+	heap[page-1] = 7
+	m := adoptedModule(heap, page, true)
+	if len(m.memory) != 2*page || m.memory[page-1] != 7 {
+		t.Fatalf("memory len = %d, last byte %d, want %d and 7", len(m.memory), m.memory[page-1], 2*page)
+	}
+	if got := faultAt(m, page); got != (memoryOutOfBounds{}) {
+		t.Fatalf("read past memory.size: got %v, want the out-of-bounds trap", got)
+	}
+	if prev := memoryGrow(m, 1); prev != 1 || faultAt(m, 2*page-1) != nil {
+		t.Fatalf("memoryGrow returned %d, want 1 and the page open", prev)
+	}
+}
+
+// The mapping handed in for a shared memory is taken as it is: it may be that of
+// an instance whose agents have grown it past the size given.
 func TestAdoptCallerMemoryKeepsSharedMapping(t *testing.T) {
 	mem := handedMemory(t)
 	defer releaseLinearMemory(mem)

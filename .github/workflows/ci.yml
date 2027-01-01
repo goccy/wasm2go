@@ -136,7 +136,7 @@ jobs:
       # out-of-bounds trap tests and TestMem64BeyondFourGiB assume one, or
       # a 64-bit int.
       - name: Test the memory64 bounds on a 32-bit host
-        run: go test -count=1 -run '^(TestMem64ExactBounds|TestMem64Semantics|TestMem64LoopEntryBounds|TestMem64GrowPastHostInt|TestSharedMem64AboveHostInt)$' ./transpile/
+        run: go test -count=1 -run '^(TestMem64ExactBounds|TestMem64Semantics|TestMem64LoopEntryBounds|TestMem64GrowPastHostInt|TestSharedMem64AboveHostInt|TestSharedHeapMemoryGrows)$' ./transpile/
 
   # Windows reserves linear memory with calls of its own, and its faults reach
   # the Go runtime in another way than a signal: no other job runs either.

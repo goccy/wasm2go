@@ -44,9 +44,6 @@ const guardedLinearMemory = unsafe.Sizeof(uintptr(0)) == 8
 // and writable exactly up to its length: commitLinearMemory extends that in
 // place as it grows, as far as limit.
 func newLinearMemory(minBytes, limit uint64) (mem, reserve []byte, err error) {
-	// A shared memory is allocated at its ceiling, which a caller may set
-	// past the limit; nothing beyond the limit is reachable.
-	minBytes = min(minBytes, limit)
 	reserve, err = recordedMapping(func() ([]byte, error) { return reservePages(int(limit + linearMemoryGuard)) })
 	if err != nil {
 		return nil, nil, fmt.Errorf("reserving linear memory: %w", err)
@@ -58,9 +55,10 @@ func newLinearMemory(minBytes, limit uint64) (mem, reserve []byte, err error) {
 }
 
 // commitLinearMemory makes reserve[from:to] readable and writable. The pages
-// read as zero, as freshly grown wasm memory must.
+// read as zero, as freshly grown wasm memory must. Where there is no
+// reservation, reserve is a shared memory in ordinary memory, all of it open.
 func commitLinearMemory(reserve []byte, from, to uint64) error {
-	if from == to {
+	if !guardedLinearMemory || from == to {
 		return nil
 	}
 	if err := openPages(reserve[from:to]); err != nil {
