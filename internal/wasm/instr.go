@@ -236,7 +236,7 @@ func (r *InstrReader) SkipImmediates(op byte) error {
 		case sub == 0x5c || sub == 0x5d: // v128.load32_zero / load64_zero
 			_, _, err := r.ReadMemArg()
 			return err
-		case sub <= 0xff: // plain lane / arithmetic ops
+		case sub <= 0x113: // plain lane / arithmetic ops, from 0x100 on the relaxed ones
 			return nil
 		}
 		return fmt.Errorf("unknown 0xfd sub-opcode 0x%02x", sub)

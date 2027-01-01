@@ -190,7 +190,7 @@ func TestParseInvalidBodies(t *testing.T) {
 		{"fence", "a fence of an unknown kind", []byte{0xfe, 0x03, 1, 0x20, 0, 0x0b}},
 		{"instruction", "opcode 0x27 at byte 5: unknown instruction", []byte{0x27, 0x0b}},
 		{"instruction with the prefix 0xfc", "unknown sub-opcode 0x12", []byte{0xfc, 18, 0x0b}},
-		{"instruction with the prefix 0xfd", "unknown sub-opcode 0x100", []byte{0xfd, 0x80, 0x02, 0x0b}},
+		{"instruction with the prefix 0xfd", "unknown sub-opcode 0x114", []byte{0xfd, 0x94, 0x02, 0x0b}},
 		{"instruction with the prefix 0xfd after a return", "unknown sub-opcode 0x9a", []byte{0x20, 0, 0x0f, 0xfd, 0x9a, 1, 0x0b}},
 		{"instruction with the prefix 0xfe", "unknown sub-opcode 0x04", []byte{0xfe, 4, 0x0b}},
 		{"type of a block of more than 33 bits", "overflow", []byte{0x02, 0x81, 0x80, 0x80, 0x80, 0x10, 0x0b, 0x20, 0, 0x0b}},

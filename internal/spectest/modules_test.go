@@ -133,14 +133,6 @@ var knownModules = outcomes{
 		},
 	},
 	{
-		reason: "refused: relaxed SIMD",
-		lines: map[string][]int{
-			"core/i16x8_relaxed_q15mulr_s": {3}, "core/i32x4_relaxed_trunc": {3}, "core/i8x16_relaxed_swizzle": {3},
-			"core/relaxed_dot_product": {3}, "core/relaxed_laneselect": {3}, "core/relaxed_madd_nmadd": {3, 214},
-			"core/relaxed_min_max": {3},
-		},
-	},
-	{
 		reason: "refused: an element that is the reference in an imported global",
 		lines:  map[string][]int{"core/elem": {1083}},
 	},

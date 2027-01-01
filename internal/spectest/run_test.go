@@ -21,7 +21,7 @@ import (
 
 // commandsRun is how many commands TestCommands runs. The others need a module
 // that is not translated (see knownModules), or are of a kind that is left out.
-const commandsRun = 58929
+const commandsRun = 59008
 
 // TestCommands runs the commands of the scripts on the modules, translated to Go
 // without assembly, which takes a run of the compiler for each: one program,
