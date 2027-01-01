@@ -16,7 +16,7 @@ var levelBodyRe = regexp.MustCompile(`^[Ff]n\d+(?:l\d+)?(avx|avx2)$`)
 // pastAVXRe matches an instruction that needs more than AVX: the 256-bit
 // integer ones and the lane moves of AVX2 (the splices use no 256-bit float
 // instruction, so any Y register), and FMA and F16C.
-var pastAVXRe = regexp.MustCompile(`\bY\d+\b|^\s*(?:VFN?M(?:ADD|SUB)|VCVTPH2PS|VCVTPS2PH|VPBROADCAST|VEXTRACTI128|VINSERTI128|VPERMQ|VZEROUPPER|VPS[LR][LA]V|VPBLENDD|VPMASKMOV|LZCNT|TZCNT|ANDN|BLS|SARX|SHLX|SHRX|PDEP|PEXT[LQ]|MULX|RORX)`)
+var pastAVXRe = regexp.MustCompile(`\bY\d+\b|^\s*(?:VFN?M(?:ADD|SUB)|VCVTPH2PS|VCVTPS2PH|VPBROADCAST|VEXTRACTI128|VINSERTI128|VPERMQ|VZEROUPPER|VPS[LR][LA]V|VPBLENDD|VPMASKMOV|LZCNT|TZCNT|ANDN[LQ]|BLS|SARX|SHLX|SHRX|PDEP|PEXT[LQ]|MULX|RORX)`)
 
 // pastSSE2Re matches the mnemonics of instructions that not every amd64 CPU
 // has: SSE3 to SSE4.2, POPCNT, and the VEX encodings (AVX, AVX2, FMA, F16C).

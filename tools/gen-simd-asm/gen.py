@@ -448,7 +448,7 @@ x64("f32x4_splat", "SHUFPS $0, X0, X0")   # arg preloaded into X0 low
 x64("f64x2_splat", "UNPCKLPD X0, X0")     # arg preloaded into X0 low
 
 # ---- floats ----
-for shape, S in [("f32x4", "PS"), ("f64x2", "PD")]:
+for shape, S, payload in [("f32x4", "PS", "PSRLL $10"), ("f64x2", "PD", "PSRLQ $13")]:
     x64(f"{shape}_add", f"ADD{S} X1, X0")
     x64(f"{shape}_sub", f"SUB{S} X1, X0")
     x64(f"{shape}_mul", f"MUL{S} X1, X0")
@@ -464,26 +464,19 @@ for shape, S in [("f32x4", "PS"), ("f64x2", "PD")]:
     x64(f"{shape}_le", f"CMP{S} X1, X0, $2")
     x64(f"{shape}_gt", "MOVOU X1, X3", f"CMP{S} X0, X3, $1", "MOVOU X3, X0")
     x64(f"{shape}_ge", "MOVOU X1, X3", f"CMP{S} X0, X3, $2", "MOVOU X3, X0")
-    # wasm min/max: NaN-propagating, -0 vs +0 ordered. The classic two-
-    # sided sequence: both operand orders, then merge (OR for min keeps
-    # any -0 and any NaN; for max the XOR/SUB pair achieves the AND-
-    # merge of signs), then force lanes that compared unordered to NaN.
-    x64(f"{shape}_min",
-        "MOVOU X0, X3", f"MIN{S} X1, X3",
-        "MOVOU X1, X4", f"MIN{S} X0, X4",
-        f"OR{S} X4, X3",
-        "MOVOU X3, X5", f"CMP{S} X5, X5, $3",
-        f"OR{S} X5, X3",
-        "MOVOU X3, X0")
-    x64(f"{shape}_max",
-        "MOVOU X0, X3", f"MAX{S} X1, X3",
-        "MOVOU X1, X4", f"MAX{S} X0, X4",
-        "MOVOU X3, X5", f"XOR{S} X4, X5",
-        f"OR{S} X5, X3",
-        f"SUB{S} X5, X3",
-        "MOVOU X3, X5", f"CMP{S} X5, X5, $3",
-        f"OR{S} X5, X3",
-        "MOVOU X3, X0")
+    # wasm min/max: NaN-propagating, -0 vs +0 ordered. Both operand orders
+    # differ only where the operands are zeros of both signs, which OR (min)
+    # and AND (max) merge, and where one is a NaN. Such a lane becomes the
+    # canonical NaN: all ones (the mask of the unordered compare), without
+    # the bits below the quiet bit (the mask, shifted).
+    for op, merge in [("MIN", "OR"), ("MAX", "AND")]:
+        x64(f"{shape}_{op.lower()}",
+            "MOVOU X1, X3", f"{op}{S} X0, X3",
+            "MOVOU X0, X4", f"{op}{S} X1, X4",
+            f"{merge}{S} X4, X3",
+            f"CMP{S} X1, X0, $3",
+            f"OR{S} X0, X3",
+            f"{payload}, X0", f"ANDN{S} X3, X0")
 x64("f32x4_ceil", "ROUNDPS $2, X0, X0")
 x64("f32x4_floor", "ROUNDPS $1, X0, X0")
 x64("f32x4_trunc", "ROUNDPS $3, X0, X0")
@@ -1000,7 +993,7 @@ def emit_matrix_test(path, tag, sigs, covered, minmax_tolerant):
         extra32 = ', "simd_f32x4_min", "simd_f32x4_max"'
         extra64 = ', "simd_f64x2_min", "simd_f64x2_max"'
         why = ("// On this arch min/max are two-sided compare sequences whose NaN\n"
-               "// lanes come out all-ones rather than the scalar reference's\n"
+               "// lanes come out canonical rather than with the scalar reference's\n"
                "// propagated payload — both are conforming arithmetic NaNs.")
     else:
         extra32 = ""

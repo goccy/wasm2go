@@ -276,7 +276,7 @@ var simdAsm_f64_v = map[string][2]func(float64) [2]uint64{
 // everything else (comparisons, selects, all integer ops) must match
 // bit-for-bit.
 // On this arch min/max are two-sided compare sequences whose NaN
-// lanes come out all-ones rather than the scalar reference's
+// lanes come out canonical rather than with the scalar reference's
 // propagated payload — both are conforming arithmetic NaNs.
 func nanLanes(name string) int {
 	switch name {
