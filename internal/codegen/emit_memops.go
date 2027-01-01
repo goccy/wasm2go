@@ -521,10 +521,8 @@ func storeSpec(v *ssa.Value) (memOpSpec, bool) {
 // bits go through the ...Lane helpers, which work on the 32-bit word
 // holding the lane; the rmw32 forms of i64 are the 32-bit helpers with the
 // result zero-extended. Bounds and alignment are handled as for the inline
-// loads and stores above, which means one difference from the helpers
-// these replace: on a shared memory, whose pages are committed up to its
-// declared maximum, an access past memory.size but within that maximum does
-// not trap (the helpers compared every access with memory.size).
+// loads and stores above: as there, an access past memory.size does not trap
+// where the memory is open further (a shared one on a mapping handed in).
 //
 // Sub-word loads and stores, wait/notify and fence keep the helper form;
 // they are far off any hot path.

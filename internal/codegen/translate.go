@@ -2026,7 +2026,8 @@ func (t *translator) emitModuleStruct() ast.Decl {
 		// memory (threads proposal) the slice header is immutable after
 		// New() — len == cap == the declared maximum, reserved once as
 		// virtual address space that only becomes resident as the guest
-		// touches it — so growth is a lone atomic store here and the data
+		// touches it — so growth is an atomic store here, once the pages are
+		// open (see memoryGrow), and the data
 		// pointer other agents deref through never moves. Size-consulting
 		// helpers read this atomically; the hot load/store path reads
 		// neither (it derefs m.M), so threads cost it nothing.
@@ -2541,9 +2542,9 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 		// A SHARED memory (threads proposal, which requires a declared
 		// maximum) is allocated at its ceiling LENGTH once: other agents
 		// deref the data pointer concurrently, so the backing array must
-		// never move and the slice must never be re-made. Growth is then a
-		// lone atomic store (memSize), and the hot load/store path stays
-		// lock- and atomic-free.
+		// never move and the slice must never be re-made. Growth then opens
+		// the pages and stores the size (memSize) atomically, and the hot
+		// load/store path stays lock- and atomic-free.
 		//
 		// The ceiling is a RUNTIME value, not the wasm's declared maximum:
 		// NewWithReserve's caller passes the memory cap it wants to enforce,
@@ -2591,10 +2592,8 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 						}}},
 					}}},
 				})
-				lenArg = newID("__memcap")
 				capArg = newID("__memcap")
 			} else {
-				lenArg = ceiling
 				capArg = ceiling
 			}
 		}
@@ -2708,8 +2707,16 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 			Lhs: []ast.Expr{t.fieldRef("maxMem")},
 			Rhs: []ast.Expr{maxRhs},
 		})
+		if mem.Limits.Shared {
+			body.List = append(body.List, &ast.AssignStmt{
+				Tok: token.ASSIGN,
+				Lhs: []ast.Expr{t.fieldRef("memShared")},
+				Rhs: []ast.Expr{newID("true")},
+			})
+		}
 		// After the shared state: initLinearMemory ties the reservation's
-		// release to memSize, which every agent copy shares.
+		// release to memSize, which every agent copy shares, and depends on
+		// memShared.
 		body.List = append(body.List, &ast.AssignStmt{
 			Tok: token.ASSIGN,
 			Lhs: []ast.Expr{t.fieldRef("memory")},
@@ -2761,7 +2768,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 				Lhs: []ast.Expr{t.fieldRef("memory")},
 				Rhs: []ast.Expr{&ast.CallExpr{
 					Fun:  t.helperRef("adoptCallerMemory"),
-					Args: []ast.Expr{newID("m"), newID("memory"), newID("memSize"), newID(strconv.FormatBool(mem.Limits.Shared))},
+					Args: []ast.Expr{newID("m"), newID("memory"), newID("memSize")},
 				}},
 			})
 		}
@@ -2772,13 +2779,6 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 			},
 			Args: []ast.Expr{sizeArg},
 		}})
-		if mem.Limits.Shared {
-			body.List = append(body.List, &ast.AssignStmt{
-				Tok: token.ASSIGN,
-				Lhs: []ast.Expr{t.fieldRef("memShared")},
-				Rhs: []ast.Expr{newID("true")},
-			})
-		}
 		// Prime the m.M cache so the first load/store doesn't need a
 		// special-case "is M still nil" check. memoryGrow's reallocate
 		// path keeps M in sync.
