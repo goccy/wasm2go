@@ -27,6 +27,29 @@ queries, macOS on Apple Silicon, `go test -bench=. -benchtime=200ms`.
 - Allocations drop too (`select_constant`: 76 → 41 allocs/op,
   2.2 KB → 1.3 KB).
 
+## SIMD
+
+`make benchmark` runs nine kernels of image processing, which one wasm module
+computes with SIMD instructions, in wazero 1.12.0, in wasmtime 45 (from Go) and
+translated. Medians of six runs on GitHub's runners, in µs:
+
+| Kernel | wazero, amd64 | wasmtime, amd64 | wasm2go, amd64 | wazero, arm64 | wasmtime, arm64 | wasm2go, arm64 |
+|---|---:|---:|---:|---:|---:|---:|
+| `scale_rows` (a filter of eight taps, along the rows) | 1013 | 656 | **357** | 1472 | 995 | **814** |
+| `scale_columns` (the same along the columns) | 1158 | 810 | **636** | 1042 | 1008 | **803** |
+| `colors` (RGB to brightness and colour differences, with floats) | 1244 | 1036 | **837** | 1034 | 834 | **728** |
+| `transform` (cosine transform of 8×8 blocks) | 370 | 262 | **250** | 445 | 330 | **301** |
+| `quantize` | 212 | 140 | **136** | 286 | 214 | **207** |
+| `search` (sums of absolute differences) | 1162 | 1058 | **914** | 1901 | 1271 | **649** |
+| `hadamard` | 743 | 426 | **419** | 928 | 518 | **502** |
+| `predict` (from the three neighbours of a pixel) | 1701 | 1942 | **1470** | 2393 | 2396 | **2034** |
+| `blend` (two pictures by their alpha) | 433 | 241 | **216** | 573 | 392 | **295** |
+| Geometric mean | 747 | 545 | **452** | 923 | 692 | **564** |
+
+amd64: Intel Xeon Platinum 8573C; arm64: `ubuntu-24.04-arm`. What the
+translator does for such functions is in
+[Large modules](large-modules.md#assembly-bodies).
+
 ## Build and lint time
 
 See [Large modules](large-modules.md#assembly-bodies).
