@@ -4,6 +4,32 @@ import (
 	"github.com/goccy/wasm2go/internal/wasm"
 )
 
+// leavesOfTables returns the indexes of the functions in element segments that
+// callees, which buildCallGraph returns, connects with no other one: they are
+// called through a table, and call only through one or the host. Exported ones
+// are left out: an assembly override may take their place.
+func leavesOfTables(mod *wasm.Module, callees [][]uint32) map[uint32]bool {
+	leaves := map[uint32]bool{}
+	for _, seg := range mod.Elements {
+		for _, fi := range seg.FuncIdxs {
+			if fi != wasm.NullElem && fi >= mod.NumImportedFuncs && len(callees[fi-mod.NumImportedFuncs]) == 0 {
+				leaves[fi] = true
+			}
+		}
+	}
+	for _, called := range callees {
+		for _, local := range called {
+			delete(leaves, mod.NumImportedFuncs+local)
+		}
+	}
+	for _, exp := range mod.Exports {
+		if exp.Kind == wasm.ExportFunc {
+			delete(leaves, exp.Index)
+		}
+	}
+	return leaves
+}
+
 // computeReachableFuncs returns the set of DEFINED functions — keyed by
 // local (defined-relative) index — reachable from the module's entry
 // points through the direct-call graph.
