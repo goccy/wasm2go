@@ -62,9 +62,8 @@ type TransformOptions struct {
 	// (see asmMacros); the caller defines them at the top of the .s
 	// file. nil spells every symbol out.
 	Macros asmMacros
-	// SpliceStats, when non-nil, counts SIMD helper calls that were
-	// spliced inline vs left as marshalled calls (table gaps). Purely
-	// observability — the build summary reports the ratio.
+	// SpliceStats, when non-nil, counts the SIMD helper calls that were
+	// spliced inline.
 	SpliceStats *SpliceStats
 	// ModOffsets are the Module field offsets the SIMD memory-op
 	// splices hardcode, extracted from the captured probe (see
@@ -92,10 +91,9 @@ type TransformOptions struct {
 	SimdCall func(sym string) (params, results []ArgKind, localSym string, ok bool)
 }
 
-// SpliceStats counts SIMD call-site outcomes across one build.
+// SpliceStats counts SIMD call-site outcomes of one function.
 type SpliceStats struct {
 	Spliced int // helper calls replaced by inline op bodies
-	Kept    int // Simd_* calls left marshalled (no table entry)
 }
 
 // TypeTable accumulates runtime-type references for one output file.

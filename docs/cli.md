@@ -151,7 +151,7 @@ in an imported table cannot fork.
 
 | Flag | Description |
 |---|---|
-| `-promotion-report` | Write the memory-promotion report (JSON) to this path. |
+| `-promotion-report` | Write the memory-promotion report (JSON) to this path, and a summary to stderr. |
 | `-fuse-debug` | Print SIMD fusion diagnostics to stderr. |
 
 ## Source lines

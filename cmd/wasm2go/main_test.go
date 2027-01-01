@@ -514,19 +514,47 @@ func min(a, b int) int {
 }
 
 // TestPromotionReport writes the SSA memory-promotion JSON next to
-// the generated code. The report only appears for modules with
-// memory traffic, so use the memory-heavy loop fixture.
+// the generated code, and a summary of it to stderr.
 func TestPromotionReport(t *testing.T) {
-	dir := t.TempDir()
-	rep := filepath.Join(dir, "prom.json")
-	out := filepath.Join(dir, "out.go")
-	runMain(t, "-i", testfixture.WasmPath(t, "cg_simd_loop.wasm"), "-import", "example.com/test/pkg", "-o", out, "-promotion-report", rep)
-	b, err := os.ReadFile(rep)
-	if err != nil {
-		t.Fatalf("report not written: %v", err)
+	for _, fixture := range []string{"cg_simd_loop", "arith"} { // arith has no memory
+		dir := t.TempDir()
+		rep := filepath.Join(dir, "prom.json")
+		out := filepath.Join(dir, "out.go")
+		summary := captureStderr(t, func() {
+			runMain(t, "-i", testfixture.WasmPath(t, fixture), "-import", "example.com/test/pkg", "-o", out, "-promotion-report", rep)
+		})
+		if !strings.Contains(summary, "memory promotion summary") {
+			t.Errorf("%s: no summary on stderr: %q", fixture, summary)
+		}
+		b, err := os.ReadFile(rep)
+		if err != nil {
+			t.Fatalf("%s: report not written: %v", fixture, err)
+		}
+		if !strings.Contains(string(b), "{") {
+			t.Fatalf("%s: report not JSON-shaped: %.120s", fixture, b)
+		}
 	}
-	if !strings.Contains(string(b), "{") {
-		t.Fatalf("report not JSON-shaped: %.120s", b)
+}
+
+// A translation without defects says nothing: the module accesses memory, has
+// SIMD, and has a function that nothing uses.
+func TestTranslationIsQuiet(t *testing.T) {
+	dir := t.TempDir()
+	in := filepath.Join(dir, "in.wasm")
+	if err := os.WriteFile(in, testfixture.WasmOf(t, `(module
+		(memory 1)
+		(func $unused (result i32) (i32.const 1))
+		(func (export "sum") (param i32) (result i32)
+			(i32.add
+				(i32.load (local.get 0))
+				(i32x4.extract_lane 0 (i32x4.add (v128.load (local.get 0)) (v128.load offset=16 (local.get 0)))))))`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out := captureStderr(t, func() {
+		runMain(t, "-i", in, "-import", "example.com/test/pkg", "-o", filepath.Join(dir, "out.go"))
+	})
+	if out != "" {
+		t.Errorf("stderr has %q", out)
 	}
 }
 

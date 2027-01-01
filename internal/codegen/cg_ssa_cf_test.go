@@ -3,7 +3,9 @@ package codegen_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -103,4 +105,16 @@ func TestSSAControlFlowPromotionReport(t *testing.T) {
 		t.Errorf("promotion report is not JSON: %q", data)
 	}
 	assertSingleFileCompiles(t, buf.String(), res.Sidecars, res.AuxFiles, res.Files)
+
+	for _, packageBytes := range []int{-1, 0} { // one package, and several
+		restore := codegen.SetMultiPackageThreshold(packageBytes)
+		_, err := codegen.Translate(&buf, mod, codegen.Options{
+			Package: "pkg", OutputImportPath: "gentest/pkg",
+			PromotionReportPath: filepath.Join(dir, "missing", "promotion.json"),
+		})
+		restore()
+		if !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("a report that cannot be written: %v", err)
+		}
+	}
 }

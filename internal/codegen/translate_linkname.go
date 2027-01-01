@@ -346,7 +346,9 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 		}
 	}
 
-	t.reportMemMetrics()
+	if err := t.reportMemMetrics(); err != nil {
+		return Result{}, err
+	}
 	if err := t.appendSimdHelperFiles(files); err != nil {
 		return Result{}, err
 	}
