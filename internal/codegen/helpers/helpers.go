@@ -1531,8 +1531,14 @@ func memoryCopy(m *Module, dst int32, src int32, n int32) {
 //go:noinline
 func wasm_trap_atomic_oob() { panic(memoryOutOfBounds{}) }
 
+// unalignedAtomic is the trap value of an atomic access at an address that
+// is not a multiple of its width, an error as memoryOutOfBounds is.
+type unalignedAtomic struct{}
+
+func (unalignedAtomic) Error() string { return "wasm: unaligned atomic access" }
+
 //go:noinline
-func wasm_trap_atomic_unaligned() { panic("wasm: unaligned atomic access") }
+func trapUnaligned() { panic(unalignedAtomic{}) }
 
 //go:noinline
 func wasm_trap_atomic_wait_forever() {
@@ -1558,7 +1564,7 @@ func atomicEA(m *Module, addr int32, offset int32, size uint64) uint64 {
 		wasm_trap_atomic_oob()
 	}
 	if ea&(size-1) != 0 {
-		wasm_trap_atomic_unaligned()
+		trapUnaligned()
 	}
 	return ea
 }
@@ -1577,7 +1583,7 @@ func atomicEA64(m *Module, addr int64, offset int64, size uint64) uint64 {
 		wasm_trap_atomic_oob()
 	}
 	if ea&(size-1) != 0 {
-		wasm_trap_atomic_unaligned()
+		trapUnaligned()
 	}
 	return ea
 }
@@ -1935,35 +1941,28 @@ func atomicRmwCmpxchgU64(p *uint64, expected, replacement uint64) uint64 {
 // compare-and-swap loop that changes only the lane's bits. Little-endian
 // lane order, as every target wasm2go has.
 
-// atomicLane returns the word holding the lane of the given mask at p and
-// the lane's shift in it. The word is the aligned one holding p, except for
-// a 16-bit lane at 3 mod 4, which the aligned word does not hold whole: that
-// lane gets the misaligned word ending with it (2 bytes before p). A
-// misaligned lane is not trapped, as a misaligned full-width inline atomic
-// is not; the word holding it is accessed as one where the hardware allows
-// it (amd64, arm64 with LSE2) and faults where it does not. Either word ends
-// within the lane or is aligned, so no access reaches past the lane's last
-// byte into a word that memory.size does not cover. The linear memory starts
+// atomicLane returns the word holding the lane at p and the lane's shift in
+// it. The word is the aligned one holding p, and holds the lane whole: the
+// caller has trapped where the lane is not aligned. The linear memory starts
 // at an address aligned to at least 8 bytes, so p's low bits are the
 // effective address's.
-func atomicLane(p unsafe.Pointer, mask uint32) (*uint32, uint32) {
+func atomicLane(p unsafe.Pointer) (*uint32, uint32) {
 	a := uintptr(p) & 3
-	off := a - (a+uintptr(mask>>15))>>2 // 2 for a 16-bit lane at 3, else a
-	return (*uint32)(unsafe.Add(p, -off)), uint32(off) * 8
+	return (*uint32)(unsafe.Add(p, -a)), uint32(a) * 8
 }
 
 func atomicRmwAndLane(p unsafe.Pointer, mask, v uint32) uint32 {
-	word, shift := atomicLane(p, mask)
+	word, shift := atomicLane(p)
 	return (atomic.AndUint32(word, ^((^v&mask)<<shift)) >> shift) & mask
 }
 
 func atomicRmwOrLane(p unsafe.Pointer, mask, v uint32) uint32 {
-	word, shift := atomicLane(p, mask)
+	word, shift := atomicLane(p)
 	return (atomic.OrUint32(word, (v&mask)<<shift) >> shift) & mask
 }
 
 func atomicRmwAddLane(p unsafe.Pointer, mask, v uint32) uint32 {
-	word, shift := atomicLane(p, mask)
+	word, shift := atomicLane(p)
 	for {
 		cur := atomic.LoadUint32(word)
 		lane := (cur >> shift) & mask
@@ -1974,7 +1973,7 @@ func atomicRmwAddLane(p unsafe.Pointer, mask, v uint32) uint32 {
 }
 
 func atomicRmwSubLane(p unsafe.Pointer, mask, v uint32) uint32 {
-	word, shift := atomicLane(p, mask)
+	word, shift := atomicLane(p)
 	for {
 		cur := atomic.LoadUint32(word)
 		lane := (cur >> shift) & mask
@@ -1985,7 +1984,7 @@ func atomicRmwSubLane(p unsafe.Pointer, mask, v uint32) uint32 {
 }
 
 func atomicRmwXorLane(p unsafe.Pointer, mask, v uint32) uint32 {
-	word, shift := atomicLane(p, mask)
+	word, shift := atomicLane(p)
 	for {
 		cur := atomic.LoadUint32(word)
 		if atomic.CompareAndSwapUint32(word, cur, cur^(v&mask)<<shift) {
@@ -1995,7 +1994,7 @@ func atomicRmwXorLane(p unsafe.Pointer, mask, v uint32) uint32 {
 }
 
 func atomicRmwXchgLane(p unsafe.Pointer, mask, v uint32) uint32 {
-	word, shift := atomicLane(p, mask)
+	word, shift := atomicLane(p)
 	for {
 		cur := atomic.LoadUint32(word)
 		lane := (cur >> shift) & mask
@@ -2009,7 +2008,7 @@ func atomicRmwXchgLane(p unsafe.Pointer, mask, v uint32) uint32 {
 // and replacement are wrapped to the lane's width, as the wasm instruction
 // wraps them.
 func atomicRmwCmpxchgLane(p unsafe.Pointer, mask, expected, replacement uint32) uint32 {
-	word, shift := atomicLane(p, mask)
+	word, shift := atomicLane(p)
 	for {
 		cur := atomic.LoadUint32(word)
 		lane := (cur >> shift) & mask

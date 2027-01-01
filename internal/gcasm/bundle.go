@@ -1384,31 +1384,33 @@ func buildPkg(
 		}
 	}
 	// Never-returning trap targets, one set per package. Messages match
-	// the pure trap helpers. gcasmTrapMemoryOOB, the trap of a memory64
-	// access, panics with the helpers' out-of-bounds trap value itself,
-	// through wasm_trap_memory_oob (base's Wasm_trap_memory_oob in
+	// the pure trap helpers. The memory traps (memtrap.go) panic with the
+	// helpers' trap values themselves, through the helpers (base's in
 	// multi-package output). Only the asm calls them, through their
 	// macros: a package declares those its asm calls, or every one when
-	// its asm has no macros to tell.
-	trapOOB := "wasm_trap_memory_oob"
-	switch {
-	case rel == "base":
-		trapOOB = "Wasm_trap_memory_oob"
-	case multi:
-		trapOOB = "base.Wasm_trap_memory_oob"
+	// its asm has no macros to tell, but for the trap of a module without
+	// atomic accesses, which has no such helper.
+	trapOOB, trapUna, helpers := "wasm_trap_memory_oob", "trapUnaligned", pkgSigs[""]
+	if multi {
+		trapOOB, trapUna, helpers = "Wasm_trap_memory_oob", "TrapUnaligned", pkgSigs["base"]
+	}
+	_, atomics := helpers[trapUna]
+	if multi && rel != "base" {
+		trapOOB, trapUna = "base."+trapOOB, "base."+trapUna
 	}
 	for _, tr := range []struct {
 		trap gcasmTrap
 		body string
 	}{
 		{trapMemoryOOB, trapOOB + "()"},
+		{trapUnaligned, trapUna + "()"},
 		{trapBounds, `panic("wasm: out of bounds access")`},
 		{trapIndirectSig, `panic("wasm: indirect call type mismatch")`},
 		{trapDivZero, `panic("wasm: integer divide by zero")`},
 		{trapOverflow, `panic("wasm: integer overflow")`},
 		{trapUnreachable, `panic("wasm: unreachable")`},
 	} {
-		if _, called := macros[tr.trap.macro]; macros != nil && !called {
+		if _, called := macros[tr.trap.macro]; macros != nil && !called || tr.trap == trapUnaligned && !atomics {
 			continue
 		}
 		decls = append(decls, declPart{key: tr.trap.fn, text: fmt.Sprintf("//go:noinline\nfunc %s() { %s }\n\nvar _ = %s\n\n", tr.trap.fn, tr.body, tr.trap.fn)})

@@ -822,10 +822,10 @@ func init() {
 // handleFEOp dispatches the wasm 0xFE threads-proposal opcodes. Every memory
 // atomic lowers to an OpAtomicCall named after a module-aware helper taking
 // (m, addr, offset, operands...). The emitter renders full-width loads and
-// stores and every read-modify-write in line instead, with the bounds and
-// alignment handling of plain accesses (codegen/emit_memops.go, "Inline
-// atomics"); the helpers check both (misalignment traps, as the proposal
-// requires).
+// stores and every read-modify-write in line instead, with the bounds
+// handling of plain accesses (codegen/emit_memops.go, "Inline atomics"); the
+// helpers check the bounds. Misalignment traps in both, as the proposal
+// requires.
 func (ls *lowerState) handleFEOp(r *wasm.InstrReader) error {
 	sub, err := r.ReadU32()
 	if err != nil {

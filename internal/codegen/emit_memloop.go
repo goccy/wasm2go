@@ -431,7 +431,7 @@ func (em *ssaEmitter) memLoopEntryGuards(pred, succ *ssa.Block, predIdx int, emi
 		case c != 0:
 			sum = &ast.BinaryExpr{X: sum, Op: token.ADD, Y: em.memConstExpr(c)}
 		}
-		guards = append(guards, em.trapStmt(&ast.BinaryExpr{X: sum, Op: token.GEQ, Y: em.memResExpr()}))
+		guards = append(guards, em.trapStmt(&ast.BinaryExpr{X: sum, Op: token.GEQ, Y: em.memResExpr()}, "memoryOutOfBounds"))
 	}
 	if len(guards) == 0 {
 		return nil, nil

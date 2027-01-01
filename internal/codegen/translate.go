@@ -4597,27 +4597,33 @@ func (t *translator) emitHelpers() ([]ast.Decl, error) {
 			out = append(out, fn)
 		}
 	}
-	// memoryOutOfBounds, the value the out-of-bounds traps panic with, is a
-	// type with a method, which the function-only extraction above cannot
-	// see. It stays unexported in both layouts, so that the trap value's
-	// dynamic type is the same; base exports an alias of it,
-	// MemoryOutOfBounds, for the memory64 checks of the other packages
-	// (oobType).
+	// The values the memory traps panic with are types with a method, which
+	// the function-only extraction above cannot see. They stay unexported in
+	// both layouts, so that a trap value's dynamic type is the same; base
+	// exports an alias of each, MemoryOutOfBounds and UnalignedAtomic, for
+	// the tests in the other packages (trapStmt).
+	var trapTypes []string
 	if t.helpers["wasm_trap_memory_oob"] {
+		trapTypes = append(trapTypes, "memoryOutOfBounds")
+	}
+	if t.helpers["trapUnaligned"] {
+		trapTypes = append(trapTypes, "unalignedAtomic")
+	}
+	for _, typ := range trapTypes {
 		for _, decl := range t.helpersFile.Decls {
 			switch d := decl.(type) {
 			case *ast.GenDecl:
-				if d.Tok == token.TYPE && len(d.Specs) == 1 && d.Specs[0].(*ast.TypeSpec).Name.Name == "memoryOutOfBounds" {
+				if d.Tok == token.TYPE && len(d.Specs) == 1 && d.Specs[0].(*ast.TypeSpec).Name.Name == typ {
 					out = append(out, d)
 					if t.multiPackage {
 						out = append(out, &ast.GenDecl{Tok: token.TYPE, Specs: []ast.Spec{&ast.TypeSpec{
-							Name: newID("MemoryOutOfBounds"), Assign: 1, Type: newID("memoryOutOfBounds"),
+							Name: newID(capitalize(typ)), Assign: 1, Type: newID(typ),
 						}}})
 					}
 				}
 			case *ast.FuncDecl:
 				if d.Recv != nil && len(d.Recv.List) == 1 {
-					if id, ok := d.Recv.List[0].Type.(*ast.Ident); ok && id.Name == "memoryOutOfBounds" {
+					if id, ok := d.Recv.List[0].Type.(*ast.Ident); ok && id.Name == typ {
 						out = append(out, d)
 					}
 				}
