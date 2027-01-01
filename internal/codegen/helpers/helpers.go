@@ -911,7 +911,7 @@ func memorySize(m *Module) int32 {
 // with codegen's wasmMemHardCapBytes).
 func wasmMemHardCap() uint64 { return (1 << 32) - (1 << 17) }
 
-// initLinearMemory returns m's linear memory, minBytes long (see
+// initLinearMemory returns m's linear memory, of minBytes (see
 // adoptLinearMemory). It panics when the host refuses the reservation:
 // running without one would leave guest accesses unconfined.
 func initLinearMemory(m *Module, minBytes, capBytes uint64) []byte {
@@ -941,13 +941,24 @@ func reservationLimit(m *Module) uint64 {
 // copy of it share (and which, holding pointers, is never a tiny allocation
 // whose cleanup could be held back by its neighbours), so it is released once
 // none of them is reachable — and a slice of it is valid only while one is.
+//
+// The slice of a shared memory is capBytes long from the start, as the agents
+// keep it. In a reservation, what is past minBytes is not accessible yet.
 func adoptLinearMemory(m *Module, minBytes, capBytes uint64) ([]byte, error) {
 	if !guardedLinearMemory {
+		if m.memShared {
+			minBytes = capBytes
+		}
 		return heapLinearMemory(minBytes, capBytes)
 	}
 	mem, reserve, err := newLinearMemory(minBytes, reservationLimit(m))
 	if err != nil {
 		return nil, err
+	}
+	if m.memShared {
+		// A caller may set the ceiling past the limit, and nothing beyond
+		// the limit is reachable.
+		mem = reserve[:min(capBytes, reservationLimit(m))]
 	}
 	m.memReserve = reserve
 	c := runtime.AddCleanup(m.threads, releaseLinearMemory, reserve)
@@ -981,8 +992,8 @@ func releaseMemory(m *Module) {
 }
 
 // adoptCallerMemory returns the memory a constructor was handed, memSize
-// bytes of which are the guest's, as the instance's memory; shared tells a
-// shared memory, whose slice spans the whole memory handed in.
+// bytes of which are the guest's, as the instance's memory. The slice of a
+// shared memory spans the whole memory handed in.
 //
 // Where memory is not guarded it is taken as it is. A mapping of
 // linearmem's (SharedImage.Memory, MapMemory, ForkMemory) is taken in
@@ -991,13 +1002,14 @@ func releaseMemory(m *Module) {
 // as the mapping reaches (m.memReserve) and moves the memory into a
 // reservation of the instance's own past that, as it moves a Go
 // allocation: a mapping of a file has no file under its reservation's
-// tail. The mapping stays its caller's to release. A shared
-// memory's pages stay open as far as the mapping: other agents use them as
-// memSize grows. Any other memory (a Go allocation) has nothing past it to
+// tail. The mapping stays its caller's to release. The pages of a shared
+// memory are left as they are: it may be that of another instance, which
+// m joins (JoinAgent) and whose agents may have grown it past memSize by now.
+// Any other memory (a Go allocation) has nothing past it to
 // fault on, so its first memSize bytes are copied into a reservation of the
 // instance's own, which grows as far as the memory handed in; that memory
 // is then no longer the guest's.
-func adoptCallerMemory(m *Module, memory []byte, memSize uint64, shared bool) []byte {
+func adoptCallerMemory(m *Module, memory []byte, memSize uint64) []byte {
 	if !guardedLinearMemory {
 		return memory
 	}
@@ -1007,7 +1019,7 @@ func adoptCallerMemory(m *Module, memory []byte, memSize uint64, shared bool) []
 			// what the mapping's reservation holds before its guard.
 			m.maxMem = min(m.maxMem, uint64(len(reserve))-linearMemoryGuard)
 		}
-		if shared {
+		if m.memShared {
 			return memory
 		}
 		if err := decommitLinearMemory(reserve, memSize, uint64(len(memory))); err != nil {
@@ -1019,11 +1031,7 @@ func adoptCallerMemory(m *Module, memory []byte, memSize uint64, shared bool) []
 	if memSize > linearMemoryLimit {
 		panic("wasm2go: memory size exceeds the memory's limit")
 	}
-	open := memSize
-	if shared {
-		open = min(uint64(len(memory)), linearMemoryLimit)
-	}
-	mem, err := adoptLinearMemory(m, open, uint64(len(memory)))
+	mem, err := adoptLinearMemory(m, memSize, uint64(len(memory)))
 	if err != nil {
 		panic("wasm2go: " + err.Error())
 	}
@@ -1082,21 +1090,17 @@ func memoryGrow(m *Module, n int32) int32 {
 	if want > wasmMemHardCap() {
 		return -1
 	}
+	reserve := m.memReserve
 	if m.memShared {
-		// The backing array already spans the declared maximum (New
-		// reserved it; untouched pages are not resident). Growth is a
-		// single atomic store: no copy, no reslice, and above all no
-		// relocation — other agents hold m.M and deref it concurrently.
-		if want > uint64(len(m.memory)) {
-			return -1
-		}
-		m.memSize.Store(want)
-		return prev
+		// The slice already spans the ceiling (see adoptLinearMemory), and
+		// stays: no copy, no reslice, and above all no relocation — other
+		// agents hold m.M and deref it concurrently.
+		reserve = m.memory
 	}
-	if m.memReserve != nil && want <= uint64(len(m.memReserve)) {
+	if want <= uint64(len(reserve)) {
 		// A reserved memory never moves and is writable exactly up to its
 		// size: commit the new pages in place, and m.M stays valid.
-		if err := commitLinearMemory(m.memReserve, cur, want); err != nil {
+		if err := commitLinearMemory(reserve, cur, want); err != nil {
 			// memory.grow reports a host that cannot supply the pages
 			// the same way as reaching maxMem: -1, which the guest's
 			// allocator turns into its own out-of-memory result. The
@@ -1104,9 +1108,14 @@ func memoryGrow(m *Module, n int32) int32 {
 			println("wasm2go: memory.grow:", err.Error())
 			return -1
 		}
-		m.memory = m.memReserve[:want:want]
+		if !m.memShared {
+			m.memory = reserve[:want:want]
+		}
 		m.memSize.Store(want)
 		return prev
+	}
+	if m.memShared {
+		return -1
 	}
 	if want <= uint64(cap(m.memory)) {
 		// Spare capacity already covers the new size. The bytes in
@@ -3836,28 +3845,25 @@ func memoryGrow64(m *Module, n int64) int64 {
 		// build: past it, its accesses are no longer confined.
 		return -1
 	}
+	// As memoryGrow: a shared memory and a reserved one never move and are
+	// writable exactly up to their size; the new pages are committed in place.
+	reserve := m.memReserve
 	if m.memShared {
-		// Same contract as memoryGrow: the backing array of a shared
-		// memory already spans the declared maximum (New reserved it;
-		// untouched pages are not resident), so growth is a single
-		// atomic store — no copy, no reslice, and above all no
-		// relocation, since other agents deref m.M concurrently.
-		if want > uint64(len(m.memory)) {
+		reserve = m.memory
+	}
+	if want <= uint64(len(reserve)) {
+		if err := commitLinearMemory(reserve, cur, want); err != nil {
+			println("wasm2go: memory.grow:", err.Error())
 			return -1
+		}
+		if !m.memShared {
+			m.memory = reserve[:want:want]
 		}
 		m.memSize.Store(want)
 		return prev
 	}
-	if m.memReserve != nil && want <= uint64(len(m.memReserve)) {
-		// As memoryGrow: a reserved memory never moves and is writable
-		// exactly up to its size; the new pages are committed in place.
-		if err := commitLinearMemory(m.memReserve, cur, want); err != nil {
-			println("wasm2go: memory.grow:", err.Error())
-			return -1
-		}
-		m.memory = m.memReserve[:want:want]
-		m.memSize.Store(want)
-		return prev
+	if m.memShared {
+		return -1
 	}
 	if want <= uint64(cap(m.memory)) {
 		m.memory = m.memory[:want]

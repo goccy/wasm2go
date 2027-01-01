@@ -67,6 +67,13 @@ size, and joins it to the first:
 | `Notify(m, addr, count)` | ends up to `count` waits on `addr`, the agents' and the host's |
 | `EndAgents(m, end)` | ends every wait on the memory, the agents' (which panic with `end`, for the host to recover where it runs them) and the host's, as the instance's end does |
 
+The slice that `Memory` returns for a shared memory is as long as the
+memory can grow. Where memory is a reservation, only the bytes below the
+memory's present size (`GrowMemory(m, 0)` pages) are accessible: a host that
+touches what follows them faults, as the guest does. A shared memory on a
+mapping handed in (`MapMemory`, `SharedImage.Memory`) is accessible as far as
+the mapping reaches.
+
 The host runs the joined instances and waits for them itself
 (`ThreadsWait` counts only the threads of `wasi_thread_spawn`). The joined
 instances use the first instance's WASI host, and only the first gives the
