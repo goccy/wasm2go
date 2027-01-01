@@ -203,6 +203,71 @@ var fdSimd = map[uint32]fdSimdSpec{
 	0xfd: {"simd_i32x4_trunc_sat_f64x2_u_zero", []ssa.Type{simdV}, simdV},
 	0xfe: {"simd_f64x2_convert_low_i32x4_s", []ssa.Type{simdV}, simdV},
 	0xff: {"simd_f64x2_convert_low_i32x4_u", []ssa.Type{simdV}, simdV},
+
+	// The relaxed instructions give what the deterministic profile of the
+	// specification prescribes, whatever the CPU, except for the bits of a NaN.
+	// For these that is the result of another instruction; for the others see
+	// relaxedSimd.
+	0x100: {"simd_i8x16_swizzle", []ssa.Type{simdV, simdV}, simdV},
+	0x101: {"simd_i32x4_trunc_sat_f32x4_s", []ssa.Type{simdV}, simdV},
+	0x102: {"simd_i32x4_trunc_sat_f32x4_u", []ssa.Type{simdV}, simdV},
+	0x103: {"simd_i32x4_trunc_sat_f64x2_s_zero", []ssa.Type{simdV}, simdV},
+	0x104: {"simd_i32x4_trunc_sat_f64x2_u_zero", []ssa.Type{simdV}, simdV},
+	0x109: {"simd_v128_bitselect", []ssa.Type{simdV, simdV, simdV}, simdV}, // laneselect of i8x16,
+	0x10a: {"simd_v128_bitselect", []ssa.Type{simdV, simdV, simdV}, simdV}, // i16x8,
+	0x10b: {"simd_v128_bitselect", []ssa.Type{simdV, simdV, simdV}, simdV}, // i32x4
+	0x10c: {"simd_v128_bitselect", []ssa.Type{simdV, simdV, simdV}, simdV}, // and i64x2
+	0x10d: {"simd_f32x4_min", []ssa.Type{simdV, simdV}, simdV},
+	0x10e: {"simd_f32x4_max", []ssa.Type{simdV, simdV}, simdV},
+	0x10f: {"simd_f64x2_min", []ssa.Type{simdV, simdV}, simdV},
+	0x110: {"simd_f64x2_max", []ssa.Type{simdV, simdV}, simdV},
+	0x111: {"simd_i16x8_q15mulr_sat_s", []ssa.Type{simdV, simdV}, simdV},
+}
+
+// relaxedSimd lowers the relaxed instructions that no other instruction is the
+// same as: the products that are added to or subtracted from a vector, rounded
+// twice, and the dot products of signed bytes.
+func (ls *lowerState) relaxedSimd(sub uint32) error {
+	call := func(helper string, args ...*ssa.Value) *ssa.Value {
+		return ls.b.NewValueAux(ssa.OpSimdCall, ssa.TypeV128, helper, args...)
+	}
+	var c *ssa.Value
+	var err error
+	if sub != 0x112 {
+		if c, err = ls.pop(); err != nil {
+			return err
+		}
+	}
+	b, err := ls.pop()
+	if err != nil {
+		return err
+	}
+	a, err := ls.pop()
+	if err != nil {
+		return err
+	}
+	switch sub {
+	case 0x105: // f32x4.relaxed_madd
+		ls.push(call("simd_f32x4_add", call("simd_f32x4_mul", a, b), c))
+	case 0x106: // f32x4.relaxed_nmadd
+		ls.push(call("simd_f32x4_sub", c, call("simd_f32x4_mul", a, b)))
+	case 0x107: // f64x2.relaxed_madd
+		ls.push(call("simd_f64x2_add", call("simd_f64x2_mul", a, b), c))
+	case 0x108: // f64x2.relaxed_nmadd
+		ls.push(call("simd_f64x2_sub", c, call("simd_f64x2_mul", a, b)))
+	default: // i16x8.relaxed_dot_i8x16_i7x16_s, i32x4.relaxed_dot_i8x16_i7x16_add_s
+		low := call("simd_i16x8_extmul_low_i8x16_s", a, b)
+		high := call("simd_i16x8_extmul_high_i8x16_s", a, b)
+		// The products with an even index and those with an odd one.
+		even := ls.b.NewValueAux(ssa.OpSimdConst, ssa.TypeV128, [2]uint64{0x0d0c090805040100, 0x1d1c191815141110})
+		odd := ls.b.NewValueAux(ssa.OpSimdConst, ssa.TypeV128, [2]uint64{0x0f0e0b0a07060302, 0x1f1e1b1a17161312})
+		dot := call("simd_i16x8_add", call("simd_i8x16_shuffle", low, high, even), call("simd_i8x16_shuffle", low, high, odd))
+		if sub == 0x113 {
+			dot = call("simd_i32x4_add", call("simd_i32x4_extadd_pairwise_i16x8_s", dot), c)
+		}
+		ls.push(dot)
+	}
+	return nil
 }
 
 func init() {
@@ -352,6 +417,9 @@ func (ls *lowerState) handleFDOp(r *wasm.InstrReader) error {
 	}
 
 	switch sub {
+	case 0x105, 0x106, 0x107, 0x108, 0x112, 0x113:
+		return ls.relaxedSimd(sub)
+
 	case 0x0c: // v128.const: 16 immediate bytes, little-endian lanes
 		var lo, hi uint64
 		for i := 0; i < 8; i++ {

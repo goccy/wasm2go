@@ -562,6 +562,15 @@ func (v *bodyValidator) simd(sub uint32) {
 		}
 		v.popType(ValV128, ValV128)
 		v.push(ValV128)
+	case 0x101, 0x102, 0x103, 0x104: // i32x4.relaxed_trunc_f32x4_s, …
+		v.popType(ValV128)
+		v.push(ValV128)
+	case 0x100, 0x10d, 0x10e, 0x10f, 0x110, 0x111, 0x112: // relaxed_swizzle, _min, _max, _q15mulr_s, _dot_i8x16_i7x16_s
+		v.popType(ValV128, ValV128)
+		v.push(ValV128)
+	case 0x105, 0x106, 0x107, 0x108, 0x109, 0x10a, 0x10b, 0x10c, 0x113: // relaxed_madd, _nmadd, _laneselect, _dot_i8x16_i7x16_add_s
+		v.popType(ValV128, ValV128, ValV128)
+		v.push(ValV128)
 	default:
 		v.prefixed(&simdSignatures, sub, false)
 	}
