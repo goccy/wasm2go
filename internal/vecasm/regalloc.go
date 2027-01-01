@@ -25,11 +25,10 @@ import (
 // target is what the allocation has to know of the architecture.
 type target struct {
 	regs regSet // the registers to allocate, some of each class
-	// Three that are not in regs, for the moves between two blocks: a vector
-	// register to go from slot to slot, one to break a cycle of moves, and an
-	// integer register for a constant on its way to a slot. A vector register
-	// takes integers, too.
-	via, parked, spare reg
+	// Two vector registers that are not in regs, for the moves between two blocks:
+	// one for what goes to a slot without being in a register, and one to break a
+	// cycle of moves. They take integers, too.
+	via, parked reg
 }
 
 // far is the distance of a use past a call, which clobbers all registers, or
@@ -288,7 +287,7 @@ func (a *allocator) liveness() {
 		}
 	}
 	for _, l := range liveIn[0] {
-		if !l.v.remade {
+		if l.v.remake == nil {
 			a.err = fmt.Errorf("vecasm: %v is used where it may have no value yet", l.v)
 		}
 	}
@@ -548,7 +547,7 @@ func (a *allocator) reg(v *value, mask regSet) reg {
 	switch have := a.in[v.id]; {
 	case have != 0:
 		a.emit(step{op: stepMove, v: v, d: r, s: have.first()})
-	case v.remade:
+	case v.remake != nil:
 		a.emit(step{op: stepRemake, v: v, d: r, s: noReg})
 	default:
 		a.loads[v.id] = append(a.loads[v.id], a.cur)
@@ -724,7 +723,7 @@ func (a *allocator) edge(p, b *block, k int) {
 		readers[w.src]++
 	}
 	load := func(v *value, d reg) {
-		if v.remade {
+		if v.remake != nil {
 			a.emit(step{op: stepRemake, v: v, d: d, s: noReg})
 		} else {
 			a.loads[v.id] = append(a.loads[v.id], p)
@@ -768,9 +767,6 @@ func (a *allocator) edge(p, b *block, k int) {
 			default:
 				if s == noReg {
 					s = a.t.via
-					if w.src.remade && w.src.class() == intRegs {
-						s = a.t.spare
-					}
 					load(w.src, s)
 				}
 				a.emit(step{op: stepCopy, v: w.to, d: noReg, s: s})

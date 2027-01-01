@@ -4,9 +4,10 @@
 // v128 is a value like any other, and stays in a vector register for as long as
 // there is one.
 //
-// So far it has the machine form of a function, whose instructions are those of
-// the architecture but work on values (machine.go), and the allocation of
-// registers and stack slots to these values (regalloc.go).
+// The operations of a function become its machine form, whose instructions are
+// those of the architecture but work on values (select.go and, for each
+// architecture, what is named after it). The values get registers and stack slots
+// (regalloc.go), with which the instructions are written (write.go).
 package vecasm
 
 import (
@@ -51,9 +52,11 @@ type value struct {
 	// for a value that is made where it is used.
 	def *inst
 	phi *phi
-	// remade is set for a constant or a parameter, which is made again in any
-	// register where it is used. It has no definition and is never stored.
-	remade bool
+	// remake writes what makes a constant or a parameter in a register, which for
+	// the argument of a phi may be a vector register for an integer, too. Such a
+	// value is made again where it is used: it has no definition and is never
+	// stored.
+	remake func(w *writer, d reg)
 }
 
 // class is the set of the registers that can hold v.
@@ -80,6 +83,9 @@ func (v *value) String() string {
 type inst struct {
 	dst  *value // nil if it defines nothing
 	args []*value
+	// write writes the instruction with the registers of the result, of the
+	// arguments and of temps.
+	write func(w *writer, d reg, args []reg)
 
 	// tied: the result takes the register of the first argument, in which any other
 	// argument with the same value may be, too. If that has to be a certain
@@ -198,6 +204,10 @@ func (l *loop) has(b *block) bool {
 type function struct {
 	blocks []*block // the first one is the entry, which has no predecessor
 	values []*value
+
+	args    int      // the size of its arguments and result
+	outArgs int      // the largest one of those of the calls
+	helpers []string // those that it calls
 }
 
 func (f *function) newValue(kind ssa.Type) *value {
@@ -219,7 +229,7 @@ func (f *function) verify() error {
 			return fmt.Errorf("vecasm: %v is in the place of value %d", v, i)
 		case v.kind != ssa.TypeI32 && v.kind != ssa.TypeI64 && v.kind != ssa.TypeF32 && v.kind != ssa.TypeF64 && v.kind != ssa.TypeV128:
 			return fmt.Errorf("vecasm: no register holds %v", v)
-		case v.def != nil && v.phi != nil, v.remade && (v.def != nil || v.phi != nil):
+		case v.def != nil && v.phi != nil, v.remake != nil && (v.def != nil || v.phi != nil):
 			return fmt.Errorf("vecasm: %v has several definitions", v)
 		}
 	}
@@ -227,7 +237,7 @@ func (f *function) verify() error {
 		return v != nil && v.id >= 0 && int(v.id) < len(f.values) && f.values[v.id] == v
 	}
 	use := func(b *block, v *value) error {
-		if !known(v) || v.def == nil && v.phi == nil && !v.remade {
+		if !known(v) || v.def == nil && v.phi == nil && v.remake == nil {
 			return wrong(b, "%v is used and has no definition", v)
 		}
 		return nil

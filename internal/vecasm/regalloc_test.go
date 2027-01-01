@@ -12,7 +12,7 @@ import (
 
 // testTarget has n integer registers and m vector registers.
 func testTarget(n, m int) *target {
-	return &target{regs: (1<<n - 1) | (1<<m-1)<<vec0, via: 62, parked: 63, spare: 31}
+	return &target{regs: (1<<n - 1) | (1<<m-1)<<vec0, via: 62, parked: 63}
 }
 
 // graph makes blocks with the given successors and the last instructions that
@@ -50,6 +50,9 @@ func (f *function) join(b *block, kind ssa.Type, args ...*value) *value {
 	b.phis = append(b.phis, p)
 	return p.dst
 }
+
+// remade stands for what makes a constant, which the tests do not write.
+func remade(*writer, reg) {}
 
 var kinds = []ssa.Type{ssa.TypeI32, ssa.TypeI64, ssa.TypeF32, ssa.TypeF64, ssa.TypeV128}
 
@@ -97,7 +100,7 @@ func randomFunction(r *rand.Rand, t *target) *function {
 	var constants []*value
 	for range r.IntN(4) {
 		v := f.newValue(kinds[r.IntN(len(kinds))])
-		v.remade = true
+		v.remake = remade
 		constants = append(constants, v)
 	}
 	defined := map[*block][]*value{} // by block: also those of its dominators
@@ -335,7 +338,7 @@ func (m *machine) inst(s step) error {
 }
 
 func (m *machine) step(s step) (err error) {
-	moves := m.t.regs | 1<<m.t.via | 1<<m.t.parked | 1<<m.t.spare
+	moves := m.t.regs | 1<<m.t.via | 1<<m.t.parked
 	for _, r := range []reg{s.d, s.s} {
 		if s.op != stepInst && r != noReg && !moves.has(r) {
 			return fmt.Errorf("register %d is not to be used", r)
@@ -347,14 +350,14 @@ func (m *machine) step(s step) (err error) {
 	case stepMove:
 		m.regs[s.d] = m.regs[s.s]
 	case stepLoad:
-		if s.v.remade {
+		if s.v.remake != nil {
 			return fmt.Errorf("%v has no slot", s.v)
 		}
 		m.regs[s.d], err = m.load(s.v)
 	case stepStore, stepCopy:
 		return m.store(s.v, m.regs[s.s])
 	case stepRemake:
-		if !s.v.class().has(s.d) {
+		if !s.v.class().has(s.d) && s.d != m.t.via {
 			return fmt.Errorf("%v is made in register %d", s.v, s.d)
 		}
 		m.regs[s.d] = m.value[s.v.id]
@@ -369,7 +372,7 @@ func (m *machine) walk(r *rand.Rand, n int) error {
 		m.regs[i] = m.fresh()
 	}
 	for i, v := range m.f.values {
-		if m.value[i] = 0; v.remade {
+		if m.value[i] = 0; v.remake != nil {
 			m.value[i] = m.fresh()
 		}
 	}
@@ -448,7 +451,7 @@ func TestAllocateLoop(t *testing.T) {
 	f := graph([]int{1}, []int{2, 3}, []int{1}, nil)
 	before, header, body, after := f.blocks[0], f.blocks[1], f.blocks[2], f.blocks[3]
 	constant := f.newValue(ssa.TypeI32)
-	constant.remade = true
+	constant.remake = remade
 	later := f.define(before, ssa.TypeI32, &inst{})
 	kept := f.define(before, ssa.TypeI32, &inst{})
 	first := f.define(before, ssa.TypeI32, &inst{call: true})
@@ -1182,15 +1185,15 @@ func TestAllocateRefuses(t *testing.T) {
 		"argument without a number": {
 			func() *function {
 				f := graph(nil)
-				f.blocks[0].term.args = []*value{{id: -1, kind: i32, remade: true}}
+				f.blocks[0].term.args = []*value{{id: -1, kind: i32, remake: remade}}
 				return f
 			}, "v-1:i32 is used and has no definition",
 		},
 		"argument of another function": {
 			func() *function {
 				f := graph(nil)
-				f.newValue(i32).remade = true
-				f.blocks[0].term.args = []*value{{kind: i32, remade: true}}
+				f.newValue(i32).remake = remade
+				f.blocks[0].term.args = []*value{{kind: i32, remake: remade}}
 				return f
 			}, "v0:i32 is used and has no definition",
 		},
@@ -1204,14 +1207,14 @@ func TestAllocateRefuses(t *testing.T) {
 		"constant that an instruction defines": {
 			func() *function {
 				f := graph(nil)
-				f.define(f.blocks[0], i32, &inst{}).remade = true
+				f.define(f.blocks[0], i32, &inst{}).remake = remade
 				return f
 			}, "has several definitions",
 		},
 		"constant that is a phi": {
 			func() *function {
 				f := graph(nil)
-				f.join(f.blocks[0], i32).remade = true
+				f.join(f.blocks[0], i32).remake = remade
 				return f
 			}, "has several definitions",
 		},

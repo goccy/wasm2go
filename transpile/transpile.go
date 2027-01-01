@@ -151,6 +151,7 @@ func translate(mainBuf *bytes.Buffer, m *Module, opts Options) (res Result, err 
 		AsmOverrides:   ovr,
 		FuseLoopUnroll: opts.FuseLoopUnroll,
 		GoBodies:       res.GoBodies,
+		VectorAsm:      res.VectorAsm,
 	})
 	if err != nil {
 		return res, fmt.Errorf("gcasm backend: %w", err)

@@ -19,6 +19,7 @@ import (
 
 	"github.com/goccy/wasm2go/internal/asmhost"
 	"github.com/goccy/wasm2go/internal/simdfuse"
+	"github.com/goccy/wasm2go/internal/vecasm"
 	"github.com/goccy/wasm2go/internal/wasm"
 )
 
@@ -780,7 +781,8 @@ func buildPkg(
 	declMirror := func(mirror, ref string) {
 		decls = append(decls, declPart{key: mirror, text: fmt.Sprintf("// %s mirrors %s for the feature-dispatch stubs\n// (asm reads package-local data only).\nvar %s = %s\n\n", mirror, ref, mirror, ref)})
 	}
-	mirrorVars := map[string]bool{} // feature mirrors already declared in this package
+	mirrorVars := map[string]bool{}  // feature mirrors already declared in this package
+	fieldConsts := map[string]bool{} // and the offsets of fields of the Module
 
 	// helperForward returns the local Go wrapper through which this
 	// package's asm calls sym, a Go helper of another package, declaring
@@ -961,6 +963,37 @@ func buildPkg(
 				return nil, nil, err
 			}
 			idx := uint32(idx64)
+			if body := cfg.VectorAsm[idx]; body != nil && arch.name == "arm64" && ov == nil {
+				text, fields, err := body.Text(name, func(c vecasm.Callee) (string, error) {
+					owner := fnOwner[c.Name]
+					if c.Helper {
+						if owner = importPath; rel != "" {
+							owner += "/base"
+						}
+					}
+					_, _, _, operand, ok := calleeSig(owner + "." + c.Name)
+					if !ok {
+						return "", fmt.Errorf("%s: no way to call %s", name, c.Name)
+					}
+					return operand, nil
+				})
+				if err != nil {
+					return nil, nil, err
+				}
+				asmB.WriteString(text + "\n")
+				stats.Transformed++
+				textNames[name] = true
+				_, _, hasRes, res = fnKinds(idx)
+				declFunc(name, declSig(rel, name, mod.FuncTypeOf(idx).Params, hasRes, res, synth))
+				for _, field := range fields {
+					key := vecasm.FieldConst(field)
+					if !fieldConsts[key] {
+						fieldConsts[key] = true
+						decls = append(decls, declPart{key: key, text: fmt.Sprintf("const %s = unsafe.Offsetof((%s)(nil).%s)\n", key, moduleTypeName(rel), field)})
+					}
+				}
+				continue
+			}
 			if isFallbackSig(idx) {
 				useGoBody()
 				continue
@@ -1489,6 +1522,9 @@ func buildPkg(
 	// repeats by macros, which the header then defines with the others.
 	text := compactAsm(asmB.String(), macros)
 	head := "//go:build " + constraint + "\n\n#include \"textflag.h\"\n#include \"funcdata.h\"\n"
+	if len(fieldConsts) > 0 {
+		head += "#include \"go_asm.h\"\n"
+	}
 	asmName := prefix + arch.name + ".s"
 	files := map[string][]byte{asmName: []byte(head)}
 	// A package without a body of its own has the head alone, and no

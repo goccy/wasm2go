@@ -78,6 +78,13 @@ Tools that work on Go source then see only declarations:
 A function the rewrite cannot carry keeps its Go body, one function at
 a time. `-pure` emits Go bodies only, for every target.
 
+Go has no vector type, so the compiler's output for a function that uses
+SIMD moves each vector between integer and vector registers. On `arm64`
+wasm2go writes the assembly of such a function itself, with the vectors in
+vector registers. Functions with several results, references, exceptions,
+atomic operations, or calls of imported functions or through a table do
+not have that yet.
+
 The assembly runs on every CPU of its architecture. What only some have
 is tested at run time: a function that uses SIMD holds a body per level
 (on `amd64`: AVX2, AVX, neither), and its entry jumps to the one the CPU

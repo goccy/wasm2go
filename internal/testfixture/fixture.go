@@ -189,14 +189,8 @@ func ExpandAsmMacros(src string) (string, map[string]string) {
 		}
 	}
 	var b strings.Builder
-	for i, ln := range lines {
-		if i > 0 {
-			b.WriteByte('\n')
-		}
-		code, comment := ln, ""
-		if c := strings.Index(ln, "//"); c >= 0 {
-			code, comment = ln[:c], ln[c:]
-		}
+	var expand func(code string)
+	expand = func(code string) {
 		rs := []rune(code)
 		for j := 0; j < len(rs); {
 			if !IsAsmIdentRune(rs[j], 0) {
@@ -210,14 +204,22 @@ func ExpandAsmMacros(src string) (string, map[string]string) {
 			}
 			tok := string(rs[j:k])
 			if body, ok := macros[tok]; ok {
-				// The body takes the token's place in the input, so a
-				// macro its text names is expanded in turn.
-				rs = append(rs[:j:j], append([]rune(body), rs[k:]...)...)
-				continue
+				expand(body)
+			} else {
+				b.WriteString(tok)
 			}
-			b.WriteString(tok)
 			j = k
 		}
+	}
+	for i, ln := range lines {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		code, comment := ln, ""
+		if c := strings.Index(ln, "//"); c >= 0 {
+			code, comment = ln[:c], ln[c:]
+		}
+		expand(code)
 		b.WriteString(comment)
 	}
 	return b.String(), macros
