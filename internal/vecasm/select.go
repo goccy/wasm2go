@@ -83,7 +83,10 @@ type selector struct {
 
 	values []*value // by ValueID
 	uses   []int    // by ValueID
-	needed []bool   // by ValueID: whether an instruction has the value as an argument
+	// needed has by ValueID how many of the lowest bytes of the value the
+	// instructions read that have it as an argument, or whole for all of a value of
+	// any size. It is 0 for what nothing needs, which a load never is.
+	needed []int
 	consts map[constant]*value
 
 	params  []*value
@@ -104,10 +107,10 @@ type selector struct {
 
 	block *block
 	insts []*inst // of the block, last first
-	// made has the bases for these, and bases those that still can be used, by the
-	// address of the program that they are for.
-	made  []*base
-	bases map[*value][]*base
+	// made has the instructions that several of these share, and shared those that
+	// still can be used.
+	made   []*shared
+	shared map[part]*shared
 
 	// products has the sum that a dot product is a term of. summed has the
 	// additions that were looked at as a part of one, which is not done again for
@@ -158,8 +161,13 @@ func kindOf(t ssa.Type) ssa.Type {
 	return t
 }
 
+const whole = 16
+
 // use returns the value for v, which an instruction gets as an argument.
-func (s *selector) use(v *ssa.Value) *value {
+func (s *selector) use(v *ssa.Value) *value { return s.useLow(v, whole) }
+
+// useLow does the same for an instruction that reads the lowest n bytes alone.
+func (s *selector) useLow(v *ssa.Value, n int) *value {
 	v = resolve(v)
 	if c, ok := constantOf(v); ok {
 		return s.constant(c)
@@ -167,7 +175,7 @@ func (s *selector) use(v *ssa.Value) *value {
 	if v.Op == ssa.OpParam {
 		return s.params[v.AuxInt]
 	}
-	s.needed[v.ID] = true
+	s.needed[v.ID] = max(s.needed[v.ID], n)
 	return s.result(v)
 }
 
@@ -198,7 +206,7 @@ func (s *selector) only(v *ssa.Value) bool {
 // add puts an instruction before those that are there.
 func (s *selector) add(in *inst) {
 	if in.call {
-		clear(s.bases)
+		clear(s.shared)
 	}
 	if in.dst != nil {
 		in.dst.def = in
@@ -206,19 +214,40 @@ func (s *selector) add(in *inst) {
 	s.insts = append(s.insts, in)
 }
 
-// base is the address of what is off bytes from an address of the program, which
-// several instructions of a block use.
-type base struct {
+// part is a step of the work of an instruction of the program: the address of what
+// is off bytes from the address x, or what the instruction op makes of x and y.
+type part struct {
+	x, y *value
+	off  uint64
+	op   x64Op
+}
+
+// shared is an instruction that does a part of the work of several others of a
+// block.
+type shared struct {
 	*inst
-	of    *value
-	off   uint64
-	first int // the place among the instructions of the block of the first use
+	first int // the place among the instructions of the block of the first of them
+}
+
+// share returns the result of the instruction for p, for the one that is selected
+// next. If there is none yet that it could have from others, add returns it. What
+// p has is asked for each time, as that may be shared itself.
+func (s *selector) share(p part, add func() *inst) *value {
+	in := s.shared[p]
+	if in == nil {
+		in = &shared{inst: add()}
+		in.dst.def = in.inst
+		s.shared[p] = in
+		s.made = append(s.made, in)
+	}
+	in.first = len(s.insts)
+	return in.dst
 }
 
 // ordered returns the instructions of the block from the first to the last one,
-// with what makes each base before its first use.
+// with each shared one before those that it is for.
 func (s *selector) ordered() []*inst {
-	slices.SortStableFunc(s.made, func(x, y *base) int { return y.first - x.first })
+	slices.SortStableFunc(s.made, func(x, y *shared) int { return y.first - x.first })
 	out := make([]*inst, 0, len(s.insts)+len(s.made))
 	for i, in := range slices.Backward(s.insts) {
 		for len(s.made) > 0 && s.made[0].first == i {
@@ -352,11 +381,11 @@ func (s *selector) call(c Callee, sig ssa.FuncSig, v *ssa.Value) {
 	switch {
 	case len(sig.Results) > 1:
 		for _, r := range v.Block.Values {
-			if r.Op == ssa.OpSelect && r.Args[0] == v && s.needed[r.ID] {
+			if r.Op == ssa.OpSelect && r.Args[0] == v && s.needed[r.ID] != 0 {
 				result(r, r.AuxInt)
 			}
 		}
-	case s.needed[v.ID]:
+	case s.needed[v.ID] != 0:
 		result(v, 0)
 	}
 	s.add(&inst{call: true, write: func(w *writer, _ reg, _ []reg) { w.call(c) }})
@@ -420,7 +449,7 @@ func selectFunc(f *ssa.Func, env *Env, arch *architecture) (*function, error) {
 	at := frameOf(f.Sig)
 	s := &selector{
 		arch: arch, env: env, out: &function{args: at.size}, consts: map[constant]*value{}, results: f.Sig.Results, frame: at,
-		values: make([]*value, len(f.Values)), uses: make([]int, len(f.Values)), needed: make([]bool, len(f.Values)),
+		values: make([]*value, len(f.Values)), uses: make([]int, len(f.Values)), needed: make([]int, len(f.Values)),
 		places: map[uint64]*value{}, products: map[*ssa.Value]*products{}, summed: map[*ssa.Value]bool{},
 	}
 	s.lowering = arch.lowering(s)
@@ -503,10 +532,9 @@ func (s *selector) count(f *ssa.Func) {
 		v = resolve(v)
 		s.uses[v.ID]++
 		if b == nil || s.blocks[v.Block] != s.blocks[b] {
-			s.needed[v.ID] = true
+			s.needed[v.ID] = whole
 		}
 	}
-	tested := false // whether there are tests of addresses
 	for _, b := range f.Blocks {
 		for _, v := range b.Values {
 			if v.Type == ssa.TypeRef {
@@ -515,7 +543,6 @@ func (s *selector) count(f *ssa.Func) {
 			if v != resolve(v) {
 				continue // whatever uses it uses what it stands for
 			}
-			tested = tested || v.Op == ssa.OpInMemory
 			for _, x := range v.Args {
 				if v.Op == ssa.OpPhi {
 					use(x, nil)
@@ -531,11 +558,11 @@ func (s *selector) count(f *ssa.Func) {
 			use(v, b)
 		}
 	}
-	// A load may be what tests the address of another access, for which there is
-	// no test then. So it takes place even if nothing needs what it loads.
+	// A load can trap, and may be what tests the address of another access. So it
+	// takes place even if no instruction reads what it loads.
 	for _, v := range f.Values {
-		if v != nil && tested && loads[v.Op].size != 0 {
-			s.needed[v.ID] = true
+		if v != nil && loads[v.Op].size != 0 {
+			s.needed[v.ID] = whole
 		}
 	}
 }
@@ -592,7 +619,7 @@ func (s *selector) graph(f *ssa.Func, heads []*ssa.Block) {
 // selectBlock selects the instructions of b and of those that only follow it.
 func (s *selector) selectBlock(b *ssa.Block) {
 	out := s.blocks[b]
-	s.block, s.insts, s.bases, s.made = out, nil, map[*value][]*base{}, nil
+	s.block, s.insts, s.shared, s.made = out, nil, map[part]*shared{}, nil
 	all := []*ssa.Block{b}
 	for s.after[b] != nil {
 		b = s.after[b]
@@ -603,14 +630,14 @@ func (s *selector) selectBlock(b *ssa.Block) {
 		if post := s.after[b]; post != nil && b.Kind == ssa.BlockIf {
 			then, els := b.Succs[0].Block.Succs[0].Index, b.Succs[1].Block.Succs[0].Index
 			for _, v := range post.Values {
-				if v.Op == ssa.OpPhi && s.needed[v.ID] {
+				if v.Op == ssa.OpPhi && s.needed[v.ID] != 0 {
 					s.choose(v, b.Control, v.Args[then], v.Args[els])
 				}
 			}
 		}
 		for _, v := range slices.Backward(b.Values) {
 			if _, ok := constantOf(v); ok || v.Op == ssa.OpPhi || v.Op == ssa.OpParam || v != resolve(v) ||
-				!s.needed[v.ID] && !v.HasSideEffect() {
+				s.needed[v.ID] == 0 && !v.HasSideEffect() {
 				continue
 			}
 			s.operation(v)

@@ -487,6 +487,98 @@ func vectorModule() (wat string, names []string) {
 		both("v128.or", "i8x16.sub_sat_u", "i16x8.sub_sat_u")
 		both("i8x16.add", "i8x16.sub_sat_u", "i8x16.sub_sat_u")
 	})
+	patterns := shuffles()
+	// Instructions can share what is a part of the work of each.
+	for _, shapes := range [][2]string{{"i16x8", "i8x16"}, {"i32x4", "i16x8"}, {"i64x2", "i32x4"}} {
+		for _, sign := range []string{"s", "u"} {
+			name := func(op, half string) string {
+				return shapes[0] + "." + op + "_" + half + "_" + shapes[1] + "_" + sign
+			}
+			function(name("extend", "both")+" and products", "v128", func(mix func(op string, operands ...string)) {
+				for _, half := range []string{"low", "high"} {
+					widened, product := "("+name("extend", half)+" (local.get $b))", "("+name("extmul", half)+" (local.get $a) (local.get $b))"
+					mix(shapes[0]+".sub", "("+name("extmul", half)+" (local.get $a) "+fresh+")", widened)
+					mix(shapes[0]+".sub", "("+name("extend", half)+" "+fresh+")", product)
+					mix(shapes[0]+".sub", product, "("+name("extmul", half)+" (local.get $b) (local.get $a))")
+					mix(name("extend", half), "("+name("extend", half)+" "+fresh+")")
+					// Before and after a call, and in another block.
+					fmt.Fprintf(&b, "  (local.set $c %s)\n  (memory.fill (i32.const 4096) (local.get $n) (i32.const 8))\n", widened)
+					mix(shapes[0]+".add", product, "(local.get $c)")
+					fmt.Fprintf(&b, "  (if (local.get $n) (then (local.set $b (v128.xor (local.get $c) %s))))\n", product)
+				}
+				mix(shapes[0]+".sub", "("+name("extmul", "low")+" (local.get $a) "+fresh+")", "("+name("extmul", "high")+" (local.get $a) (local.get $b))")
+			})
+		}
+	}
+	// The upper lanes of these do not count if only lower ones are read.
+	for _, op := range []string{"i8x16.narrow_i16x8_s", "i8x16.narrow_i16x8_u", "i16x8.narrow_i32x4_s", "i16x8.narrow_i32x4_u"} {
+		narrow := func(x, y string) string { return "(" + op + " " + x + " " + y + ")" }
+		once := narrow(fresh, "(local.get $a)")
+		function("lanes of "+op, "i64", func(mix func(op string, operands ...string)) {
+			for lane := range 2 {
+				mix(fmt.Sprintf("i64x2.extract_lane %d", lane), once)
+			}
+			for lane := range 4 {
+				mix(fmt.Sprintf("i64.extend_i32_u (i32x4.extract_lane %d", lane), once+")")
+				mix(fmt.Sprintf("i64.extend_i32_s (i8x16.extract_lane_s %d", 5*lane), narrow("(i16x8.narrow_i32x4_s "+fresh+" (local.get $a))", "(local.get $a)")+")")
+			}
+			fmt.Fprintf(&b, "  (local.set $c %s)\n", once)
+			mix("i64.add", "(i64x2.extract_lane 0 (local.get $c))", "(i64.extend_i32_u (i32x4.extract_lane 1 (local.get $c)))")
+			fmt.Fprintf(&b, "  (local.set $c %s)\n", once)
+			mix("i64.add", "(i64x2.extract_lane 0 (local.get $c))", "(i64x2.extract_lane 1 (v128.not (local.get $c)))")
+			fmt.Fprintf(&b, "  (local.set $c %s)\n  (if (local.get $n) (then (local.set $n (i32x4.extract_lane 3 (local.get $c)))))\n", once)
+			mix("i64.add", "(i64x2.extract_lane 0 (local.get $c))", "(i64.extend_i32_u (local.get $n))")
+		})
+		function("shuffled lanes of "+op, "v128", func(mix func(op string, operands ...string)) {
+			for _, kind := range slices.Sorted(maps.Keys(patterns)) {
+				for _, p := range patterns[kind] {
+					mix("i8x16.shuffle "+strings.Trim(fmt.Sprint(p), "[]"), once, narrow("(local.get $a)", "(local.get $b)"))
+				}
+			}
+		})
+	}
+	// What counts of one is what counts of the lanes that the next one reads of it.
+	function("lanes of lanes", "i64", func(mix func(op string, operands ...string)) {
+		ops := []string{"i8x16.narrow_i16x8_s", "i16x8.narrow_i32x4_s"}
+		for depth := 2; depth <= 4; depth++ {
+			for order := range 1 << (2 * depth) { // for each of them which operation it is, and which operand the one before
+				x := fresh
+				for i := range depth {
+					x = []string{"(" + ops[order>>i&1] + " " + x + " (local.get $b))", "(" + ops[order>>i&1] + " (local.get $b) " + x + ")"}[order>>(depth+i)&1]
+				}
+				mix("i64.extend_i32_u (i8x16.extract_lane_u 0", x+")")
+				if depth < 4 {
+					mix("i64.extend_i32_u (i8x16.extract_lane_u 5", x+")")
+					mix("i64.extend_i32_u (i8x16.extract_lane_u 11", x+")")
+				}
+			}
+		}
+	})
+	// Another instruction can multiply lanes that are known to have a small value.
+	function("products of small lanes", "v128", func(mix func(op string, operands ...string)) {
+		factors := []string{
+			"(i32x4.extend_low_i16x8_s " + fresh + ")", "(i32x4.extend_high_i16x8_u " + fresh + ")",
+			"(i32x4.extend_high_i16x8_u (i16x8.extend_low_i8x16_u " + fresh + "))", "(i32x4.extend_low_i16x8_s (i16x8.extend_high_i8x16_s " + fresh + "))",
+			"(i32x4.extend_low_i16x8_u (i16x8.extend_low_i8x16_s " + fresh + "))", "(i32x4.extend_low_i16x8_u (i16x8.shr_u " + fresh + " (i32.const 1)))",
+			"(v128.and " + fresh + " (v128.const i32x4 32767 1 0 32767))", "(v128.and (v128.const i32x4 32767 1 32768 0) " + fresh + ")",
+			"(v128.and " + fresh + " (v128.const i32x4 3 -1 3 3))", "(v128.const i32x4 -32768 32767 0 -1)", "(v128.const i32x4 0 1 2 -32769)",
+			"(i32x4.shr_u " + fresh + " (i32.const 17))", "(i32x4.shr_u " + fresh + " (i32.const 16))", "(i32x4.shr_u " + fresh + " (i32.const 64))",
+			"(i32x4.shr_u " + fresh + " (i32.const 49))", "(i16x8.shr_u " + fresh + " (i32.const 15))",
+			"(v128.load16x4_s (local.get $x))", "(v128.load16x4_u (local.get $y))",
+			"(i32x4.extend_low_i16x8_u (v128.load8x8_s (local.get $x)))", "(i32x4.extend_low_i16x8_u (v128.load8x8_u (local.get $y)))",
+			"(i32x4.splat (i32.load8_s (local.get $x)))", "(i32x4.splat (i32.load8_u (local.get $y)))",
+			"(i32x4.splat (i32.load16_s (local.get $y)))", "(i32x4.splat (i32.load16_u (local.get $x)))",
+			"(i32x4.splat (i32.extend8_s (local.get $n)))", "(i32x4.splat (i32.extend16_s (local.get $n)))", "(i32x4.splat (local.get $n))",
+			"(i32x4.splat (i16x8.extract_lane_s 3 " + fresh + "))", "(i32x4.splat (i16x8.extract_lane_u 3 " + fresh + "))",
+			"(i32x4.splat (i8x16.extract_lane_s 3 " + fresh + "))", "(i32x4.splat (i8x16.extract_lane_u 3 " + fresh + "))",
+			"(i32x4.splat (i32.const 32767))", "(i32x4.splat (i32.const 32768))", "(i32x4.splat (i32.const -32768))",
+		}
+		for i, x := range factors {
+			for _, y := range factors[i:] {
+				mix("i32x4.mul", x, y)
+			}
+		}
+	})
 	function("constants", "v128", func(mix func(op string, operands ...string)) {
 		c := func(lo, hi uint64) {
 			mix("v128.xor", "(local.get $a)", fmt.Sprintf("(v128.const i64x2 %#x %#x)", lo, hi))
@@ -520,7 +612,6 @@ func vectorModule() (wat string, names []string) {
 			mix("f64x2.add", "(local.get $a)", "(f64x2.splat (f64.add (f64x2.extract_lane 1 (local.get $a)) (f64.const "+text+")))")
 		}
 	})
-	patterns := shuffles()
 	for _, kind := range slices.Sorted(maps.Keys(patterns)) {
 		function("shuffle "+kind, "v128", func(mix func(op string, operands ...string)) {
 			for _, p := range patterns[kind] {
@@ -572,6 +663,28 @@ func memoryModule(address string) (wat string, n int) {
 		fmt.Fprintf(&b, "    (%s))\n", strings.Replace(store, "X", "offset=16777216 (ADDR.const 48)", 1))
 		n++
 	}
+	// The lowest lanes, of a vector that has nothing but zeros there, and of one that
+	// is narrowed for them.
+	fmt.Fprintf(&b, "  (func (export \"f%d\") (param ADDR ADDR) (v128.store (ADDR.const 64) (v128.not (v128.const i64x2 1 2)))\n", n)
+	for i, size := range []string{"8", "16", "32", "64"} {
+		for j, what := range []string{"(v128.const i64x2 0 5)", "(i8x16.narrow_i16x8_u (i16x8.narrow_i32x4_s (v128.load offset=5 (local.get 0)) (v128.load (local.get 0))) (v128.load (local.get 0)))"} {
+			fmt.Fprintf(&b, "    (v128.store%s_lane offset=%d 0 (local.get 1) %s)\n", size, 64*i+32*j, what)
+			fmt.Fprintf(&b, "    (v128.store%s_lane offset=%d 0 (ADDR.const 48) %s)\n", size, 16777216+64*i+32*j, what)
+		}
+	}
+	b.WriteString("  )\n")
+	n++
+	// What nothing reads the lanes of is loaded all the same, as that can trap.
+	b.WriteString("  (global $lane (mut i64) (i64.const 7))\n")
+	for _, unread := range []string{
+		"(i32x4.splat (i32.load (local.get 0)))", "(i64x2.splat (i64.load offset=16777216 (local.get 0)))", "(f32x4.splat (f32.load offset=3 (local.get 0)))",
+		"(i16x8.replace_lane 3 (i64x2.splat (global.get $lane)) (i32.load8_u (local.get 0)))", "(v128.load8x8_s (local.get 0))",
+	} {
+		for _, op := range []string{"i8x16.narrow_i16x8_s", "i8x16.shuffle 9 8 7 6 5 4 3 2 1 0 1 2 3 4 5 6"} {
+			fmt.Fprintf(&b, "  (func (export \"f%d\") (param ADDR ADDR) (global.set $lane (i64x2.extract_lane 0 (%s (i64x2.splat (global.get $lane)) %s))))\n", n, op, unread)
+			n++
+		}
+	}
 	// Places near each other, before and after a call, and constant ones.
 	b.WriteString(`  (func $touch (param $depth i32) (v128.store offset=80 (ADDR.const 0) (v128.const i64x2 5 6)) (if (local.get $depth) (then (call $touch (i32.sub (local.get $depth) (i32.const 1))))))` + "\n")
 	fmt.Fprintf(&b, `  (func (export "f%d") (param $from ADDR) (param $to ADDR) (local $v v128)
@@ -604,7 +717,7 @@ func memoryModule(address string) (wat string, n int) {
 		add(load, "", "", store, "")
 	}
 	for _, size := range []int{8, 16, 32, 64} {
-		for _, lane := range []int{1, 128/size - 2} {
+		for _, lane := range slices.Compact([]int{0, 1, 128/size - 1}) {
 			i := strconv.Itoa(lane)
 			add(fmt.Sprintf("v128.load%d_lane", size), i, "(v128.load (ADDR.const 64))", "v128.store", "")
 			add("v128.load", "", "", fmt.Sprintf("v128.store%d_lane", size), i)

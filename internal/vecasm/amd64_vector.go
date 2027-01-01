@@ -51,9 +51,6 @@ var (
 	x64VectorUnary = union(x64Integers([]lane{0, 1, 2}, map[string]string{"abs": "VPABS"}), x64Packed(map[string]x64Op{
 		"sqrt": {name: "VSQRT"}, "nearest": {"VROUND", "$8"}, "floor": {"VROUND", "$9"}, "ceil": {"VROUND", "$10"}, "trunc": {"VROUND", "$11"},
 	}), map[any]x64Op{
-		"simd_i16x8_extend_low_i8x16_s": {name: "VPMOVSXBW"}, "simd_i16x8_extend_low_i8x16_u": {name: "VPMOVZXBW"},
-		"simd_i32x4_extend_low_i16x8_s": {name: "VPMOVSXWD"}, "simd_i32x4_extend_low_i16x8_u": {name: "VPMOVZXWD"},
-		"simd_i64x2_extend_low_i32x4_s": {name: "VPMOVSXDQ"}, "simd_i64x2_extend_low_i32x4_u": {name: "VPMOVZXDQ"},
 		"simd_f32x4_convert_i32x4_s": {name: "VCVTDQ2PS"}, "simd_f64x2_convert_low_i32x4_s": {name: "VCVTDQ2PD"},
 		"simd_f64x2_promote_low_f32x4": {name: "VCVTPS2PD"}, "simd_f32x4_demote_f64x2_zero": {name: "VCVTPD2PSX"},
 		"simd_i8x16_bitmask": {name: "VPMOVMSKB"}, "simd_i32x4_bitmask": {name: "VMOVMSKPS"}, "simd_i64x2_bitmask": {name: "VMOVMSKPD"},
@@ -62,15 +59,18 @@ var (
 	// x64Zero has that of one whose other argument is zero. It comes first.
 	x64Zero = x64Integers([]lane{0, 1, 2, 3}, map[string]string{"neg": "VPSUB"})
 
-	// x64High has those of one that widens the upper lanes, as the upper halves of
-	// twice as large ones, which a shift brings down.
-	x64High = map[any][]x64Op{
-		"simd_i16x8_extend_high_i8x16_s": {{name: "VPUNPCKHBW"}, {"VPSRAW", "$8"}},
-		"simd_i32x4_extend_high_i16x8_s": {{name: "VPUNPCKHWD"}, {"VPSRAD", "$16"}},
-	}
-	// x64HighUnsigned has that of one that puts zeros there.
-	x64HighUnsigned = map[any]string{
-		"simd_i16x8_extend_high_i8x16_u": "VPUNPCKHBW", "simd_i32x4_extend_high_i16x8_u": "VPUNPCKHWD", "simd_i64x2_extend_high_i32x4_u": "VPUNPCKHDQ",
+	// x64Extensions has those of one that widens lanes. Two of the upper ones are
+	// first the upper halves of lanes of twice the size, which a shift brings down.
+	x64Extensions = map[any]x64Extension{
+		"simd_i16x8_extend_low_i8x16_s": {op: x64Op{name: "VPMOVSXBW"}}, "simd_i16x8_extend_low_i8x16_u": {op: x64Op{name: "VPMOVZXBW"}},
+		"simd_i32x4_extend_low_i16x8_s": {op: x64Op{name: "VPMOVSXWD"}}, "simd_i32x4_extend_low_i16x8_u": {op: x64Op{name: "VPMOVZXWD"}},
+		"simd_i64x2_extend_low_i32x4_s": {op: x64Op{name: "VPMOVSXDQ"}}, "simd_i64x2_extend_low_i32x4_u": {op: x64Op{name: "VPMOVZXDQ"}},
+		"simd_i16x8_extend_high_i8x16_s": {op: x64Op{name: "VPUNPCKHBW"}, twice: true, then: x64Op{"VPSRAW", "$8"}},
+		"simd_i32x4_extend_high_i16x8_s": {op: x64Op{name: "VPUNPCKHWD"}, twice: true, then: x64Op{"VPSRAD", "$16"}},
+		"simd_i64x2_extend_high_i32x4_s": {op: x64Op{"VPSHUFD", "$0xee"}, then: x64Op{name: "VPMOVSXDQ"}},
+		"simd_i16x8_extend_high_i8x16_u": {op: x64Op{name: "VPUNPCKHBW"}, zero: true},
+		"simd_i32x4_extend_high_i16x8_u": {op: x64Op{name: "VPUNPCKHWD"}, zero: true},
+		"simd_i64x2_extend_high_i32x4_u": {op: x64Op{name: "VPUNPCKHDQ"}, zero: true},
 	}
 
 	// x64Inverted has the comparison whose contrary an operation is.
@@ -102,17 +102,65 @@ var (
 		"simd_i32x4_extmul_low_i16x8_s": {"VPMULLW", "VPMULHW", "VPUNPCKLWD"}, "simd_i32x4_extmul_high_i16x8_s": {"VPMULLW", "VPMULHW", "VPUNPCKHWD"},
 		"simd_i32x4_extmul_low_i16x8_u": {"VPMULLW", "VPMULHUW", "VPUNPCKLWD"}, "simd_i32x4_extmul_high_i16x8_u": {"VPMULLW", "VPMULHUW", "VPUNPCKHWD"},
 	}
-	// x64Widened has that of one whose arguments are widened first, and the one
-	// that does so.
+	// x64Widened has that of one whose arguments are widened first, and how they are.
+	// For lanes of 32 bits it reads nothing of the upper halves of the larger ones.
 	x64Widened = map[any]struct {
-		widen x64Op
+		widen x64Extension
 		mul   string
 	}{
-		"simd_i16x8_extmul_low_i8x16_s": {x64Op{name: "VPMOVSXBW"}, "VPMULLW"}, "simd_i16x8_extmul_low_i8x16_u": {x64Op{name: "VPMOVZXBW"}, "VPMULLW"},
-		"simd_i64x2_extmul_low_i32x4_s": {x64Op{"VPSHUFD", "$0x50"}, "VPMULDQ"}, "simd_i64x2_extmul_low_i32x4_u": {x64Op{"VPSHUFD", "$0x50"}, "VPMULUDQ"},
-		"simd_i64x2_extmul_high_i32x4_s": {x64Op{"VPSHUFD", "$0xfa"}, "VPMULDQ"}, "simd_i64x2_extmul_high_i32x4_u": {x64Op{"VPSHUFD", "$0xfa"}, "VPMULUDQ"},
+		"simd_i16x8_extmul_low_i8x16_s":  {x64Extensions["simd_i16x8_extend_low_i8x16_s"], "VPMULLW"},
+		"simd_i16x8_extmul_low_i8x16_u":  {x64Extensions["simd_i16x8_extend_low_i8x16_u"], "VPMULLW"},
+		"simd_i16x8_extmul_high_i8x16_s": {x64Extensions["simd_i16x8_extend_high_i8x16_s"], "VPMULLW"},
+		"simd_i16x8_extmul_high_i8x16_u": {x64Extensions["simd_i16x8_extend_high_i8x16_u"], "VPMULLW"},
+		"simd_i64x2_extmul_low_i32x4_s":  {x64Extension{op: x64Op{"VPSHUFD", "$0x50"}}, "VPMULDQ"},
+		"simd_i64x2_extmul_low_i32x4_u":  {x64Extension{op: x64Op{"VPSHUFD", "$0x50"}}, "VPMULUDQ"},
+		"simd_i64x2_extmul_high_i32x4_s": {x64Extension{op: x64Op{"VPSHUFD", "$0xfa"}}, "VPMULDQ"},
+		"simd_i64x2_extmul_high_i32x4_u": {x64Extension{op: x64Op{"VPSHUFD", "$0xfa"}}, "VPMULUDQ"},
 	}
 )
+
+// x64Extension has the instruction that widens lanes of an argument, and one for
+// its result, if that is not all. Besides the argument the first one has that
+// again if twice is set, or a vector of zeros if zero is.
+type x64Extension struct {
+	op, then    x64Op
+	twice, zero bool
+}
+
+// step returns what the instruction op makes of x, and of y if that is not nil,
+// for a part of an operation. Others of the block have it from the same one.
+func (s x64) step(op x64Op, x, y *value) *value {
+	return s.share(part{x: x, y: y, op: op}, func() *inst {
+		in := &inst{dst: s.out.newValue(ssa.TypeV128), args: []*value{x}, write: func(w *writer, d reg, a []reg) { op.write(w, a[0], d) }}
+		if y != nil {
+			in.args = append(in.args, y)
+			in.write = func(w *writer, d reg, a []reg) { op.write(w, a[1], a[0], d) }
+		}
+		return in
+	})
+}
+
+// combine selects the instruction op for v, which has the results x and y of steps.
+func (s x64) combine(v *ssa.Value, op string, x, y *value) {
+	s.add(&inst{dst: s.result(v), args: []*value{x, y}, write: func(w *writer, d reg, a []reg) { w.on(op, a[1], a[0], d) }})
+}
+
+// widened returns x with its lanes widened by e.
+func (s x64) widened(x *ssa.Value, e x64Extension) *value {
+	from := s.use(x)
+	var other *value
+	switch {
+	case e.twice:
+		other = from
+	case e.zero:
+		other = s.zeroVector()
+	}
+	wide := s.step(e.op, from, other)
+	if e.then.name != "" {
+		wide = s.step(e.then, wide, nil)
+	}
+	return wide
+}
 
 // x64Floats is a float, or lanes of them.
 type x64Floats struct{ double bool }
@@ -196,6 +244,9 @@ func (s x64) vector(v *ssa.Value) {
 		}
 	}
 	if op, ok := x64VectorBinary[v.Aux]; ok {
+		if v.Aux == "simd_i32x4_mul" && hasShortFactors(v) {
+			op = x64VectorBinary[dotProduct]
+		}
 		s.three(v, op, v.Args[0], v.Args[1])
 		return
 	}
@@ -211,15 +262,10 @@ func (s x64) vector(v *ssa.Value) {
 		s.with(v, v.Args[0], s.zeroVector(), func(w *writer, d, x, zero reg) { op.write(w, x, zero, d) })
 		return
 	}
-	if ops, ok := x64High[v.Aux]; ok {
-		s.unary(v, v.Args[0], func(w *writer, d, x reg) {
-			ops[0].write(w, x, x, d)
-			ops[1].write(w, d, d)
-		})
-		return
-	}
-	if op, ok := x64HighUnsigned[v.Aux]; ok {
-		s.with(v, v.Args[0], s.zeroVector(), func(w *writer, d, x, zero reg) { w.on(op, zero, x, d) })
+	if e, ok := x64Extensions[v.Aux]; ok {
+		// Another operation may need the same. If none does any more, its register
+		// has the result.
+		s.add(&inst{dst: s.result(v), args: []*value{s.widened(v.Args[0], e)}, tied: true, write: func(*writer, reg, []reg) {}})
 		return
 	}
 	if s.laneOperation(v) || s.comparisonOfLanes(v) || s.product(v) || s.conversion(v) {
@@ -267,11 +313,6 @@ func (s x64) vector(v *ssa.Value) {
 			w.with("VPAND", w.each(0x0000FFFF0000FFFF), x, d)
 			w.on("VPADDD", x64Vec, d, d)
 		})
-	case "simd_i64x2_extend_high_i32x4_s":
-		s.unary(v, x, func(w *writer, d, x reg) {
-			w.with("VPSHUFD", []string{"$0xee"}, x, d)
-			w.on("VPMOVSXDQ", d, d)
-		})
 	case "simd_i64x2_abs":
 		s.with(v, x, s.zeroVector(), func(w *writer, d, x, zero reg) {
 			w.on("VPCMPGTQ", x, zero, x64Vec) // the sign everywhere
@@ -305,6 +346,91 @@ func (s x64) vector(v *ssa.Value) {
 	default:
 		s.callGo(v)
 	}
+}
+
+// limits are the smallest and the largest integer that something can be.
+type limits struct{ lo, hi int64 }
+
+// limitsOfBits returns the limits of all integers of n bits, with a sign or without.
+func limitsOfBits(n uint32, isSigned bool) limits {
+	if isSigned {
+		return limits{-1 << (n - 1), 1<<(n-1) - 1}
+	}
+	return limits{0, 1<<n - 1}
+}
+
+// x64Extended has the operations whose lanes of the given size are made of ones of
+// half the size, by the limits of these.
+var x64Extended = map[lane]map[any]limits{
+	1: {
+		"simd_i16x8_extend_low_i8x16_s": limitsOfBits(8, true), "simd_i16x8_extend_high_i8x16_s": limitsOfBits(8, true), "simd_v128_load8x8_s": limitsOfBits(8, true),
+		"simd_i16x8_extend_low_i8x16_u": limitsOfBits(8, false), "simd_i16x8_extend_high_i8x16_u": limitsOfBits(8, false), "simd_v128_load8x8_u": limitsOfBits(8, false),
+	},
+	2: {
+		"simd_i32x4_extend_low_i16x8_s": limitsOfBits(16, true), "simd_i32x4_extend_high_i16x8_s": limitsOfBits(16, true), "simd_v128_load16x4_s": limitsOfBits(16, true),
+		"simd_i32x4_extend_low_i16x8_u": limitsOfBits(16, false), "simd_i32x4_extend_high_i16x8_u": limitsOfBits(16, false), "simd_v128_load16x4_u": limitsOfBits(16, false),
+	},
+}
+
+// limitsOf returns what is known of the integers with a sign in the lanes of v,
+// which have 16 or 32 bits.
+func (l lane) limitsOf(v *ssa.Value) limits {
+	v = resolve(v)
+	all := limitsOfBits(l.bits(), true)
+	if c, ok := constantOf(v); ok {
+		out := limits{all.hi, all.lo}
+		for i := range l.count() {
+			at, unused := i*l.bits(), 64-l.bits()
+			x := int64([2]uint64{c.lo, c.hi}[at/64]>>(at%64)<<unused) >> unused
+			out = limits{min(out.lo, x), max(out.hi, x)}
+		}
+		return out
+	}
+	if out, ok := x64Extended[l][accessOf(v)]; ok {
+		if l == 2 && len(v.Args) == 1 { // no load
+			if from := lane(1).limitsOf(v.Args[0]); from.lo >= out.lo {
+				return from
+			}
+		}
+		return out
+	}
+	if size, ok := laneShifts[shiftRightUnsigned][v.Aux]; ok && size == l {
+		if k, ok := constantOf(v.Args[1]); ok && uint32(k.lo)%l.bits() != 0 {
+			return limitsOfBits(l.bits()-uint32(k.lo)%l.bits(), false)
+		}
+	}
+	if v.Aux == "simd_v128_and" {
+		for _, x := range v.Args {
+			if _, ok := constantOf(x); ok {
+				if mask := l.limitsOf(x); mask.lo >= 0 {
+					return limits{0, mask.hi}
+				}
+			}
+		}
+	}
+	if l == 2 && v.Aux == "simd_i32x4_splat" {
+		x := resolve(v.Args[0])
+		if c, ok := constantOf(x); ok {
+			return limits{int64(int32(c.lo)), int64(int32(c.lo))}
+		}
+		switch {
+		case x.Op == ssa.OpLoad8U, x.Aux == "simd_i8x16_extract_lane_u":
+			return limitsOfBits(8, false)
+		case x.Op == ssa.OpLoad16U, x.Aux == "simd_i16x8_extract_lane_u":
+			return limitsOfBits(16, false)
+		case x.Op == ssa.OpLoad8S, x.Op == ssa.OpLoad16S, x.Aux == "i32_extend8_s", x.Aux == "i32_extend16_s", signedExtracts[x.Aux]:
+			return limitsOfBits(16, true)
+		}
+	}
+	return all
+}
+
+// hasShortFactors reports whether the instruction for dot products of lanes of 16
+// bits multiplies the lanes of 32 bits of v: if they all fit into 16 bits with a
+// sign, and the upper halves of one factor are zero.
+func hasShortFactors(v *ssa.Value) bool {
+	x, y := lane(2).limitsOf(v.Args[0]), lane(2).limitsOf(v.Args[1])
+	return min(x.lo, y.lo) >= -1<<15 && max(x.hi, y.hi) < 1<<15 && max(x.lo, y.lo) >= 0
 }
 
 // comparisonOfLanes selects the instructions of a comparison of integers that
@@ -344,36 +470,15 @@ func (s x64) comparisonOfLanes(v *ssa.Value) bool {
 // than one, and reports whether v is one.
 func (s x64) product(v *ssa.Value) bool {
 	if ops, ok := x64Products[v.Aux]; ok {
-		s.both(v, v.Args[0], v.Args[1], func(w *writer, d, x, y reg) {
-			w.on(ops[0], y, x, x64Vec)
-			w.on(ops[1], y, x, x64Vec0)
-			w.on(ops[2], x64Vec0, x64Vec, d)
-		})
+		x, y := s.use(v.Args[0]), s.use(v.Args[1])
+		s.combine(v, ops[2], s.step(x64Op{name: ops[0]}, x, y), s.step(x64Op{name: ops[1]}, x, y))
 		return true
 	}
 	if ops, ok := x64Widened[v.Aux]; ok {
-		s.both(v, v.Args[0], v.Args[1], func(w *writer, d, x, y reg) {
-			ops.widen.write(w, x, x64Vec)
-			ops.widen.write(w, y, x64Vec0)
-			w.on(ops.mul, x64Vec0, x64Vec, d)
-		})
+		s.combine(v, ops.mul, s.widened(v.Args[0], ops.widen), s.widened(v.Args[1], ops.widen))
 		return true
 	}
 	switch v.Aux {
-	case "simd_i16x8_extmul_high_i8x16_s":
-		s.both(v, v.Args[0], v.Args[1], func(w *writer, d, x, y reg) {
-			w.on("VPUNPCKHBW", x, x, x64Vec)
-			w.with("VPSRAW", []string{"$8"}, x64Vec, x64Vec)
-			w.on("VPUNPCKHBW", y, y, x64Vec0)
-			w.with("VPSRAW", []string{"$8"}, x64Vec0, x64Vec0)
-			w.on("VPMULLW", x64Vec0, x64Vec, d)
-		})
-	case "simd_i16x8_extmul_high_i8x16_u":
-		s.add(&inst{dst: s.result(v), args: []*value{s.use(v.Args[0]), s.use(v.Args[1]), s.zeroVector()}, write: func(w *writer, d reg, a []reg) {
-			w.on("VPUNPCKHBW", a[2], a[0], x64Vec)
-			w.on("VPUNPCKHBW", a[2], a[1], x64Vec0)
-			w.on("VPMULLW", x64Vec0, x64Vec, d)
-		}})
 	case "simd_i16x8_q15mulr_sat_s":
 		s.both(v, v.Args[0], v.Args[1], func(w *writer, d, x, y reg) {
 			w.on("VPMULHRSW", y, x, d)
@@ -804,7 +909,14 @@ func (s x64) vectorMemory(v *ssa.Value) {
 		return
 	}
 	in := &inst{args: append(p.regs, s.use(v.Args[3])), write: func(w *writer, _ reg, a []reg) {
-		w.op("VPEXTR"+l.letter(), number(int64(i)), w.name(a[n]), p.there(w, a))
+		switch {
+		case l == 2 && i == 0:
+			w.op("VMOVD", w.name(a[n]), p.there(w, a))
+		case l == 3:
+			w.op([...]string{"VMOVQ", "VMOVHPD"}[i], w.name(a[n]), p.there(w, a))
+		default:
+			w.op("VPEXTR"+l.letter(), number(int64(i)), w.name(a[n]), p.there(w, a))
+		}
 	}}
 	if isLoad {
 		in.dst = s.result(v)

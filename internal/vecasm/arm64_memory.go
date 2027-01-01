@@ -87,25 +87,16 @@ func (w *writer) access(op memoryOp, r reg, p location, a []reg) {
 // base returns the value with the address of what is off bytes from of, for the
 // instruction that is selected next.
 func (s a64) base(of *value, off uint64) *value {
-	for _, b := range s.bases[of] {
-		if b.off == off {
-			b.first = len(s.insts)
-			return b.dst
-		}
-	}
-	// An instruction can add the lowest 12 bits.
-	low := off & (1<<12 - 1)
-	b := &base{of: of, off: off, first: len(s.insts)}
-	b.inst = &inst{dst: s.out.newValue(ssa.TypeI64), args: []*value{s.place(off - low), of}, write: func(w *writer, d reg, a []reg) {
-		w.op("ADD", a[1].String(), a[0].String(), d.String())
-		if low != 0 {
-			w.add(d, d, low)
-		}
-	}}
-	b.dst.def = b.inst
-	s.bases[of] = append(s.bases[of], b)
-	s.made = append(s.made, b)
-	return b.dst
+	return s.share(part{x: of, off: off}, func() *inst {
+		// An instruction can add the lowest 12 bits.
+		low := off & (1<<12 - 1)
+		return &inst{dst: s.out.newValue(ssa.TypeI64), args: []*value{s.place(off - low), of}, write: func(w *writer, d reg, a []reg) {
+			w.op("ADD", a[1].String(), a[0].String(), d.String())
+			if low != 0 {
+				w.add(d, d, low)
+			}
+		}}
+	})
 }
 
 func (w a64Writer) add(d, n reg, off uint64) {
@@ -132,17 +123,16 @@ func (s a64) load(v *ssa.Value, op memoryOp, off uint64, then uint32) {
 func (s a64) store(v, what *ssa.Value, op memoryOp, off uint64) {
 	p := s.locate(v.Args[0], op, off)
 	if k, ok := constantOf(what); ok && k.lo == 0 && op.size <= 8 {
-		switch k.kind {
-		case ssa.TypeF32:
-			op = stores[ssa.OpStore32]
-		case ssa.TypeF64:
-			op = stores[ssa.OpStore64]
-		}
+		op = stores[map[uint64]ssa.Op{1: ssa.OpStore8, 2: ssa.OpStore16, 4: ssa.OpStore32, 8: ssa.OpStore64}[op.size]]
 		s.add(&inst{args: p.regs, write: func(w *writer, _ reg, a []reg) { w.access(op, zero, p, a) }})
 		return
 	}
 	n := len(p.regs)
-	s.add(&inst{args: append(p.regs, s.operand(what)), write: func(w *writer, _ reg, a []reg) { w.access(op, a[n], p, a) }})
+	stored := s.operand
+	if what.Type == ssa.TypeV128 {
+		stored = func(v *ssa.Value) *value { return s.useLow(v, int(op.size)) }
+	}
+	s.add(&inst{args: append(p.regs, stored(what)), write: func(w *writer, _ reg, a []reg) { w.access(op, a[n], p, a) }})
 }
 
 // pointer returns a value with the address of what is off bytes from addr, for

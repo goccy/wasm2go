@@ -191,6 +191,26 @@ func (s *selector) laneOperation(v *ssa.Value) bool {
 	return ok
 }
 
+// reads returns how many bytes v reads of x, a vector among its arguments: those
+// up to the last one that the result has something of.
+func (s *selector) reads(v, x *ssa.Value) int {
+	if l, ok := extracts[v.Aux]; ok {
+		return int(uint32(s.number(v.Args[1]))%l.count()+1) << l
+	}
+	if v.Aux != "simd_i8x16_shuffle" {
+		return whole
+	}
+	p, _ := constantOf(v.Args[2])
+	f := shuffledBy(v.Args[0], v.Args[1], p)
+	n := 0
+	for _, from := range f.idx {
+		if [...]*ssa.Value{f.x, f.y}[from/16] == resolve(x) {
+			n = max(n, from%16+1)
+		}
+	}
+	return n
+}
+
 const vectorStoreName = "simd_v128_store"
 
 // memory64Accesses has the names above and those of the other accesses of

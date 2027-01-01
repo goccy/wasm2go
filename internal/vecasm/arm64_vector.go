@@ -1,10 +1,6 @@
 package vecasm
 
-import (
-	"fmt"
-
-	"github.com/goccy/wasm2go/internal/ssa"
-)
+import "github.com/goccy/wasm2go/internal/ssa"
 
 // The parts that the instructions for vectors have in common. Those here are
 // for lanes of 8 bits, or of floats of 32 bits, if nothing else is added.
@@ -16,6 +12,7 @@ const (
 	unsigned = 1 << 29
 	upper    = 1 << 30 // of an argument, or of the result, that has half the size
 
+	opAND   = 0x4E201C00
 	opORR   = 0x4EA01C00
 	opNOT   = 0x6E205800
 	opADD   = 0x4E208400
@@ -24,10 +21,12 @@ const (
 	opMLS   = 0x6E209400
 	opCMEQ  = 0x6E208C00
 	opCMEQ0 = 0x4E209800 // with zero
+	opCMLT0 = 0x4E20A800
 	opCMGT  = 0x4E203400
 	opCMGE  = 0x4E203C00
 	opSSHL  = 0x4E204400
 	opADDP  = 0x4E20BC00
+	opADDV  = 0x4E31B800 // the sum of all lanes
 	opUMAXP = 0x6E20A400
 	opSMAX  = 0x4E206400
 	opSMIN  = 0x4E206C00
@@ -139,7 +138,7 @@ var (
 		"add": 0x4E20D400, "sub": 0x4EA0D400, "mul": 0x6E20DC00, "div": 0x6E20FC00, "max": 0x4E20F400, "min": 0x4EA0F400,
 		"eq": opFCMEQ, "ne": opFCMEQ, "gt": opFCMGT, "ge": opFCMGE,
 	}), widening("extmul", opSMULL, [3]uint32{0, lanes16, lanes32}), map[any]uint32{
-		"simd_v128_and": 0x4E201C00, "simd_v128_andnot": 0x4E601C00, "simd_v128_or": opORR, "simd_v128_xor": 0x6E201C00,
+		"simd_v128_and": opAND, "simd_v128_andnot": 0x4E601C00, "simd_v128_or": opORR, "simd_v128_xor": 0x6E201C00,
 		"simd_i16x8_mul": opMUL | lanes16, "simd_i32x4_mul": opMUL | lanes32, "simd_i8x16_swizzle": opTBL,
 	})
 
@@ -186,13 +185,16 @@ func (l lane) at(i uint32) uint32 { return (i<<1 | 1) << l << 16 }
 func (l lane) shiftLeft(n uint32) uint32  { return (l.bits() + n) << 16 }
 func (l lane) shiftRight(n uint32) uint32 { return (2*l.bits() - n) << 16 }
 
-// bitmasks has the instructions that gather the signs of the lanes of a half:
-// they move next to each other, twice as many of them with each instruction.
-var bitmasks = map[any][]uint32{
-	"simd_i8x16_bitmask": {opSSHR | unsigned | lane(0).shiftRight(7), opSSRA | unsigned | lane(1).shiftRight(7), opSSRA | unsigned | lane(2).shiftRight(14), opSSRA | unsigned | lane(3).shiftRight(28)},
-	"simd_i16x8_bitmask": {opSSHR | unsigned | lane(1).shiftRight(15), opSSRA | unsigned | lane(2).shiftRight(15), opSSRA | unsigned | lane(3).shiftRight(30)},
-	"simd_i32x4_bitmask": {opSSHR | unsigned | lane(2).shiftRight(31), opSSRA | unsigned | lane(3).shiftRight(31)},
-	"simd_i64x2_bitmask": {opSSHR | unsigned | lane(3).shiftRight(63)},
+// bitmasks has the size of the lanes whose signs an operation gathers, and a
+// vector with the bit that each one of them stands for. Two lanes of 8 bits have
+// the same one.
+var bitmasks = map[any]struct {
+	lane
+	bits constant
+}{
+	"simd_i8x16_bitmask": {0, constant{kind: ssa.TypeV128, lo: 0x8040201008040201, hi: 0x8040201008040201}},
+	"simd_i16x8_bitmask": {1, constant{kind: ssa.TypeV128, lo: 0x0008000400020001, hi: 0x0080004000200010}},
+	"simd_i32x4_bitmask": {2, constant{kind: ssa.TypeV128, lo: 0x0000000200000001, hi: 0x0000000800000004}},
 }
 
 // words selects the instruction op for v, and then the second one for its
@@ -205,7 +207,7 @@ func (s a64) words(v *ssa.Value, op, then uint32, args ...*ssa.Value) {
 		}
 	}}
 	for _, x := range args {
-		in.args = append(in.args, s.use(x))
+		in.args = append(in.args, s.useLow(x, s.reads(v, x)))
 	}
 	s.add(in)
 }
@@ -276,7 +278,7 @@ func (s a64) sum(v *ssa.Value) bool {
 	p := &products{sums: [2]*value{s.out.newValue(ssa.TypeV128), s.out.newValue(ssa.TypeV128)}, left: len(dots)}
 	add(dst, opADDP|lanes32, p.sums[0], p.sums[1])
 	for _, x := range dots {
-		s.needed[x.ID] = true
+		s.needed[x.ID] = whole
 		s.products[x] = p
 	}
 	return true
@@ -358,22 +360,36 @@ func (s a64) vector(v *ssa.Value) {
 		return
 	}
 	if op, ok := vectorNarrow[v.Aux]; ok {
-		s.add(&inst{dst: s.result(v), args: []*value{s.use(v.Args[0]), s.use(v.Args[1])}, early: true, write: func(w *writer, d reg, a []reg) {
+		in := &inst{dst: s.result(v), write: func(w *writer, d reg, a []reg) {
 			w.word(op, d, a[0], 0)
-			w.word(op|upper, d, a[1], 0)
-		}})
+			if len(a) > 1 {
+				w.word(op|upper, d, a[1], 0)
+			}
+		}}
+		// Each lane of a half comes from one of its argument, which is twice as large.
+		size := 1 << (op >> 22 & 3)
+		if n := 2 * size * ((s.needed[v.ID] + size - 1) / size); n <= whole {
+			in.args = []*value{s.useLow(v.Args[0], n)}
+		} else {
+			in.args, in.early = []*value{s.use(v.Args[0]), s.useLow(v.Args[1], n-whole)}, true
+		}
+		s.add(in)
 		return
 	}
-	if ops, ok := bitmasks[v.Aux]; ok {
-		s.unary(v, v.Args[0], func(w *writer, d, n reg) {
-			for _, op := range ops {
-				w.word(op, vecScratch, n, 0)
-				n = vecScratch
+	if m, ok := bitmasks[v.Aux]; ok {
+		s.add(&inst{dst: s.result(v), args: []*value{s.use(v.Args[0]), s.constant(m.bits)}, write: func(w *writer, d reg, a []reg) {
+			w.word(opCMLT0|uint32(m.lane)<<22, vecScratch, a[0], 0)
+			w.word(opAND, vecScratch, vecScratch, a[1])
+			sum := uint32(m.lane)
+			if m.lane == 0 {
+				// The bits of the two halves of the result become those of lanes of 16.
+				w.word(opEXT|8<<11, vecScratch0, vecScratch, vecScratch)
+				w.word(opZIP1, vecScratch, vecScratch, vecScratch0)
+				sum = 1
 			}
-			w.word(opUMOV|lane(0).at(0), scratch, vecScratch, 0)
-			w.word(opUMOV|lane(0).at(8), d, vecScratch, 0)
-			w.op("ORRW", fmt.Sprintf("%s<<%d", d, 1<<(len(ops)-1)), scratch.String(), d.String())
-		})
+			w.word(opADDV|sum<<22, vecScratch, vecScratch, 0)
+			w.op("FMOVS", vecScratch.String(), d.String())
+		}})
 		return
 	}
 	if s.laneOperation(v) {
@@ -389,6 +405,13 @@ func (s a64) vector(v *ssa.Value) {
 			return
 		}
 		s.shuffle(v, p)
+	case "simd_i64x2_bitmask":
+		s.unary(v, v.Args[0], func(w *writer, d, n reg) {
+			w.word(opSSHR|unsigned|lane(3).shiftRight(63), vecScratch, n, 0)
+			w.word(opUMOV|lane(0).at(0), scratch, vecScratch, 0)
+			w.word(opUMOV|lane(0).at(8), d, vecScratch, 0)
+			w.op("ORRW", d.String()+"<<1", scratch.String(), d.String())
+		})
 	case "simd_v128_bitselect":
 		s.update(v, opBSL, v.Args[2], v.Args[0], v.Args[1])
 	case dotProduct:
@@ -685,6 +708,13 @@ var (
 	}
 )
 
+// lowestStores has by the size of the lanes the store of the lowest one, which is
+// the one of a float.
+var lowestStores = [...]memoryOp{
+	{size: 1, indexed: 0x3C206800, offset: 0x3D000000, store: true}, {size: 2, indexed: 0x7C206800, offset: 0x7D000000, store: true},
+	stores[ssa.OpStoreF32], stores[ssa.OpStoreF64],
+}
+
 // access returns the instruction that stores the lane i. With 1<<22 it loads it.
 func (l lane) access(i uint32) uint32 {
 	at := i << l // in bytes
@@ -725,7 +755,11 @@ func (s a64) vectorMemory(v *ssa.Value) {
 		}})
 		return
 	}
-	s.add(&inst{args: []*value{s.use(v.Args[3]), s.pointer(v.Args[0], off)}, write: func(w *writer, _ reg, a []reg) {
+	if i == 0 {
+		s.store(v, v.Args[3], lowestStores[l], off)
+		return
+	}
+	s.add(&inst{args: []*value{s.useLow(v.Args[3], int(i+1)<<l), s.pointer(v.Args[0], off)}, write: func(w *writer, _ reg, a []reg) {
 		w.word(op, a[0], a[1], 0)
 	}})
 }
