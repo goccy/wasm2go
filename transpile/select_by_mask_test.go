@@ -46,6 +46,9 @@ func TestSelectByMask(t *testing.T) {
 			func(c int32) int32 { return choose(c != 0, -1, 0) }},
 		{"andOfTwo", "(i32.and (if (result i32) " + c + " (then (local.set $n (i32.const -1)) (i32.const -1)) (else (local.set $n (i32.const 0)) (i32.const 0))) (local.get $n))",
 			func(c int32) int32 { return choose(c != 0, -1, 0) }},
+		{"ofJoinedConstant", "(if (result i32) " + c + " (then (select (i32.const -1) (if (result i32) (local.get $x) (then (i32.const -1)) (else (i32.const -1))) (local.get $y))) (else (i32.const 0)))",
+			func(c int32) int32 { return choose(c != 0, -1, 0) }},
+		{"ofWrappedConstant", "(select (i32.wrap_i64 (i64.const -1)) (i32.const 0) " + c + ")", func(c int32) int32 { return choose(c != 0, -1, 0) }},
 		{"ofTwo", "(i32.add " + mask("i32", -1, 0, c) + " " + mask("i32", 1, -1, c) + ")", func(c int32) int32 { return choose(c != 0, 0, -1) }},
 	}
 	// Each of them makes one function of each mask.
