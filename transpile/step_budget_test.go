@@ -376,18 +376,26 @@ alone: true false
 // An Interrupt and the step limit end an instance that has threads with all of
 // them, also those that wait, and not the process.
 func TestStepBudgetStopsEveryThread(t *testing.T) {
-	bin := testfixture.Wasm(t, "cg_step_budget_threads.wasm")
+	requireWithStepBudget(t, testfixture.Wasm(t, "cg_step_budget_threads.wasm"), stopThreadsMain, stopThreadsWant)
+}
+
+// requireWithStepBudget requires the output want of the program src with the
+// module bin and its step budget, translated to Go and to assembly, into one
+// package and into several. src calls the functions of the module as those of
+// several packages.
+func requireWithStepBudget(t *testing.T, bin []byte, src, want string) {
+	t.Helper()
 	for _, pure := range []bool{true, false} {
 		for _, l := range layouts {
 			t.Run(fmt.Sprintf("%s, pure %v", l.name, pure), func(t *testing.T) {
-				src := stopThreadsMain
+				src := src
 				if l.module == "pkg" { // the exports are methods
 					src = strings.NewReplacer("\t\"m64test/pkg/base\"\n", "", "base.", "pkg.", "pkg.New", "pkg.New", "pkg.", "(*pkg.Module).").Replace(src)
 				}
 				t.Parallel()
 				dir := buildMem64Bin(t, bin, src, codegen.WithMultiPackageThreshold(transpile.Options{PureOnly: pure, StepBudget: true}, l.packageBytes))
-				if got := runMem64(t, dir); got != stopThreadsWant {
-					t.Errorf("got:\n%s\nwant:\n%s", got, stopThreadsWant)
+				if got := runMem64(t, dir); got != want {
+					t.Errorf("got:\n%s\nwant:\n%s", got, want)
 				}
 			})
 		}
@@ -432,6 +440,148 @@ func main() {
 			if got, want := runMem64(t, dir), "-1\nwasm: interrupted\n1048576"; got != want {
 				t.Errorf("got:\n%s\nwant:\n%s", got, want)
 			}
+		})
+	}
+}
+
+// The steps of threads that end within their first slice count: otherwise code
+// that starts a thread for each part of its work would run past any limit.
+func TestStepBudgetCountsShortThreads(t *testing.T) {
+	bin := testfixture.WasmOf(t, `(module
+		(import "env" "running" (func $running))
+		(import "wasi" "thread-spawn" (func $spawn (param i32) (result i32)))
+		(memory 1 1 shared)
+		(func $count (export "count") (param $n i32)
+		  (loop $l (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1))))))
+		(func (export "wasi_thread_start") (param i32 i32) (call $running) (call $count (local.get 1)))
+		(func (export "start") (param i32) (drop (call $spawn (local.get 0)))))`)
+	requireWithStepBudget(t, bin, `package main
+
+import (
+	"fmt"
+	"runtime"
+
+	"m64test/pkg"
+	"m64test/pkg/base"
+)
+
+// host gets the module that each thread runs with.
+type host struct{ thread chan *base.Module }
+
+func (h host) Running(m *base.Module) { h.thread <- m }
+
+func main() {
+	h := host{make(chan *base.Module, 1)}
+	m := pkg.New(h)
+	thread := func(passes int32) uint64 {
+		before := m.Steps()
+		pkg.Start(m, passes)
+		ofThread := <-h.thread
+		for runtime.NumGoroutine() > 1 {
+			runtime.Gosched()
+		}
+		// Apart from a few of the host's own calls, whose slice m has, they
+		// count the same steps.
+		if of, all := ofThread.Steps(), m.Steps(); of > all || all-of > 1000 {
+			fmt.Println("steps of the thread's module:", of, "and of the instance's:", all)
+		}
+		return m.Steps() - before
+	}
+	fmt.Println(thread(60000) - thread(50000))
+	const limit = 1 << 20
+	m.SetStepLimit(limit)
+	before := m.Steps()
+	for range 100 {
+		thread(60000)
+	}
+	// The steps of the host's own calls are in a slice that is not spent.
+	took := m.Steps() - before
+	fmt.Println(limit <= took && took < limit+1000)
+	defer func() { fmt.Println(recover()) }()
+	pkg.Count(m, 1<<20)
+}
+`, "10000\ntrue\nwasm: step limit reached")
+}
+
+// A bulk instruction takes a step for every 64 bytes or entries that it writes,
+// also in a function that takes no other step, and a limit stops a loop of them,
+// whether it is one of the code or of the host.
+func TestStepBudgetCountsBulkInstructions(t *testing.T) {
+	memory := func(addr string) string {
+		return strings.ReplaceAll(`(func (export "fill") (param $n ADDR) (memory.fill (ADDR.const 0) (i32.const 1) (local.get $n)))
+		(func (export "copy") (param $n ADDR) (memory.copy (ADDR.const 0) (ADDR.const 8) (local.get $n)))
+		(func (export "init") (param $n i32) (memory.init $data (ADDR.const 0) (i32.const 0) (local.get $n)))
+		(func (export "constant") (memory.fill (ADDR.const 0) (i32.const 1) (ADDR.const 640)))
+		(func (export "short") (memory.fill (ADDR.const 0) (i32.const 1) (ADDR.const 63)))
+		(func (export "loop") (param $passes i32)
+		  (loop $l
+		    (memory.fill (ADDR.const 0) (i32.const 1) (ADDR.const 1048576))
+		    (br_if $l (local.tee $passes (i32.sub (local.get $passes) (i32.const 1))))))
+		(data $data "`+strings.Repeat("0123456789abcdef", 40)+`")`, "ADDR", addr)
+	}
+	for _, m := range []struct{ name, wat, functions string }{
+		{"32-bit memory", `(module (memory 16) (table $t 640 funcref) ` + memory("i32") + `
+		(func (export "tableFill") (param $n i32) (table.fill $t (i32.const 0) (ref.null func) (local.get $n)))
+		(func (export "tableCopy") (param $n i32) (table.copy $t $t (i32.const 0) (i32.const 0) (local.get $n)))
+		(func $f (export "tableInit") (param $n i32) (table.init $t $elems (i32.const 0) (i32.const 0) (local.get $n)))
+		(elem $elems func` + strings.Repeat(" $f", 640) + `)
+		(func (export "vector") (param $n i32)
+		  (memory.fill (i32.const 0) (i32.const 1) (i32x4.extract_lane 0 (i32x4.splat (local.get $n))))))`,
+			"pkg.Fill, pkg.Copy, pkg.Init, pkg.TableFill, pkg.TableCopy, pkg.TableInit, pkg.Vector"},
+		{"64-bit memory", `(module (memory i64 16) ` + memory("i64") + `)`,
+			"func(m *base.Module, n int32) { pkg.Fill(m, int64(n)) }, func(m *base.Module, n int32) { pkg.Copy(m, int64(n)) }, pkg.Init"},
+	} {
+		t.Run(m.name, func(t *testing.T) {
+			requireWithStepBudget(t, testfixture.WasmOf(t, m.wat), `package main
+
+import (
+	"fmt"
+
+	"m64test/pkg"
+	"m64test/pkg/base"
+)
+
+func main() {
+	m := pkg.New()
+	steps := func(f func()) uint64 {
+		before := m.Steps()
+		f()
+		return m.Steps() - before
+	}
+	for _, f := range []func(*base.Module, int32){`+m.functions+`} {
+		if none, some := steps(func() { f(m, 63) }), steps(func() { f(m, 640) }); some-none != 10 {
+			fmt.Println("steps of 63 and 640:", none, some)
+		}
+	}
+	fmt.Println(steps(func() { pkg.Constant(m) }) - steps(func() { pkg.Short(m) }))
+
+	// 10 calls take all steps, and the next one starts with none too many.
+	// Those after it stop, all of them, until there is another limit. (The
+	// first one stops at the last step of the one before, see Steps.)
+	for range 2 {
+		m.SetStepLimit(100)
+		ran, stopped := 0, 0
+		took := steps(func() {
+			for range 20 {
+				func() {
+					defer func() {
+						if recover() != nil {
+							stopped++
+						}
+					}()
+					pkg.Constant(m)
+					ran++
+				}()
+			}
+		})
+		fmt.Println(ran, stopped, took)
+	}
+
+	m.SetStepLimit(1 << 20)
+	defer func() { fmt.Println(recover()) }()
+	pkg.Loop(m, 1000)
+}
+`, "10\n11 9 109\n11 9 109\nwasm: step limit reached")
 		})
 	}
 }
