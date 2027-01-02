@@ -97,13 +97,12 @@ func isMemHelperOp(op string) bool {
 
 // fuseLookupName strips the memory64 marker so the width-independent
 // fusion vocabulary (fusedMemOps, fusedStoreOps, the per-op arity and
-// name comparisons) applies to both helper families; the reported flag
-// makes the builder mark the tree Addr64.
-func fuseLookupName(name string) (string, bool) {
+// name comparisons) applies to both helper families.
+func fuseLookupName(name string) string {
 	if rest, ok := strings.CutPrefix(name, "simd_m64_"); ok {
-		return "simd_" + rest, true
+		return "simd_" + rest
 	}
-	return name, false
+	return name
 }
 
 // fusableOp reports whether a marked call can be a fused-tree member:
@@ -114,7 +113,7 @@ func fuseLookupName(name string) (string, bool) {
 // the same classification the fused splicers apply, so codegen and
 // gcasm can never disagree.
 func fusableOp(m simdCallMark) bool {
-	name, _ := fuseLookupName(m.name)
+	name := fuseLookupName(m.name)
 	if _, ok := fusedMemOps[name]; ok {
 		return true
 	}
@@ -250,9 +249,6 @@ type fusedTreeBuilder struct {
 	// already charged to chaseUses: a def's body text is consumed at
 	// most once however many consumers re-chase the same chain.
 	chaseExpanded map[string]bool
-	// addr64 marks the tree-in-progress as a memory64 one (some member
-	// is a simd_m64_* memory op); see simdfuse.Tree.Addr64.
-	addr64 bool
 	// chaseVisiting guards the definition-chasing recursion against
 	// self-referential definitions (a loop-carried `v = v + 4` in the
 	// goto-form emission): a name already on the chase path is not
@@ -780,7 +776,7 @@ func (fb *fusedTreeBuilder) walk(call *ast.CallExpr) (int, bool) {
 	if !fusableOp(m) || len(fb.nodes) >= fusedMaxNodes {
 		return 0, false
 	}
-	lookupName, m64 := fuseLookupName(m.name)
+	lookupName := fuseLookupName(m.name)
 	memScalars, isMem := fusedMemOps[lookupName]
 	isStore := false
 	if !isMem {
@@ -788,10 +784,7 @@ func (fb *fusedTreeBuilder) walk(call *ast.CallExpr) (int, bool) {
 			memScalars, isMem, isStore = sc, true, true
 		}
 	}
-	if m64 {
-		fb.addr64 = true
-		fb.key.WriteString("m64;")
-	}
+	m64 := isMem && fb.mem64()
 	args := call.Args
 	if isMem {
 		// Drop the leading `m`; the fused call passes its own.
@@ -947,8 +940,8 @@ func (fb *fusedTreeBuilder) walk(call *ast.CallExpr) (int, bool) {
 		// small memarg offset / coalesced window (rlo/span) at args ≥ 1
 		// fold as bounded constants via the int64-aware matcher, since
 		// m64 spells them int64(...).
-		foldOK := !m64 || !isMem || i != 0
-		if m64 && isMem && i >= 1 {
+		foldOK := !m64 || i != 0
+		if m64 && i >= 1 {
 			if c, ok := fb.addrConstValue(a); ok {
 				nodeArgs = append(nodeArgs, simdfuse.Arg{Kind: simdfuse.ArgConst, Const: c})
 				fmt.Fprintf(&fb.key, "c%d,", c)
@@ -1014,9 +1007,9 @@ func (fb *fusedTreeBuilder) walk(call *ast.CallExpr) (int, bool) {
 				// ArgSum leg — decompose it into scalar-node atoms
 				// first, so k row addresses share the atoms' slots.
 				// The chase is transactional, and the leg is gated on
-				// addr64 to keep the wasm32 output byte-identical
+				// mem64 to keep the wasm32 output byte-identical
 				// (same policy as chaseAddr's SUB leg).
-				if baseID, ok := base.(*ast.Ident); ok && fb.addr64 && fb.interDef[baseID.Name] != nil &&
+				if baseID, ok := base.(*ast.Ident); ok && m64 && fb.interDef[baseID.Name] != nil &&
 					!fb.sc.pairs[baseID.Name] && !fb.sc.arrays[baseID.Name] {
 					snap := fb.snapshotChase()
 					if l, lok := fb.chaseI32(base); lok && l.Kind == simdfuse.ArgNode {
@@ -1246,18 +1239,13 @@ func (sc *simdScalarizer) tryFuse(call *ast.CallExpr, prelude *[]ast.Stmt) (*ast
 		return nil, false
 	}
 	fmt.Fprintf(&fb.key, "|S%dF%dP%d|", len(fb.scalars), len(fb.floats), len(fb.pairs))
-	needsMem := false
-	for _, n := range fb.nodes {
-		if _, ok := fusedMemOps["simd_"+n.Op]; ok {
-			needsMem = true
-		}
-	}
+	needsMem, addr64 := fb.memory()
 	tree, ok := sc.em.t.internFusedTree(fb.key.String(), &simdfuse.Tree{
 		NumScalars: len(fb.scalars),
 		NumFloats:  len(fb.floats),
 		NumPairs:   len(fb.pairs),
 		NeedsMem:   needsMem,
-		Addr64:     fb.addr64,
+		Addr64:     addr64,
 		Nodes:      fb.nodes,
 		ConstPairs: fb.constPairs,
 	})
@@ -1268,7 +1256,7 @@ func (sc *simdScalarizer) tryFuse(call *ast.CallExpr, prelude *[]ast.Stmt) (*ast
 	if needsMem {
 		// The synthetic body calls the memory helpers; the splice needs
 		// the Module offsets probe like any mem splice.
-		if fb.addr64 {
+		if addr64 {
 			sc.em.useHelper("simd_m64_v128_load")
 		} else {
 			sc.em.useHelper("simd_v128_load")
@@ -1281,7 +1269,7 @@ func (sc *simdScalarizer) tryFuse(call *ast.CallExpr, prelude *[]ast.Stmt) (*ast
 	fusedArgs := []ast.Expr{newID("m")}
 	for _, s := range fb.scalars {
 		e := sc.rewriteExpr(s, prelude)
-		if fb.addr64 {
+		if addr64 {
 			// Addr64 signatures take int64 scalars; non-address
 			// scalars (int32-typed in the source) widen losslessly.
 			e = &ast.CallExpr{Fun: newID("int64"), Args: []ast.Expr{e}}
@@ -1339,7 +1327,7 @@ func (sc *simdScalarizer) tryFuseWindow(list []ast.Stmt, start int, prelude *[]a
 					// statement is the same store sink as its wasm32
 					// twin (missing this kept every memory64 store out
 					// of window fusion, unfusing whole conversion loops).
-					storeName, _ := fuseLookupName(m.name)
+					storeName := fuseLookupName(m.name)
 					if _, sok := fusedStoreOps[storeName]; sok {
 						cands = append(cands, cand{store: call, span: i - start + 1, inter: pendingInter})
 						pendingInter = nil
@@ -1609,18 +1597,13 @@ func (sc *simdScalarizer) tryFuseWindow(list []ast.Stmt, start int, prelude *[]a
 				continue
 			}
 		}
-		needsMem := false
-		for _, n := range fb.nodes {
-			if _, isMem := fusedMemOps["simd_"+n.Op]; isMem || simdfuse.ScalarMemOp(n.Op) || simdfuse.IsStore(n.Op) {
-				needsMem = true
-			}
-		}
+		needsMem, addr64 := fb.memory()
 		tree, iok := sc.em.t.internFusedTree(fb.key.String(), &simdfuse.Tree{
 			NumScalars: len(fb.scalars),
 			NumFloats:  len(fb.floats),
 			NumPairs:   len(fb.pairs),
 			NeedsMem:   needsMem,
-			Addr64:     fb.addr64,
+			Addr64:     addr64,
 			Nodes:      fb.nodes,
 			Roots:      roots,
 			NoResult:   len(roots) == 0,
@@ -1631,7 +1614,7 @@ func (sc *simdScalarizer) tryFuseWindow(list []ast.Stmt, start int, prelude *[]a
 		}
 		sc.em.useHelper(tree.Name)
 		if needsMem {
-			if fb.addr64 {
+			if addr64 {
 				sc.em.useHelper("simd_m64_v128_load")
 			} else {
 				sc.em.useHelper("simd_v128_load")
@@ -1640,7 +1623,7 @@ func (sc *simdScalarizer) tryFuseWindow(list []ast.Stmt, start int, prelude *[]a
 		for _, n := range fb.nodes {
 			if (n.Class() != simdfuse.ClassV128 || simdfuse.IsStore(n.Op)) && !isOffsetLoad(n) {
 				helper := "simd_" + n.Op
-				if fb.addr64 && (isMemHelperOp(n.Op) || simdfuse.IsStore(n.Op)) {
+				if addr64 && (isMemHelperOp(n.Op) || simdfuse.IsStore(n.Op)) {
 					helper = "simd_m64_" + n.Op
 				}
 				sc.em.useHelper(helper)
@@ -1658,7 +1641,7 @@ func (sc *simdScalarizer) tryFuseWindow(list []ast.Stmt, start int, prelude *[]a
 		fusedArgs := []ast.Expr{newID("m")}
 		for _, sa := range fb.scalars {
 			e := sc.rewriteExpr(sa, prelude)
-			if fb.addr64 {
+			if addr64 {
 				// Addr64 signatures take int64 scalars; non-address
 				// scalars (int32-typed in the source) widen losslessly.
 				e = &ast.CallExpr{Fun: newID("int64"), Args: []ast.Expr{e}}
