@@ -109,22 +109,18 @@ func TestMemGrowDropEmitsOnceNotTwice(t *testing.T) {
 	mainGoCalls := strings.Count(goSrc, "memoryGrow(m,")
 	pureGoCalls := 0
 	asmCallsPerArch := map[string]int{}
-	sweep := func(name string, data []byte) {
-		switch {
-		case strings.HasSuffix(name, ".s"):
-			// The file's text is in the .h file it includes.
-		case strings.HasSuffix(name, ".h"):
-			asm, _ := testfixture.ExpandAsmMacros(string(data))
-			asmCallsPerArch[name] = strings.Count(asm, "CALL ·memoryGrow(SB)")
-		default:
-			pureGoCalls += strings.Count(string(data), "memoryGrow(m,")
+	for _, files := range []map[string][]byte{res.Sidecars, res.Files} {
+		for name, data := range files {
+			switch {
+			case strings.HasSuffix(name, ".s"):
+				asm, _ := testfixture.ExpandAsmMacros(testfixture.AsmText(files, name))
+				asmCallsPerArch[name] = strings.Count(asm, "CALL ·memoryGrow(SB)")
+			case strings.HasSuffix(name, ".h"):
+				// A .s file includes it.
+			default:
+				pureGoCalls += strings.Count(string(data), "memoryGrow(m,")
+			}
 		}
-	}
-	for name, data := range res.Sidecars {
-		sweep(name, data)
-	}
-	for name, data := range res.Files {
-		sweep(name, data)
 	}
 	if mainGoCalls > 1 {
 		t.Errorf("memoryGrow emitted %d times in gen.go; want at most 1.\nsource:\n%s",

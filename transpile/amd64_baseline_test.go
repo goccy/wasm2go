@@ -44,14 +44,12 @@ func gcFeatureTest(op string) string {
 // behind a test of its own. files are those of a translation.
 func requireAmd64Baseline(t *testing.T, files map[string][]byte) {
 	t.Helper()
-	for file, data := range files {
-		// The body of amd64.s is in the file it includes, with what its
-		// instructions repeat behind macros.
-		if filepath.Base(file) != "amd64.h" {
+	for file := range files {
+		if filepath.Base(file) != "amd64.s" {
 			continue
 		}
-		asm, _ := testfixture.ExpandAsmMacros(string(data))
-		for _, body := range strings.Split(asm, "\nTEXT ·")[1:] {
+		asm, _ := testfixture.ExpandAsmMacros(testfixture.AsmText(files, file))
+		for _, body := range strings.Split("\n"+asm, "\nTEXT ·")[1:] {
 			sym := body[:strings.Index(body, "(SB)")]
 			level := ""
 			if m := levelBodyRe.FindStringSubmatch(sym); m != nil {
