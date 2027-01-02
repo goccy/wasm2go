@@ -211,14 +211,17 @@ jobs:
         run: go test -count=1 -run '^(TestOutOfBoundsAccessTraps|TestOutOfBoundsStartSectionTraps|TestAddressPlusOffsetPast4GiBTraps|TestMemory64OutOfBoundsAccessTraps|TestMem64ExactBounds|TestMem64LoopEntryBounds|TestMem64BeyondFourGiB)$' ./transpile/
 
       # Most of its tests are those of the WASI runtime. The tests that are left
-      # out do not pass on Windows yet: they want the modes, users and processes
-      # of Unix, or an error number that the runtime does not give there.
+      # out do not pass on Windows yet. Some want what Windows does not have: the
+      # modes, users and processes of Unix, a root of all drives, the mappings of
+      # a shared image. In the others the runtime is wrong there: it gives another
+      # error number, no address of a socket's peer, or the wrong file for a ".."
+      # after a symbolic link.
       - name: Test the generated Go code
         run: go test -count=1 -skip '^(TestForkedInstanceChangesNoHostCredentials|TestHostSyscalls_NumbersOfTheLinuxABI|TestHostUsers|TestHostUsersFilesFirst|TestMemFS_RenameOntoAnExistingName|TestOSFSInterface|TestOSFSRootIsSlash|TestSharedImageInPlace|TestSharedMemoryImage|TestSharedMemoryWasiBoundsAtMemorySize|TestSyslogGoesToTheSyslogger|TestWasi_ChangesOfANameThatEndsInDots|TestWasi_FdDupEdgeCases|TestWasi_FdDupfdTakesTheLowestNumberFromMin|TestWasi_FdPathIsCanonical|TestWasi_HostFSNeedsASearchableRoot|TestWasi_HostFSRootContainment|TestWasi_MemFSTrailingSlash|TestWasi_OwnDescriptorNamesOfEveryPathOperation|TestWasi_OwnDescriptorNamesOfTheRootAndAClosedStream|TestWasi_PathChmodAndFilestatMode|TestWasi_PathRemoveDirectoryRejectsFile|TestWasi_ProcSpawnExecHookDenies|TestWasi_ProcSpawnLooksUpTheGuestsPath|TestWasi_ProcSpawnNotAProgram|TestWasi_ProcSpawnNotFound|TestWasi_RootDescriptorIsTheRootDirectory|TestWasi_SockSocketConnect|TestWasi_WholeHostGuestPaths|TestWasiErrnoOf)$' ./internal/codegen/
 
   # The WebAssembly specification test suite. The modules and the commands that do
   # not have the right outcome yet are listed in internal/spectest. The run on
-  # assembly is a job of its own, as it takes as long as the others together.
+  # assembly is a job of its own, as it is the longest part.
   test-spec-assembly:
     runs-on: ubuntu-latest
     steps:
