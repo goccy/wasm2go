@@ -2023,8 +2023,9 @@ type streamReader struct {
 	// ended a Read (io.EOF or its failure), reported once buf is taken.
 	buf []byte
 	end error
-	// reading is set from a request to the end of the Read it asks for,
-	// started once the goroutine runs, stopped once stop is called.
+	// reading is set from a request to the end of the Read it asks for, and
+	// during a read in its place (readInstead), started once the goroutine
+	// runs, stopped once stop is called.
 	reading, started, stopped bool
 	// waiters are the wakes of the waits for input, written to when the
 	// reader has some or is stopped.
@@ -2045,7 +2046,7 @@ func newStreamReader(src io.Reader, report func(error)) *streamReader {
 func (r *streamReader) request() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if len(r.buf) > 0 || r.end != nil || r.reading || r.stopped {
+	if r.busyLocked() {
 		return
 	}
 	r.reading = true
@@ -2054,6 +2055,27 @@ func (r *streamReader) request() {
 		go r.run()
 	}
 	r.asked <- struct{}{}
+}
+
+// readInstead calls read, which reads the stream without waiting, in the place
+// of a Read of the goroutine: not where request would ask for none.
+func (r *streamReader) readInstead(read func()) {
+	r.mu.Lock()
+	if r.busyLocked() {
+		r.mu.Unlock()
+		return
+	}
+	r.reading = true
+	r.mu.Unlock()
+	read()
+	r.mu.Lock()
+	r.reading = false
+	if r.started && r.stopped {
+		close(r.asked)
+	}
+	err := r.wakeLocked()
+	r.mu.Unlock()
+	r.report(err)
 }
 
 // run is the reader's goroutine: a Read for each request, until stop.
@@ -2084,10 +2106,19 @@ func (r *streamReader) run() {
 // count, or the end (io.EOF, a failure, os.ErrClosed for a stopped reader);
 // ok is false when it keeps nothing. Once its input is taken, one read finds
 // the end the Read ran into. The reads after it ask the stream again, which
-// can have input by then (a terminal after its end-of-file character).
+// can have input by then (a terminal after its end-of-file character). What
+// takes the last the reader keeps wakes the waits: one that began meanwhile has
+// asked for no Read.
 func (r *streamReader) take(bufs [][]byte) (n int, err error, ok bool) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer func() {
+		var wakeErr error
+		if ok && !r.busyLocked() {
+			wakeErr = r.wakeLocked()
+		}
+		r.mu.Unlock()
+		r.report(wakeErr)
+	}()
 	if len(r.buf) == 0 {
 		if r.end == nil && r.stopped {
 			// The stream's descriptors are closed.
@@ -2170,6 +2201,10 @@ func (r *streamReader) ready() bool {
 func (r *streamReader) busy() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.busyLocked()
+}
+
+func (r *streamReader) busyLocked() bool {
 	return r.reading || len(r.buf) > 0 || r.end != nil || r.stopped
 }
 
@@ -2649,9 +2684,9 @@ func streamPolled(stream any) bool {
 // What poll(2) is not asked about (source) is ready as it says, and poll(2)
 // is asked about the stream of one that is not and has one, except while a
 // reader has a Read of it in progress, which takes the input poll(2) would
-// report. poll(2) is asked about the descriptor numbers, which nothing holds
-// open meanwhile: the guest's close of an entry's last slot wakes the wait
-// (closeWasiOpen). A stream of the
+// report or, asked for during the wait, has reported. poll(2) is asked about
+// the descriptor numbers, which nothing holds open meanwhile: the guest's
+// close of an entry's last slot wakes the wait (closeWasiOpen). A stream of the
 // embedder's (an instance's standard stream), which it can close as the
 // guest waits for it, is waited for on a duplicate of its descriptor held
 // for the wait, so that the wait never asks about another file that gets
@@ -2720,7 +2755,12 @@ func waitHostReady(set []hostWaitFD, until time.Time, wake *wasiWake) error {
 	ready, hungUp := got[:len(fds)], got[len(fds):]
 	err := hostWaitReady(fds, wants, ready, hungUp, until, wakeFD)
 	for k, r := range ready {
-		set[at[k]].ready, set[at[k]].hungUp = r, hungUp[k]
+		e := &set[at[k]]
+		e.ready, e.hungUp = r, hungUp[k]
+		if reader, isReader := e.source.(*streamReader); isReader && reader.busy() {
+			// A Read asked for meanwhile takes what poll(2) found.
+			e.ready = reader.ready()
+		}
 	}
 	return errors.Join(err, closeDups())
 }
@@ -2752,7 +2792,9 @@ func waitWake(until time.Time, wake *wasiWake) {
 // the wait ends as well when a signal is posted to the guest, and
 // interrupted reports that the call is to report one, or when an entry of
 // set is closed (its last slot is cleared). The call takes a wake pipe of
-// the instance's for the wait.
+// the instance's for the wait. A reader without a stream for poll(2) is asked
+// for a Read once it has the wake: nothing would end the wait if one ended
+// before and another thread took its input.
 func (w *WasiStubs) waitHostInterruptibly(m *Module, call string, set []hostWaitFD, until time.Time) (interrupted bool, err error) {
 	wk, err := w.wakeFor(set)
 	if err != nil {
@@ -2764,6 +2806,9 @@ func (w *WasiStubs) waitHostInterruptibly(m *Module, call string, set []hostWait
 		}
 		if e.source != nil {
 			e.source.addWaiter(wk)
+		}
+		if reader, isReader := e.source.(*streamReader); isReader && e.stream == nil {
+			reader.request()
 		}
 	}
 	given := false
@@ -8241,24 +8286,24 @@ func (w *WasiStubs) fdPrestatGet(m *Module, abi wasiABI, fd int32, ptr uint64) i
 }
 
 func (w *WasiStubs) Fd_prestat_dir_name(m *Module, fd, buf, buflen int32) int32 {
-	return w.fdPrestatDirName(m, fd, zext(buf), int64(buflen))
+	return w.fdPrestatDirName(m, fd, zext(buf), zext(buflen))
 }
 
 // Fd_prestat_dir_name64 is Fd_prestat_dir_name for a memory64 guest.
 func (w *WasiStubs) Fd_prestat_dir_name64(m *Module, fd, buf, buflen int64) int32 {
-	return w.fdPrestatDirName(m, int32(fd), uint64(buf), buflen)
+	return w.fdPrestatDirName(m, int32(fd), uint64(buf), uint64(buflen))
 }
 
 // fdPrestatDirName is the body of Fd_prestat_dir_name and
 // Fd_prestat_dir_name64.
-func (w *WasiStubs) fdPrestatDirName(m *Module, fd int32, buf uint64, buflen int64) int32 {
+func (w *WasiStubs) fdPrestatDirName(m *Module, fd int32, buf, buflen uint64) int32 {
 	if fd != wasiPreopenFD || !w.preopened(fd) {
 		return _wasiEBADF
 	}
-	if buflen < 1 {
+	if buflen == 0 {
 		return _wasiESUCCESS
 	}
-	out := w.memBytes(m, buf, uint64(buflen))
+	out := w.memBytes(m, buf, buflen)
 	if out == nil {
 		return _wasiEFAULT
 	}
@@ -8910,6 +8955,7 @@ func (w *WasiStubs) Fd_pread64(m *Module, fd, iovs, iovsLen, offset, nreadPtr in
 // buffers of the iovecs from offset in the file, and stops at the end of
 // the file, at an error or at a short read.
 func (w *WasiStubs) fdPread(m *Module, abi wasiABI, fd int32, iovs, iovsLen uint64, offset int64, nreadPtr uint64) int32 {
+	w.endUnregistered()
 	if offset < 0 {
 		return _wasiEINVAL
 	}
@@ -8945,6 +8991,7 @@ func (w *WasiStubs) Fd_pwrite64(m *Module, fd, iovs, iovsLen, offset, nwrittenPt
 // fdPwrite is the body of Fd_pwrite and Fd_pwrite64: it writes the
 // buffers of the iovecs from offset in the file, and stops at an error.
 func (w *WasiStubs) fdPwrite(m *Module, abi wasiABI, fd int32, iovs, iovsLen uint64, offset int64, nwrittenPtr uint64) int32 {
+	w.endUnregistered()
 	if offset < 0 {
 		return _wasiEINVAL
 	}
@@ -11895,6 +11942,7 @@ func (w *WasiStubs) randomGet(m *Module, buf, bufLen uint64) int32 {
 }
 
 func (w *WasiStubs) Sched_yield(m *Module) int32 {
+	w.endIfStopped()
 	runtime.Gosched()
 	return _wasiESUCCESS
 }
@@ -12164,12 +12212,7 @@ func (w *WasiStubs) pollOneoff(m *Module, abi wasiABI, inPtr, outPtr, nsubs, nev
 		// which then ends with nothing.
 		e := hostWaitFD{source: reader}
 		if file, isFile := reader.hostFile(); isFile {
-			// Asked for a Read only once poll(2) has found the descriptor
-			// without input (askReaders).
 			e.stream, e.want = file, hostWantInput
-		} else {
-			// Asked for input from here on: what it reads ends the wait.
-			reader.request()
 		}
 		addEntry(i, probeKey{op: op}, e)
 	}
@@ -12190,22 +12233,26 @@ func (w *WasiStubs) pollOneoff(m *Module, abi wasiABI, inPtr, outPtr, nsubs, nev
 		hostErr = waitHostReady(hostSet, time.Now(), nil)
 		markHost()
 	}
-	// askReaders asks the readers of descriptors of the host's in blocking
-	// mode for a Read where poll(2) found no input: what the Read takes ends
-	// the wait, as does the end of a FIFO's input, which poll(2) does not
-	// report everywhere (hostPollReportsFIFOEnd). Input that is there stays
-	// in the descriptor, where this call and the next count it and a read
-	// takes it, instead of being in flight in a Read that has taken it and
-	// not yet kept it. (In non-blocking mode the descriptor is read without
-	// the reader once a Read it has in progress ends: readThroughReader.)
-	if hostErr == nil {
+	// askReaders asks the readers that are not ready for a Read, of a
+	// descriptor of the host's in blocking mode where poll(2) found no
+	// input: what the Read takes ends the wait, as does the end of a FIFO's
+	// input, which poll(2) does not report everywhere
+	// (hostPollReportsFIFOEnd). Input that is there stays in the descriptor,
+	// where this call and the next count it and a read takes it, instead of
+	// being in flight in a Read that has taken it and not yet kept it. (In
+	// non-blocking mode the descriptor is read without the reader once a Read
+	// it has in progress ends: readThroughReader.)
+	askReaders := func() {
 		for _, e := range hostSet {
-			if reader, isReader := e.source.(*streamReader); isReader && e.stream != nil && !e.ready {
+			if reader, isReader := e.source.(*streamReader); isReader && !e.ready {
 				if _, nonblocking := reader.nonblockingFile(); !nonblocking {
 					reader.request()
 				}
 			}
 		}
+	}
+	if hostErr == nil {
+		askReaders()
 	}
 
 	// The call blocks the guest when nothing is ready yet and there is
@@ -12248,6 +12295,8 @@ func (w *WasiStubs) pollOneoff(m *Module, abi wasiABI, inPtr, outPtr, nsubs, nev
 			return true
 		}
 		for {
+			// Another thread can have taken what the last Read took in.
+			askReaders()
 			if hostErr = waitHostReady(hostSet, until, wk); hostErr != nil {
 				return true
 			}
@@ -13860,8 +13909,8 @@ func (w *WasiStubs) connectSocket(m *Module, call string, op *wasiOpen, host *os
 // host's connect(2) was interrupted by a signal of the host process (the Go
 // runtime's own; darwin restarts no connect, nor Linux one with a send
 // timeout), and the connection goes on in the host (connectSocket waits for
-// it). The host closes a socket the guest
-// closes meanwhile once the connect has returned.
+// it; hostConnect makes one that does not go on again). The host closes a
+// socket the guest closes meanwhile once the connect has returned.
 func (w *WasiStubs) connectInTheHost(m *Module, call string, op *wasiOpen, host *os.File, a wasiSockAddr, hostPath string, started *error) (errno int32, interrupted bool) {
 	op.mu.Lock()
 	c := op.sock.connecting
@@ -21224,8 +21273,8 @@ func (w *WasiStubs) endIfStopped() {
 // endUnregistered ends the guest's thread when the instance is to stop
 // (endIfStopped), and the guest by a pending signal it would never take, not
 // having registered for signals (unregisteredEnd). The host calls fd_read,
-// fd_write, poll_oneoff and the proc_ ones call it first; a blocking call
-// looks again when it begins and ends.
+// fd_write, fd_pread, fd_pwrite, poll_oneoff and the proc_ ones call it first;
+// a blocking call looks again when it begins and ends.
 func (w *WasiStubs) endUnregistered() {
 	w.endIfStopped()
 	w.sig.mu.Lock()
@@ -21284,10 +21333,11 @@ func (w *WasiStubs) readStream(m *Module, call string, op *wasiOpen, src io.Read
 // poll(2), whose wait for a FIFO does
 // not end at the close of its last writer where poll(2) does not report the
 // end of its input (hostPollReportsFIFOEnd). A non-blocking read
-// (nonblocking) reports EAGAIN when there is nothing, which the Read r is
-// asked for, or the input poll(2) finds, ends the wait of a poll for; a
-// blocking one waits for it, and a signal posted to the guest meanwhile
-// ends the wait with EINTR. What there is when the signal ends the wait is
+// (nonblocking) reads what poll(2) finds in a descriptor in blocking mode in
+// the place of r (readInstead), and reports EAGAIN when there is nothing,
+// which the Read r is asked for, or the input poll(2) finds, ends the wait of
+// a poll for; a blocking one waits for it, and a signal posted to the guest
+// meanwhile ends the wait with EINTR. What there is when the signal ends the wait is
 // read all the same, as read(2) returns the input there to a process with a
 // signal pending; a Read that returns later keeps its input for the next
 // read. The wait holds no turn: the reads it wakes each take what there is,
@@ -21306,22 +21356,30 @@ func (w *WasiStubs) readThroughReader(m *Module, call string, op *wasiOpen, src 
 			n, errno = w.readNow(call, op, file, bufs)
 			return n, errno, errno != _wasiEAGAIN
 		}
-		return 0, _wasiESUCCESS, false
+		if file, isFile := r.hostFile(); isFile && nonblocking {
+			r.readInstead(func() {
+				var again, tried bool
+				n, again, errno, tried = w.readHostAttempt(m, call, op, file, bufs, false, false, 0)
+				served = tried && !again
+			})
+		}
+		return n, errno, served
 	}
 	for {
 		if n, errno, served := now(); served {
 			return n, errno
 		}
-		set := []hostWaitFD{{source: r, op: op}}
+		e := hostWaitFD{source: r, op: op}
 		if file, direct := r.directFile(); direct {
-			set = append(set, hostWaitFD{stream: file, want: hostWantInput, op: op})
-		} else {
-			r.request()
+			e.stream, e.want = file, hostWantInput
 		}
 		if nonblocking {
+			if e.stream == nil {
+				r.request()
+			}
 			return 0, _wasiEAGAIN
 		}
-		interrupted, err := w.waitHostInterruptibly(m, call, set, time.Time{})
+		interrupted, err := w.waitHostInterruptibly(m, call, []hostWaitFD{e}, time.Time{})
 		if err != nil {
 			return 0, w.guestErrno(call, err)
 		}

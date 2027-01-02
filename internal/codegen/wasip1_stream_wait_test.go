@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -901,6 +902,49 @@ func TestInputAReadInProgressTakes(t *testing.T) {
 	}
 }
 
+// A read of a FIFO that does not wait takes the input there is when no Read of
+// the FIFO's reader is in progress, and the input and the end that a poll found.
+func TestWasi_ANonBlockingReadTakesTheInputOfAFIFO(t *testing.T) {
+	dir := t.TempDir()
+	path := makeFIFO(t, dir)
+	w, m := newTestStubs(t, dir)
+	closeAllAtCleanup(t, w)
+	fd, errno := w.pathOpen(m, "fifo", 0, 0, 1<<1, wasiFdflagNonblock)
+	if errno != _wasiESUCCESS {
+		t.Fatalf("open errno=%d", errno)
+	}
+	writer, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeAtEnd(t, writer)
+	poll := func() {
+		t.Helper()
+		writeSubFd(m, pollSubsOff, 7, 1, fd)
+		wantUserdata(t, pollUserdata(t, w, m, 1), 7)
+	}
+	read := func(want string, wantRC int32) {
+		t.Helper()
+		if got, rc := readWithin(t, w, m, fd, 16); rc != wantRC || got != want {
+			t.Fatalf("read = %q rc=%d, want %q rc=%d", got, rc, want, wantRC)
+		}
+	}
+	write(t, writer, "1")
+	read("1", _wasiESUCCESS)
+	read("", _wasiEAGAIN)
+	write(t, writer, "2") // for the Read that the last read has asked for
+	poll()
+	read("2", _wasiESUCCESS)
+	write(t, writer, "3")
+	poll()
+	read("3", _wasiESUCCESS)
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	poll()
+	read("", _wasiESUCCESS)
+}
+
 // A poll of a FIFO read through its reader ends with input the reader
 // does not take: its Read asked for by the poll ended with nothing, as one
 // does when the description is put in non-blocking mode meanwhile.
@@ -935,16 +979,127 @@ func TestWasi_PollOfAFIFOWhoseReadEndedWithNothing(t *testing.T) {
 	op.mu.Unlock()
 	written := make(chan error, 1)
 	whenBlocked(w, func() {
+		merr := setHostNonblock(op.f, true)
 		r.mu.Lock()
 		r.reading = false
 		err := r.wakeLocked()
 		r.mu.Unlock()
 		_, werr := writer.WriteString("q")
-		written <- errors.Join(err, werr)
+		written <- errors.Join(merr, err, werr)
 	})
 	writeSubFd(m, pollSubsOff, 7, 1, fd)
 	wantUserdata(t, pollUserdata(t, w, m, 1), 7)
 	if err := within(t, "the write", written); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A poll asks the reader of a stream for another Read when another thread has
+// taken the input of the last one: it ends with the end of the input.
+func TestWasi_APollAsksAgainOnceAnotherThreadHasRead(t *testing.T) {
+	streams := map[string]io.Reader{"a stream of the embedder's": struct{ io.Reader }{}}
+	if !hostPollReportsFIFOEnd {
+		fifo, err := os.OpenFile(makeFIFO(t, t.TempDir()), os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		closeAtEnd(t, fifo)
+		streams["a FIFO"] = fifo
+	}
+	for name, stream := range streams {
+		t.Run(name, func(t *testing.T) {
+			w, m := newProcTestStubs(t)
+			w.cfg.Stdin = stream
+			// The Reads that the poll asks for are the test's.
+			r := w.inputReader(entryOf(t, w, 0), stream)
+			r.started = true
+			endRead := func(end error) error {
+				r.mu.Lock()
+				defer r.mu.Unlock()
+				r.end, r.reading = end, false
+				return r.wakeLocked()
+			}
+			ended := make(chan error, 1)
+			whenBlocked(w, func() {
+				<-r.asked
+				err := endRead(nil)
+				<-r.asked
+				ended <- errors.Join(err, endRead(io.EOF))
+			})
+			writeSubFd(m, pollSubsOff, 7, 1, 0)
+			wantUserdata(t, pollUserdata(t, w, m, 1), 7)
+			if err := within(t, "the Read", ended); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// A blocking wait for a reader asks it for a Read, and one that has found input
+// there, for which it asks for none, is woken when another thread takes it.
+func TestAWaitForAReaderIsNotLeftWithoutARead(t *testing.T) {
+	w, m := newProcTestStubs(t)
+	r := newStreamReader(strings.NewReader("xy"), func(err error) {
+		if err != nil {
+			t.Error(err)
+		}
+	})
+	t.Cleanup(r.stop)
+	interrupted, err := w.waitHostInterruptibly(m, "test", []hostWaitFD{{source: r}}, time.Now().Add(waitLimit))
+	if interrupted || err != nil || !r.ready() {
+		t.Fatalf("interrupted %v, %v, the reader has input: %v", interrupted, err, r.ready())
+	}
+	wk := newChannelWake()
+	r.addWaiter(wk)
+	for range "xy" {
+		select {
+		case <-wk.ch:
+			t.Fatal("woken with input left")
+		default:
+		}
+		if n, err, ok := r.take([][]byte{make([]byte, 1)}); n != 1 || err != nil || !ok {
+			t.Fatalf("take = %d, %v, %v", n, err, ok)
+		}
+	}
+	within(t, "the wait", wk.ch)
+}
+
+// lookedAt is a stream that calls look when a wait looks at it.
+type lookedAt struct {
+	*os.File
+	look func()
+}
+
+func (s lookedAt) SyscallConn() (syscall.RawConn, error) {
+	s.look()
+	return s.File.SyscallConn()
+}
+
+// Input does not make a descriptor ready that its reader is asked to read once
+// the wait has looked at the reader: the Read takes it.
+func TestInputAReadAskedForMeanwhileTakes(t *testing.T) {
+	in, out, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeAtEnd(t, in)
+	closeAtEnd(t, out)
+	write(t, out, "x")
+	for _, ended := range []bool{false, true} {
+		reader := &streamReader{}
+		set := []hostWaitFD{
+			{source: reader, stream: in, want: hostWantInput},
+			{stream: lookedAt{out, func() {
+				if reader.reading = !ended; ended {
+					reader.buf = []byte("y")
+				}
+			}}, want: hostWantFailure},
+		}
+		if err := waitHostReady(set, time.Now(), nil); err != nil {
+			t.Fatal(err)
+		}
+		if set[0].ready != ended {
+			t.Errorf("the Read has ended %v: ready = %v", ended, set[0].ready)
+		}
 	}
 }

@@ -2508,21 +2508,10 @@ func atomicWait(m *Module, ea uint64, timeout int64, stillEqual func() bool) int
 		// treat it as not-equal rather than parking forever.
 		return 1
 	}
-	m.threads.parkMu.Lock()
-	if end := m.threads.end; end != nil {
-		m.threads.parkMu.Unlock()
-		panic(end)
-	}
-	if !stillEqual() {
-		m.threads.parkMu.Unlock()
+	ch := m.threads.park(ea, stillEqual)
+	if ch == nil {
 		return 1
 	}
-	ch := make(chan struct{})
-	if m.threads.parked == nil {
-		m.threads.parked = make(map[uint64][]chan struct{})
-	}
-	m.threads.parked[ea] = append(m.threads.parked[ea], ch)
-	m.threads.parkMu.Unlock()
 	if hook := m.threads.parkedHook; hook != nil {
 		hook <- ea
 	}
@@ -3000,6 +2989,26 @@ func (p *threadPool) agentEnded(agent *Module) {
 	if ended != nil {
 		ended(agent)
 	}
+}
+
+// park makes a waiter on ea if stillEqual holds, and returns nil if not. It
+// panics with the end of the instance once it has ended (stop). The lock is
+// free again also if stillEqual faults.
+func (p *threadPool) park(ea uint64, stillEqual func() bool) chan struct{} {
+	p.parkMu.Lock()
+	defer p.parkMu.Unlock()
+	if p.end != nil {
+		panic(p.end)
+	}
+	if !stillEqual() {
+		return nil
+	}
+	ch := make(chan struct{})
+	if p.parked == nil {
+		p.parked = make(map[uint64][]chan struct{})
+	}
+	p.parked[ea] = append(p.parked[ea], ch)
+	return ch
 }
 
 // wake releases up to count waiters on ea and reports how many it woke.

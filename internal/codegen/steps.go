@@ -10,6 +10,7 @@ import (
 	"text/template"
 
 	"github.com/goccy/wasm2go/internal/ssa"
+	"github.com/goccy/wasm2go/internal/wasm"
 )
 
 // The step budget (Options.StepBudget): the generated code counts its
@@ -87,10 +88,53 @@ func (t *translator) renderRuntime(name, text string, data any) ([]byte, error) 
 }
 
 // startsThreads reports whether the code can start threads: it can ask for one,
-// and has what one runs.
+// and has what one runs and the memory it needs (threadsError).
 func (t *translator) startsThreads() bool {
 	_, ok := t.funcExport("wasi_thread_start")
-	return ok && slices.ContainsFunc(t.mod.Imports, importHandledInternally)
+	return ok && len(t.mod.MemorySpace()) > 0 && slices.ContainsFunc(t.mod.Imports, importHandledInternally)
+}
+
+// threadsError reports why the threads of a module that imports thread-spawn
+// cannot be translated: it calls thread-spawn without a memory, whose fields of
+// the instance hold the threads, or a type is not that of the helper
+// threadSpawn or of what it calls.
+func (t *translator) threadsError() error {
+	if !slices.ContainsFunc(t.mod.Imports, importHandledInternally) {
+		return nil
+	}
+	arg := wasm.ValI32
+	if t.threadStartArg64() {
+		arg = wasm.ValI64
+	}
+	if start, _ := t.funcExport("wasi_thread_start"); t.startsThreads() && !slices.Equal(t.mod.FuncTypeOf(start).Params, []wasm.ValType{wasm.ValI32, arg}) {
+		return fmt.Errorf("export wasi_thread_start: its parameters are not (i32, %s)", arg)
+	}
+	used, err := t.usedFuncs()
+	if err != nil {
+		return err
+	}
+	for _, exp := range t.mod.Exports {
+		if exp.Kind == wasm.ExportFunc && (t.opts.EntryExports == nil || slices.Contains(t.opts.EntryExports, exp.Name)) {
+			used = append(used, exp.Index)
+		}
+	}
+	if t.mod.Start != nil {
+		used = append(used, *t.mod.Start)
+	}
+	for _, funcIdx := range used {
+		imp, ok := t.mod.FuncImport(funcIdx)
+		if !ok || !importHandledInternally(imp) {
+			continue
+		}
+		if len(t.mod.MemorySpace()) == 0 {
+			return fmt.Errorf("import %s.%s: threads need a memory", imp.Module, imp.Name)
+		}
+		ft := t.mod.Types[imp.TypeIdx]
+		if !slices.Equal(ft.Params, []wasm.ValType{arg}) || len(ft.Results) > 0 && !slices.Equal(ft.Results, []wasm.ValType{wasm.ValI32}) {
+			return fmt.Errorf("import %s.%s: its type is not (%s) -> (i32)", imp.Module, imp.Name, arg)
+		}
+	}
+	return nil
 }
 
 // stepBudgetType is the step runtime's shared-state type, as the

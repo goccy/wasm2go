@@ -1129,10 +1129,18 @@ func hostAccept(fd int) (conn int, again bool, err error) {
 // hostConnect starts connecting socket fd to a (connect(2)), which does not
 // wait: EINPROGRESS for a connection that is not made at once. For a of
 // family 0 it gives the host AF_UNSPEC, which package syscall has no
-// address of.
+// address of. On a description in blocking mode connect(2) waits, and a
+// signal of the host process can interrupt it (EINTR): the host goes on with
+// the connection, but for one of a Unix-domain socket, which waited for room
+// in the listener's backlog (Linux) and has started nothing. That one is made
+// again, with the whole send timeout.
 func hostConnect(fd int, a wasiSockAddr, hostPath string) error {
 	if a.family != 0 {
-		return os.NewSyscallError("connect", syscall.Connect(fd, hostSockaddr(a, hostPath)))
+		err := syscall.Connect(fd, hostSockaddr(a, hostPath))
+		for err == syscall.EINTR && a.family == wasiSockFamilyUnix {
+			err = syscall.Connect(fd, hostSockaddr(a, hostPath))
+		}
+		return os.NewSyscallError("connect", err)
 	}
 	unspec := syscall.RawSockaddr{Family: syscall.AF_UNSPEC}
 	_, _, errno := syscall.Syscall(hostSysConnect, uintptr(fd), uintptr(unsafe.Pointer(&unspec)), unsafe.Sizeof(unspec))
@@ -1147,7 +1155,12 @@ func hostConnect(fd int, a wasiSockAddr, hostPath string) error {
 // connect), SO_ERROR gives the failure, and with none, getpeername tells a
 // connection made from one still under way. It is asked for the peer first:
 // macOS has EINVAL for one that failed, whose failure SO_ERROR then gives.
+// SO_ERROR gives a failure once: when another reader has taken it, the
+// hang-up of the socket (POLLHUP) tells on Linux that it is not connecting any
+// more. It is asked for first: on macOS a connection made hangs up, too, once
+// the peer has closed it, and the peer is known then.
 func hostConnectDone(fd int) (again bool, err error) {
+	hungUp := hostHungUp(uintptr(fd))
 	_, noPeer := syscall.Getpeername(fd)
 	failure, err := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_ERROR)
 	if err != nil {
@@ -1162,6 +1175,10 @@ func hostConnectDone(fd int) (again bool, err error) {
 		case nil:
 			return false, nil
 		case syscall.ENOTCONN:
+			if hungUp {
+				// as another connect(2) of the socket reports it
+				return false, os.NewSyscallError("connect", syscall.ECONNABORTED)
+			}
 			return true, nil
 		default:
 			return false, os.NewSyscallError("getpeername", noPeer)

@@ -82,24 +82,9 @@ func (t *translator) findFuncrefs() error {
 		ft := t.mod.Types[imp.TypeIdx]
 		return slices.ContainsFunc(slices.Concat(ft.Params, ft.Results), mayBeFunc)
 	}) {
-		var used []uint32
-		for _, seg := range t.mod.Elements {
-			used = append(used, seg.FuncIdxs...)
-		}
-		for _, g := range t.mod.Globals {
-			if funcIdx, ok := g.InitFunc(); ok {
-				used = append(used, funcIdx)
-			}
-		}
-		for i, fn := range t.mod.Functions {
-			if !t.funcReachable(t.mod.NumImportedFuncs + uint32(i)) {
-				continue
-			}
-			funcs, err := scanDirectCalls(fn.Body, t.mod.NumImportedFuncs)
-			if err != nil {
-				return err
-			}
-			used = append(used, funcs...)
+		used, err := t.usedFuncs()
+		if err != nil {
+			return err
 		}
 		for _, funcIdx := range used {
 			imp, ok := t.mod.FuncImport(funcIdx)
@@ -120,6 +105,32 @@ func (t *translator) findFuncrefs() error {
 		}
 	}
 	return nil
+}
+
+// usedFuncs returns the indexes of the functions, imported ones included, that
+// the element segments, the initial values of the globals and the code of the
+// output name.
+func (t *translator) usedFuncs() ([]uint32, error) {
+	var used []uint32
+	for _, seg := range t.mod.Elements {
+		used = append(used, seg.FuncIdxs...)
+	}
+	for _, g := range t.mod.Globals {
+		if funcIdx, ok := g.InitFunc(); ok {
+			used = append(used, funcIdx)
+		}
+	}
+	for i, fn := range t.mod.Functions {
+		if !t.funcReachable(t.mod.NumImportedFuncs + uint32(i)) {
+			continue
+		}
+		funcs, err := scanDirectCalls(fn.Body, t.mod.NumImportedFuncs)
+		if err != nil {
+			return nil, err
+		}
+		used = append(used, funcs...)
+	}
+	return used, nil
 }
 
 // callsOthers reports whether a call through a table can find a function of

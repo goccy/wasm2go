@@ -487,6 +487,9 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 			return Result{}, fmt.Errorf("import %s.%s: the wasi runtime has no function of this name and type%s", imp.Module, imp.Name, hint)
 		}
 	}
+	if err := t.threadsError(); err != nil {
+		return Result{}, err
+	}
 	// GrowMemory and ReleaseMemory (see emitExportWrappers) call these
 	// helpers, and the helpers are emitted before the wrappers are built.
 	if len(m.MemorySpace()) > 0 {
@@ -3181,7 +3184,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 	// base) can launch agents without reaching into this package. The field
 	// follows the module's start_arg (threadStart64 for an i64 one, see
 	// threadStartArg64), matching the struct declaration.
-	if start, ok := t.funcExport("wasi_thread_start"); ok {
+	if start, _ := t.funcExport("wasi_thread_start"); t.startsThreads() {
 		arg64 := t.threadStartArg64()
 		threadStartField := "threadStart"
 		if arg64 {
@@ -3204,13 +3207,11 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 				Lhs: []ast.Expr{t.fieldRef("stepsLeft"), t.fieldRef("stepsSlice")},
 				Rhs: []ast.Expr{intLit(0), intLit(0)},
 			}}, call...)
-			if t.startsThreads() {
-				call = append([]ast.Stmt{&ast.DeferStmt{
-					Call: &ast.CallExpr{Fun: t.helperRef("stepsThreadEnd"), Args: []ast.Expr{newID("m")}},
-				}}, call...)
-			}
+			call = append([]ast.Stmt{&ast.DeferStmt{
+				Call: &ast.CallExpr{Fun: t.helperRef("stepsThreadEnd"), Args: []ast.Expr{newID("m")}},
+			}}, call...)
 		}
-		if len(call) > 1 {
+		if len(call) > 1 || len(t.mod.FuncTypeOf(start).Results) > 0 { // nobody takes a result
 			argType := "int32"
 			if arg64 {
 				argType = "int64"
