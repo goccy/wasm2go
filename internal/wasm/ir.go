@@ -1,6 +1,9 @@
 package wasm
 
-import "fmt"
+import (
+	"fmt"
+	"slices"
+)
 
 // ValType is a wasm value type.
 type ValType byte
@@ -202,6 +205,27 @@ type Import struct {
 type Tag struct {
 	Attribute byte
 	TypeIdx   uint32 // index into Types; params are the exception's operand types
+	// Shared is set by the translator, for a tag that others than the instance
+	// have: an imported one, or one that an accessor returns.
+	Shared bool
+}
+
+// TagSpace returns the module's tag index space: the imported tags, then the
+// defined ones.
+func (m *Module) TagSpace() []Tag {
+	var out []Tag
+	for _, imp := range m.Imports {
+		if imp.Kind == ImportTag {
+			out = append(out, imp.Tag)
+		}
+	}
+	return append(out, m.Tags...)
+}
+
+// SharesTags reports whether others than the instance have one of its tags, so
+// that it can have exceptions in common with them.
+func (m *Module) SharesTags() bool {
+	return slices.ContainsFunc(m.TagSpace(), func(tag Tag) bool { return tag.Shared })
 }
 
 // ExportKind selects the kind of an export.

@@ -1100,12 +1100,13 @@ func (em *ssaEmitter) emitOp(v *ssa.Value, emit func(*ssa.Value) (ast.Expr, erro
 		return em.emitCallIndirect(v, emit)
 	case ssa.OpHelperCall:
 		return em.emitHelperCall(v, emit)
-	case ssa.OpAtomicCall:
+	case ssa.OpAtomicCall, ssa.OpTagCall:
 		// Module-aware helper: helper(m, args...). The helpers live with
-		// memoryCopy et al and go through useHelper/helperRef.
+		// memoryCopy et al and go through useHelper/helperRef, but those of
+		// OpTagCall are in linkedtags.go.txt.
 		name, ok := v.Aux.(string)
 		if !ok || name == "" {
-			return nil, fmt.Errorf("ssa emit: OpAtomicCall without name aux")
+			return nil, fmt.Errorf("ssa emit: %s without name aux", v.Op)
 		}
 		// Full-width loads/stores and every read-modify-write skip the
 		// helper chain and are emitted in line; see emit_memops.go.
@@ -1114,7 +1115,9 @@ func (em *ssaEmitter) emitOp(v *ssa.Value, emit func(*ssa.Value) (ast.Expr, erro
 		} else if done {
 			return expr, nil
 		}
-		em.useHelper(name)
+		if v.Op == ssa.OpAtomicCall {
+			em.useHelper(name)
+		}
 		args := []ast.Expr{newID("m")}
 		for _, a := range v.Args {
 			e, err := emit(a)
@@ -1827,7 +1830,7 @@ func runtimeValue(v *ssa.Value) bool {
 	switch v.Op {
 	case ssa.OpParam, ssa.OpPhi, ssa.OpLocalGet, ssa.OpGlobalGet,
 		ssa.OpCallDirect, ssa.OpCallImport, ssa.OpCallIndirect,
-		ssa.OpHelperCall, ssa.OpAtomicCall, ssa.OpMemSize, ssa.OpMemGrow,
+		ssa.OpHelperCall, ssa.OpAtomicCall, ssa.OpTagCall, ssa.OpMemSize, ssa.OpMemGrow,
 		// Comparisons are emitted as b2i32 calls, and the unsigned
 		// right shift converts a constant operand with a helper call.
 		ssa.OpEq32, ssa.OpEq64, ssa.OpNe32, ssa.OpNe64,
