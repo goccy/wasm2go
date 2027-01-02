@@ -263,7 +263,7 @@ type Result struct {
 	// GoBodies has the indexes of the functions that call one with several
 	// results, of those that use references, and of those in a cycle of tail
 	// calls: the asm bundle keeps their Go bodies on every GOARCH. So it does
-	// for leavesOfTables without loops and vectors, as a table has Go values,
+	// for leavesOfTables without vectors, as a table has Go values,
 	// whose calls pass arguments in registers: assembly would only add a
 	// wrapper, which puts them on the stack.
 	GoBodies map[uint32]bool
@@ -571,6 +571,7 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	if decl := t.emitLargeConstsDecl(t.currentChunk); decl != nil {
 		out.Decls = append(out.Decls, decl)
 	}
+	out.Decls = append(out.Decls, f16RoundingDecl(bodyDecls)...)
 
 	// Export wrappers.
 	exports, exportDecls, err := t.emitExportWrappers()
@@ -3601,6 +3602,10 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32) (body *ast.BlockStmt, err
 	if !t.accessesHaveLines() && pass.RecognizeF16Store(ssaFn) {
 		pass.DCE(ssaFn)
 	}
+	// The assembly of a function with vectors has no such operation.
+	if !vecasm.HasVectors(ssaFn) && pass.ConvertToF16(ssaFn) {
+		pass.DCE(ssaFn)
+	}
 	// Idiom rewrites above delete the phis that justified their branch
 	// diamonds; fold the emptied control structure so the conditions
 	// die too. Fixpoint with DCE: an inner fold empties the enclosing
@@ -3627,11 +3632,10 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32) (body *ast.BlockStmt, err
 	if err := ssa.Verify(ssaFn); err != nil {
 		return nil, fmt.Errorf("%w: post-opt verify: %w", lower.ErrSSAUnsupported, err)
 	}
-	if len(ssa.BackEdges(ssaFn)) > 0 || slices.ContainsFunc(ssaFn.Blocks, func(b *ssa.Block) bool {
+	if slices.ContainsFunc(ssaFn.Blocks, func(b *ssa.Block) bool {
 		return slices.ContainsFunc(b.Values, func(v *ssa.Value) bool { return v.Type == ssa.TypeV128 })
 	}) {
-		// What the asm bundle does better than the Go compiler is worth more than
-		// a wrapper here: vectors, and conversions to half floats in a loop.
+		// Assembly for vectors is worth more than a wrapper.
 		delete(t.goBodies, funcIdx)
 	}
 	for _, b := range ssaFn.Blocks {
@@ -4473,7 +4477,7 @@ func (t *translator) emitHelpers() ([]ast.Decl, error) {
 	}
 	// Build the set of helper-function names defined in helpers.go so
 	// we can resolve transitive dependencies between helpers (e.g.
-	// i32_div_u_s calls i32_div_u, mstore8 references store8, ...).
+	// i32_rem_u_s calls i32_rem_u, mstore8 references store8, ...).
 	helperNames := map[string]bool{}
 	for _, decl := range t.helpersFile.Decls {
 		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil {
@@ -4561,7 +4565,7 @@ func (t *translator) emitHelpers() ([]ast.Decl, error) {
 		// In multi-package mode helpers live in `base` and must be exported
 		// to be callable from chunk packages. Rename the function, any
 		// `m.memory`/`m.maxMem` field accesses, and any bare-name calls
-		// to other helpers (e.g. i32_div_u_s → i32_div_u) in the body
+		// to other helpers (e.g. i32_rem_u_s → i32_rem_u) in the body
 		// to their capitalized form. The rewrite set also carries the wasmExc
 		// TYPE name so the EH helpers (wasm_catch/wasm_throw) reference the
 		// exported `WasmExc` in both their SIGNATURE and BODY — matching the

@@ -707,16 +707,16 @@ func (em *ssaEmitter) blockValueStmts(f *ssa.Func, blk *ssa.Block, hoist map[ssa
 		}
 		out = append(out, pre...)
 		out = append(out, em.stepsBeforeCall(v)...)
-		if hoist[v.ID] {
+		if stmt, err := em.emitInPlace(v, emit); err != nil {
+			return nil, err
+		} else if stmt != nil {
+			out = append(out, stmt)
+		} else if hoist[v.ID] {
 			rhs, err := em.emitOp(v, emit)
 			if err != nil {
 				return nil, err
 			}
-			out = append(out, &ast.AssignStmt{
-				Tok: token.ASSIGN,
-				Lhs: []ast.Expr{newID(varNameForValue(v))},
-				Rhs: []ast.Expr{em.untypedInt(v, rhs)},
-			})
+			out = append(out, assign(newID(varNameForValue(v)), em.untypedInt(v, rhs)))
 		} else if v.HasSideEffect() {
 			stmt, err := em.emitSideEffectStmt(v, emit)
 			if err != nil {
@@ -1906,6 +1906,130 @@ func (em *ssaEmitter) emitHelperCall(v *ssa.Value, emit func(*ssa.Value) (ast.Ex
 		args[i] = e
 	}
 	return &ast.CallExpr{Fun: em.helperRef(name), Args: args}, nil
+}
+
+// emitInPlace returns the statement that computes v if it is a division or a
+// conversion to an f16, and nil if not. As helpers they would be calls in every
+// function that is large: there Go's compiler inlines only the smallest ones.
+//
+//	x, y := a, b
+//	if y == 0 || y == -1 {
+//		v = i32_div_s_by_0_or_neg1(x, y)
+//	} else {
+//		v = x / y
+//	}
+//
+//	x, y := a, b
+//	if y == 0 {
+//		wasm_trap_div_zero()
+//	}
+//	v = int32(uint32(x) / uint32(y)) // no else: for Go, the function returns, and v needs a value
+//
+//	x := a
+//	if x != x { // keeps the sign alone
+//		v = int32(math.Float32bits(x)>>31<<15 | 0x7e00)
+//	} else { // rounds to nearest, ties to even
+//		v = int32(math.Float32bits(x+math.Float32frombits(f16Rounding[math.Float32bits(x)>>23][0])) -
+//			f16Rounding[math.Float32bits(x)>>23][1])
+//	}
+func (em *ssaEmitter) emitInPlace(v *ssa.Value, emit func(*ssa.Value) (ast.Expr, error)) (ast.Stmt, error) {
+	name, _ := v.Aux.(string)
+	if v.Op != ssa.OpHelperCall {
+		return nil, nil
+	}
+	dst, x, y := newID(varNameForValue(v)), newID("x"), newID("y")
+	binary := func(x ast.Expr, op token.Token, y ast.Expr) ast.Expr { return &ast.BinaryExpr{X: x, Op: op, Y: y} }
+	call := func(fun ast.Expr, args ...ast.Expr) ast.Expr { return &ast.CallExpr{Fun: fun, Args: args} }
+	block := func(list ...ast.Stmt) *ast.BlockStmt { return &ast.BlockStmt{List: list} }
+	var compute []ast.Stmt
+	switch name {
+	case "i32_div_s", "i64_div_s":
+		trapping := name + "_by_0_or_neg1"
+		em.useHelper(trapping)
+		compute = []ast.Stmt{&ast.IfStmt{
+			Cond: binary(binary(y, token.EQL, intLit(0)), token.LOR, binary(y, token.EQL, intLitSigned(-1))),
+			Body: block(assign(dst, call(em.helperRef(trapping), x, y))),
+			Else: block(assign(dst, binary(x, token.QUO, y))),
+		}}
+	case "i32_div_u_s", "i64_div_u_s":
+		const trap = "wasm_trap_div_zero"
+		em.useHelper(trap)
+		unsigned := newID("uint32")
+		if v.Type == ssa.TypeI64 {
+			unsigned = newID("uint64")
+		}
+		compute = []ast.Stmt{
+			&ast.IfStmt{Cond: binary(y, token.EQL, intLit(0)), Body: block(&ast.ExprStmt{X: call(em.helperRef(trap))})},
+			assign(dst, call(goTypeForSSAType(v.Type), binary(call(unsigned, x), token.QUO, call(unsigned, y)))),
+		}
+	case "f32_to_f16_bits":
+		em.useImport("math")
+		ofMath := func(name string, x ast.Expr) ast.Expr {
+			return call(&ast.SelectorExpr{X: newID("math"), Sel: newID(name)}, x)
+		}
+		ofTable := func(column int64) ast.Expr {
+			row := binary(ofMath("Float32bits", x), token.SHR, intLit(23))
+			return &ast.IndexExpr{X: &ast.IndexExpr{X: newID("f16Rounding"), Index: row}, Index: intLit(column)}
+		}
+		sign := binary(binary(ofMath("Float32bits", x), token.SHR, intLit(31)), token.SHL, intLit(15))
+		sum := binary(x, token.ADD, ofMath("Float32frombits", ofTable(0)))
+		compute = []ast.Stmt{&ast.IfStmt{
+			Cond: binary(x, token.NEQ, x),
+			Body: block(assign(dst, call(newID("int32"), binary(sign, token.OR, uintLit(0x7e00))))),
+			Else: block(assign(dst, call(newID("int32"), binary(ofMath("Float32bits", sum), token.SUB, ofTable(1))))),
+		}}
+	default:
+		return nil, nil
+	}
+	args := make([]ast.Expr, len(v.Args))
+	for i, a := range v.Args {
+		var err error
+		if args[i], err = emit(a); err != nil {
+			return nil, err
+		}
+	}
+	operands := &ast.AssignStmt{Tok: token.DEFINE, Lhs: []ast.Expr{x, y}[:len(args)], Rhs: args}
+	return block(append([]ast.Stmt{operands}, compute...)...), nil
+}
+
+// assign returns the assignment of x to dst.
+func assign(dst, x ast.Expr) ast.Stmt {
+	return &ast.AssignStmt{Tok: token.ASSIGN, Lhs: []ast.Expr{dst}, Rhs: []ast.Expr{x}}
+}
+
+// f16RoundingDecl declares the table of the conversion to an f16 (emitInPlace), if
+// bodies, those of a package, use it. Each package has its own: the assembly can
+// name no variable of another package. It is a literal because Go does not see
+// that the assembly needs it, which can run before the variables of the package
+// are initialized.
+//
+// For each sign and exponent of an f32 there are the bits of the number whose sum
+// with it has no more of its mantissa than an f16, and what the bits of the sum
+// are greater by than those of the f16.
+func f16RoundingDecl(bodies []ast.Decl) []ast.Decl {
+	used := false
+	for _, d := range bodies {
+		inspectVarIdents(d, func(id *ast.Ident) { used = used || id.Name == "f16Rounding" })
+	}
+	if !used {
+		return nil
+	}
+	rows := make([]ast.Expr, 512)
+	for i := range rows {
+		sign, exp := uint32(i)>>8<<31, i&0xff-127
+		add, f16 := uint32(0xff)<<23, uint32(0x7c00) // infinity
+		if exp < -14 {
+			add, f16 = (127-1)<<23, 0 // a multiple of 2^-24
+		} else if exp <= 15 {
+			add, f16 = uint32(exp+13+127)<<23, uint32(exp+14)<<10
+		}
+		rows[i] = &ast.CompositeLit{Elts: []ast.Expr{uintLit(uint64(sign | add)), uintLit(uint64((sign | add) - (sign>>16 | f16)))}}
+	}
+	row := &ast.ArrayType{Len: uintLit(2), Elt: newID("uint32")}
+	return []ast.Decl{&ast.GenDecl{Tok: token.VAR, Specs: []ast.Spec{&ast.ValueSpec{
+		Names:  []*ast.Ident{newID("f16Rounding")},
+		Values: []ast.Expr{&ast.CompositeLit{Type: &ast.ArrayType{Len: uintLit(512), Elt: row}, Elts: rows}},
+	}}}}
 }
 
 // intLitSigned renders a signed integer literal AST node. Negative

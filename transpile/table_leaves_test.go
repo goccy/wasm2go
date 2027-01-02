@@ -12,9 +12,8 @@ import (
 )
 
 // TestLeavesOfTables: a function that only calls through a table reach, that
-// calls none itself and that has no loops and vectors keeps its Go body, which
-// takes its arguments in registers as such a call passes them. Any other one is
-// assembly.
+// calls none itself and that has no vectors keeps its Go body, which takes its
+// arguments in registers as such a call passes them. Any other one is assembly.
 func TestLeavesOfTables(t *testing.T) {
 	const wat = `(module
   (type $op (func (param i32 i32) (result i32)))
@@ -72,7 +71,7 @@ func main() {
 }
 `)
 	for layout, asm := range map[string]map[string]string{"single": single, "multi": multi} {
-		for i, want := range []bool{false, false, false, true, true, true, true, false, true, true, true} {
+		for i, want := range []bool{false, false, false, true, true, true, true, false, true, false, true} {
 			text := regexp.MustCompile(fmt.Sprintf(`(?m)^TEXT ·[Ff]n%d\(SB\)`, i))
 			if got := text.MatchString(asm[runtime.GOARCH+".s"]); got != want {
 				t.Errorf("%s: function %d is assembly: %v, want %v", layout, i, got, want)

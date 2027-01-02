@@ -45,8 +45,7 @@ const (
 	// every lane then receives exactly the original byte products, and
 	// integer addition is associative, so lane values stay
 	// bit-identical to the literal lowering. Requires FEAT_DotProd
-	// (ARMv8.2 optional, mandatory from ARMv8.4 — same baseline the
-	// f16 FCVT peephole already assumes).
+	// (ARMv8.2 optional, mandatory from ARMv8.4).
 	a64OpSdot16 = "i32x4_sdot16" // movi #0 + tbl + tbl + sdot
 	// arg0's int32 accumulator + the full 16-byte dot of arg1, arg2.
 	a64OpSdotAcc = "i32x4_sdot16_acc" // tbl + tbl + sdot (accumulating)

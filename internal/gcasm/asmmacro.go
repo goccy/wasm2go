@@ -22,7 +22,7 @@ import (
 //   - mnemonics, registers, condition codes, arrangement specifiers
 //     (V0.H8) and the macros of textflag.h and funcdata.h are upper case,
 //     digits and underscores (the one lower-case register is g);
-//   - labels start with a lower-case letter (branchLabelName, gcasmdivd12,
+//   - labels start with a lower-case letter (branchLabelName, gcasmsimdoob,
 //     ovr_oob) or are upper case, digits and underscores (T, L12,
 //     DIVS32_DONE_3, PHI_4_else);
 //   - argument and result names (m, l0, r0) are lower case;

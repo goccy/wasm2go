@@ -79,7 +79,7 @@ func main() {
 		t.Run(path, func(t *testing.T) {
 			t.Parallel()
 			dir, asm := writeProgram(t, bin, transpile.Options{OutputImportPath: path}, true, source(path))
-			helpers := []string{"I32_div_s", "I32_trunc_f64_s", "MemoryGrow", "MemoryFill", "MemoryCopy"}
+			helpers := []string{"I32_div_s_by_0_or_neg1", "I32_trunc_f64_s", "MemoryGrow", "MemoryFill", "MemoryCopy"}
 			if runtime.GOARCH == "amd64" { // the bodies for a CPU without AVX
 				helpers = append(helpers, "Simd_p_")
 			}

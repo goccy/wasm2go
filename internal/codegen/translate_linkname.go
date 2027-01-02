@@ -203,6 +203,7 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 			pkgFile.Decls = append(pkgFile.Decls, decl)
 		}
 		pkgFile.Decls = append(pkgFile.Decls, t.memGuardDecls()...)
+		pkgFile.Decls = append(pkgFile.Decls, f16RoundingDecl(bodies)...)
 		pkgFile.Decls = append(pkgFile.Decls, bodies...)
 
 		path := fmt.Sprintf("p%d/p%d.go", chunkIdx, chunkIdx)

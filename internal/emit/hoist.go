@@ -50,6 +50,7 @@ func ComputeValueUsage(f *ssa.Func) map[ssa.ValueID]int {
 //   - it is a memory load — the IR has no Mem token, so a load relies
 //     on statement order; inlining a single-use load could float it
 //     past an intervening store;
+//   - it is a conversion to an f16, which takes a statement;
 //   - it is the size of the memory, and the memory may grow before a place
 //     where the size would be written inline;
 //   - it is referenced two or more times;
@@ -83,7 +84,7 @@ func ComputeHoist(f *ssa.Func, usage map[ssa.ValueID]int) map[ssa.ValueID]bool {
 				if IsScalarType(v.Type) && !IsVoidAtomicStore(v) {
 					hoist[v.ID] = true
 				}
-			case IsLoadOp(v.Op):
+			case IsLoadOp(v.Op), v.Op == ssa.OpHelperCall && v.Aux == "f32_to_f16_bits":
 				hoist[v.ID] = true
 			case usage[v.ID] >= 2:
 				hoist[v.ID] = true
