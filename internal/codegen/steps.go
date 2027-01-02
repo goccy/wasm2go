@@ -21,9 +21,11 @@ import (
 // A function that takes steps keeps its count in a local variable,
 // stepsLocal, loaded from the instance at its entry. It takes a step,
 // and tests the count, at each of its step blocks (stepBlocksOf), and
-// takes one at each call. Around a call the count goes through the
-// instance (stored before, loaded after), where the callee and the host
-// find it; it is stored at every return and throw.
+// takes one at each call, and those of a bulk instruction after it
+// (bulkLength); with either of these it tests the count at its entry,
+// too. Around a call the count goes through the instance (stored before,
+// loaded after), where the callee and the host find it; it is stored at
+// every return and throw.
 
 //go:embed steps.go.txt
 var stepsTmpl string
@@ -162,23 +164,40 @@ func isGuestCall(v *ssa.Value) bool {
 	return false
 }
 
+// bulkStep is how many bytes of a memory, or entries of a table, a bulk
+// instruction writes for a step.
+const bulkStep = 64
+
+// bulkLength returns how many bytes or entries v writes, or nil if v is no bulk
+// instruction or one that always writes fewer than a step's.
+func bulkLength(v *ssa.Value) *ssa.Value {
+	switch v.Op {
+	case ssa.OpMemoryFill, ssa.OpMemoryCopy, ssa.OpMemoryInit, ssa.OpTableFill, ssa.OpTableCopy, ssa.OpTableInit:
+		n := v.Args[2]
+		if c, ok := constOf(n); !ok || c < 0 || c >= bulkStep {
+			return n
+		}
+	}
+	return nil
+}
+
 // planSteps decides, for the function about to be emitted, where it
-// takes steps. A function with no step block and no call takes none and
-// keeps no count.
+// takes steps. A function with no step block, no call and no bulk
+// instruction takes none and keeps no count.
 func (em *ssaEmitter) planSteps(f *ssa.Func) {
-	em.stepBlocks, em.stepsCalls, em.stepsOn = nil, false, false
+	em.stepBlocks, em.stepsAtEntry, em.stepsOn = nil, false, false
 	if em.t == nil || !em.t.opts.StepBudget {
 		return
 	}
 	em.stepBlocks = stepBlocksOf(f)
 	for _, b := range f.Blocks {
 		for _, v := range b.Values {
-			if isGuestCall(v) {
-				em.stepsCalls = true
+			if isGuestCall(v) || bulkLength(v) != nil {
+				em.stepsAtEntry = true
 			}
 		}
 	}
-	em.stepsOn = len(em.stepBlocks) > 0 || em.stepsCalls
+	em.stepsOn = len(em.stepBlocks) > 0 || em.stepsAtEntry
 }
 
 // stepsField is `m.<field>` for a step field of the instance.
@@ -197,8 +216,8 @@ func (em *ssaEmitter) stepsTest() ast.Stmt {
 }
 
 // stepsPrologue loads the count at the function's entry; a function
-// that calls tests it there too, since recursion is a loop that has no
-// step block.
+// that calls, or has a bulk instruction, tests it there too: recursion is
+// a loop that has no step block, and so are the calls of a host.
 func (em *ssaEmitter) stepsPrologue() []ast.Stmt {
 	if !em.stepsOn {
 		return nil
@@ -207,7 +226,7 @@ func (em *ssaEmitter) stepsPrologue() []ast.Stmt {
 		&ast.AssignStmt{Tok: token.DEFINE, Lhs: []ast.Expr{newID(stepsLocal)}, Rhs: []ast.Expr{em.stepsField("stepsLeft")}},
 		&ast.AssignStmt{Tok: token.ASSIGN, Lhs: []ast.Expr{newID("_")}, Rhs: []ast.Expr{newID(stepsLocal)}},
 	}
-	if em.stepsCalls {
+	if em.stepsAtEntry {
 		out = append(out, em.stepsTest())
 	}
 	em.markOffset(em.curFn.Entry.Offset, out...)
@@ -247,6 +266,26 @@ func (em *ssaEmitter) stepsAfterCall(stmts []ast.Stmt, v *ssa.Value) []ast.Stmt 
 		Lhs: []ast.Expr{newID(stepsLocal)},
 		Rhs: []ast.Expr{em.stepsField("stepsLeft")},
 	})
+}
+
+// stepsAfterBulk takes the steps of a bulk instruction. What they spend
+// of the slice is noticed at the next test.
+func (em *ssaEmitter) stepsAfterBulk(stmts []ast.Stmt, v *ssa.Value, emit func(*ssa.Value) (ast.Expr, error)) ([]ast.Stmt, error) {
+	n := bulkLength(v)
+	if !em.stepsOn || n == nil {
+		return stmts, nil
+	}
+	e, err := emit(n)
+	if err != nil {
+		return nil, err
+	}
+	return append(stmts, &ast.AssignStmt{
+		Tok: token.SUB_ASSIGN,
+		Lhs: []ast.Expr{newID(stepsLocal)},
+		Rhs: []ast.Expr{&ast.CallExpr{Fun: newID("int64"), Args: []ast.Expr{
+			&ast.BinaryExpr{X: em.unsignedInt(n, e), Op: token.QUO, Y: intLit(bulkStep)},
+		}}},
+	}), nil
 }
 
 // stepsStore stores the count where the caller finds it, before the
