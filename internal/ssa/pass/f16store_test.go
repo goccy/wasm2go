@@ -151,17 +151,44 @@ func TestRecognizeF16StoreMergesContiguous(t *testing.T) {
 	}
 }
 
-// between has values that stand between the accesses of an idiom, and whether
-// stores and loads may move across them.
+// The addresses are sums of a value and constants: stores merge if the value is
+// the same one.
+func TestMergeF16StoresAtSums(t *testing.T) {
+	for _, same := range []bool{true, false} {
+		f, stores := buildF16StoreFunc(t, []int{0, 1, 2, 3})
+		b := stores[0].Block
+		base := b.NewValueBefore(f, 0, ssa.OpParam, ssa.TypeI32, 1, nil)
+		for k, st := range stores {
+			sum := b.NewValueBefore(f, slices.Index(b.Values, st), ssa.OpAdd32, ssa.TypeI32, 0, nil)
+			sum.Args = []*ssa.Value{base, st.Args[0]}
+			if k == 1 {
+				slices.Reverse(sum.Args)
+			}
+			st.Args[0] = sum
+		}
+		if !same {
+			stores[3].Args[0].Args = []*ssa.Value{base, base}
+		}
+		if !RecognizeF16Store(f) {
+			t.Fatal("store idiom not recognized")
+		}
+		if merged := MergeF16Stores(f); merged != same {
+			t.Errorf("merged = %t, want %t", merged, same)
+		}
+	}
+}
+
+// between has values that stand between the stores of an idiom, and whether the
+// stores may move across them.
 var between = []struct {
-	op            ssa.Op
-	aux           any
-	stores, loads bool
+	op     ssa.Op
+	aux    any
+	stores bool
 }{
-	{op: ssa.OpHelperCall, aux: "f32_mul", stores: true, loads: true},
-	{op: ssa.OpHelperCall, aux: "i32_clz", stores: true, loads: true},
+	{op: ssa.OpHelperCall, aux: "f32_mul", stores: true},
+	{op: ssa.OpHelperCall, aux: "i32_clz", stores: true},
 	{op: ssa.OpHelperCall, aux: "i32_div_s"}, // may trap
-	{op: ssa.OpLoad16U, loads: true},
+	{op: ssa.OpLoad16U},
 	{op: ssa.OpStoreF64},
 	{op: ssa.OpSimdMemCall, aux: "simd_v128_store"},
 	{op: ssa.OpCallDirect},

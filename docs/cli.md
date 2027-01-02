@@ -41,7 +41,6 @@ runtime) is derived from the input.
 |---|---|
 | `-pure` | Emit Go bodies only: no assembly, no architecture build constraints. |
 | `-dwarf-lines` | Place the generated code on the lines of the source the wasm was compiled from, so that panics, profiles and debuggers show those. The module must have DWARF line numbers. Implies `-pure`, and SIMD and memory64 code is slower than with that alone. See [Source lines](#source-lines). |
-| `-f16-table` | Replace the reads of the module's f16->f32 lookup table (found from the module) with the conversion instruction. Only for a module whose table holds the IEEE conversion whenever it is read: the translator cannot know what memory holds at run time. |
 | `-asm-overrides` | Path of an [assembly-override](asm-overrides.md) manifest. |
 
 ## Imports
@@ -254,7 +253,7 @@ The directives make the generated source larger. The code compiled from it is
 that of `-pure`, except that the translator does not merge memory accesses, nor
 test several at once, nor merge the SIMD instructions of several statements,
 since a statement has one line only. So SIMD code and memory64 loops are
-slower, and `-f16-table` has no effect.
+slower.
 
 The Go compiler may still make one access of several to neighbouring
 addresses, leave out a store that a later one hides or a load whose value is

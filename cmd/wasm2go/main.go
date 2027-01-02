@@ -45,7 +45,6 @@ func main() {
 	memory64InstanceLimit := flag.Bool("memory64-instance-limit", false, "give each instance of a memory64 module a limit of its own (NewWithWASIReserve's reserveBytes, or the length of the memory handed in), with which its accesses are compared, and reserve only that much address space plus the guard")
 	pureOnly := flag.Bool("pure", false, "emit the pure-Go backend only (no asm bundle, no arch build tags); the ABIInternal reference for benchmarking")
 	dwarfLines := flag.Bool("dwarf-lines", false, "place the generated code on the lines of the source the wasm was compiled from, which its DWARF has (implies -pure)")
-	f16Table := flag.Bool("f16-table", false, "replace the reads of the module's f16->f32 lookup table (found from the module) with the conversion instruction; set it only for a module whose table holds the IEEE conversion whenever it is read")
 	asmOverrides := flag.String("asm-overrides", "", "path of an assembly-override manifest: asm bodies the wasm's own project supplies for exported leaf functions (see docs/asm-overrides.md)")
 	stepBudget := flag.Bool("step-budget", false, "have the generated code count its steps, so that the host can limit them, read them and interrupt the code (Module.SetStepLimit, Steps, Interrupt)")
 	flag.Parse()
@@ -101,7 +100,6 @@ func main() {
 		PromotionReportPath:   *promotionReport,
 		PureOnly:              *pureOnly,
 		DWARFLines:            *dwarfLines,
-		F16Table:              *f16Table,
 		AsmOverrides:          *asmOverrides,
 		StepBudget:            *stepBudget,
 	}

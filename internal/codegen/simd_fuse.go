@@ -123,11 +123,6 @@ func fusableOp(m simdCallMark) bool {
 	if !m.resV128 {
 		return false
 	}
-	if m.name == "simd_f16x4_cvt" {
-		// Synthesized by the f16 gather rewrite; both splicers emit a
-		// dedicated inline conversion (no pair-table body).
-		return true
-	}
 	if m.name == "simd_f32x4_splat" {
 		// Special-cased: its float scalar rides a FLOAT argument
 		// register and the splicers emit a dedicated broadcast from
@@ -202,17 +197,7 @@ type fusedTreeBuilder struct {
 	// compile-time v128 constant (value folded into the shape key;
 	// copied to Tree.ConstPairs for splicer specialization).
 	constPairs map[int][2]uint64
-	// wideChase widens the identifier chase to function-wide
-	// single-assignment definitions (defBind) — enabled only inside
-	// the f16 gather normalization, which recomputes pure chains
-	// without intervener bookkeeping. Off for ordinary fusion so
-	// existing tree shapes stay byte-identical. It also suspends the
-	// per-append integer-register cap: the rewrite retires more
-	// parameters than it adds, but the retired ones only leave at
-	// compaction. The intern-time signature check still enforces the
-	// hard bound on the FINAL shape.
-	wideChase bool
-	key       strings.Builder
+	key        strings.Builder
 	// varNode maps window-internal variable names to the node index
 	// holding their value, so a multi-root window's later statements
 	// consume earlier results as internal edges instead of pair
@@ -238,12 +223,11 @@ type fusedTreeBuilder struct {
 	readsCandVar bool
 	// interDef maps window-intervener names to their defining
 	// statements for scalar chasing (window fusion only, nil
-	// otherwise); chaseUses/chaseCache/chaseReads track what the
-	// chases consumed so the window can prove the interveners
-	// droppable at commit (see simd_fuse_scalar.go).
+	// otherwise); chaseUses/chaseReads track what the chases consumed
+	// so the window can prove the interveners droppable at commit (see
+	// simd_fuse_scalar.go).
 	interDef   map[string]*ast.AssignStmt
 	chaseUses  map[string]int
-	chaseCache map[string]int
 	chaseReads map[string]bool
 	// chaseExpanded marks definitions whose CHILD reads this trial
 	// already charged to chaseUses: a def's body text is consumed at
@@ -255,12 +239,9 @@ type fusedTreeBuilder struct {
 	// chaseable, it stays an intervener. Purely re-entrancy state — no
 	// snapshot needed, entries are removed on unwind.
 	chaseVisiting map[string]bool
-	// owner attributes each scalar/pair parameter to the window
-	// candidate whose walk added it (positional interference checks);
-	// single-tree fusion leaves them at the zero candidate.
-	scalarOwner []int
-	pairOwner   []int
-	curCand     int
+	// curCand is the window candidate being walked (see candReads);
+	// single-tree fusion leaves it at zero.
+	curCand int
 }
 
 // intRegsUsed is the fused signature's integer-register footprint.
@@ -923,7 +904,6 @@ func (fb *fusedTreeBuilder) walk(call *ast.CallExpr) (int, bool) {
 				fmt.Fprintf(&fb.key, "K%x_%x,", lo, hi)
 			}
 			fb.pairs = append(fb.pairs, a)
-			fb.pairOwner = append(fb.pairOwner, fb.curCand)
 			fb.noteRead(a)
 			continue
 		}
@@ -1033,7 +1013,6 @@ func (fb *fusedTreeBuilder) walk(call *ast.CallExpr) (int, bool) {
 						}
 						fb.scalarDedup[baseID.Name] = idx
 						fb.scalars = append(fb.scalars, base)
-						fb.scalarOwner = append(fb.scalarOwner, fb.curCand)
 					}
 					nodeArgs = append(nodeArgs, simdfuse.Arg{Kind: simdfuse.ArgSum, Index: idx, Const: c})
 					fmt.Fprintf(&fb.key, "m%d+%d,", idx, c)
@@ -1110,7 +1089,6 @@ func (fb *fusedTreeBuilder) walk(call *ast.CallExpr) (int, bool) {
 			fb.scalarDedup[exprKey] = len(fb.scalars)
 		}
 		fb.scalars = append(fb.scalars, a)
-		fb.scalarOwner = append(fb.scalarOwner, fb.curCand)
 		fb.noteRead(a)
 	}
 	op := strings.TrimPrefix(lookupName, "simd_")
@@ -1465,7 +1443,6 @@ func (sc *simdScalarizer) tryFuseWindow(list []ast.Stmt, start int, prelude *[]a
 		if rootsOverCap || (len(roots) == 0 && !hasStore) {
 			continue // over the root cap, or a window with no live output
 		}
-		roots = fb.fuseF16Gather(roots)
 		roots = fb.scheduleNodes(roots)
 		if fb.peakLive(roots) > fusedPoolBudget-floatPoolCost(len(fb.floats)) {
 			continue // would exhaust the splice synthesizers' vector pool

@@ -80,15 +80,6 @@ func TestF16CvtStore(t *testing.T) {
 	if rc := simd_p_m64_v128_f16x4_cvt_store(m, 160, 0, v[0], v[1]); rc != 0 {
 		t.Fatalf("m64 pair cvt_store rc=%d", rc)
 	}
-	// f16x4_cvt widens four packed f16 lanes (low 64 bits) to f32x4:
-	// 0x3c00 (f16 1.0) in each lane -> 0x3f800000 per f32 lane.
-	// Input rides in load16x4_u form: one f16 in the LOW half of each
-	// 32-bit lane.
-	h16 := uint64(0x00003c00_00003c00)
-	lo, hi := simd_p_f16x4_cvt(h16, h16)
-	if lo != 0x3f8000003f800000 || hi != 0x3f8000003f800000 {
-		t.Fatalf("p_f16x4_cvt = %#x %#x", lo, hi)
-	}
 }
 
 func TestMemory64Ops(t *testing.T) {

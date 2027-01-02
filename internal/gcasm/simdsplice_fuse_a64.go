@@ -446,32 +446,6 @@ func a64SpliceFusedCore(b *strings.Builder, tree *simdfuse.Tree, pool *ConstPool
 			vecCopy(dst, srcs[0])
 			loc[i] = fusedLoc{chained: willChain, pool: dst}
 			continue
-		} else if n.Op == "f16x4_cvt" {
-			// Four f16 values in the low 16 bits of each i32 lane -> f32
-			// lanes: narrow, then widening convert. Bit-exact against the
-			// verified conversion table (see pass.RecognizeF16Gather).
-			var src int
-			switch a := n.Args[0]; a.Kind {
-			case simdfuse.ArgNode:
-				if loc[a.Index].chained {
-					src = 0
-				} else {
-					src = loc[a.Index].pool
-				}
-			case simdfuse.ArgPairIn:
-				lo, hi := pairRegs(a)
-				fmt.Fprintf(b, "\tFMOVD %s, F1\n", lo)
-				fmt.Fprintf(b, "\tVMOV %s, V1.D[1]\n", hi)
-				src = 1
-			default:
-				return nil, false, fmt.Errorf("fused splice %s: malformed %s args", tree.Name, n.Op)
-			}
-			enc := 0x0E612800 | uint32(src)<<5 | uint32(dst)
-			fmt.Fprintf(b, "\tWORD $0x%08x // xtn v%d.4h, v%d.4s\n", enc, dst, src)
-			enc = 0x0E217800 | uint32(dst)<<5 | uint32(dst)
-			fmt.Fprintf(b, "\tWORD $0x%08x // fcvtl v%d.4s, v%d.4h\n", enc, dst, dst)
-			loc[i] = fusedLoc{chained: willChain, pool: dst}
-			continue
 		} else if n.Op == "i8x16_shuffle_const" {
 			// Shuffle with a descriptor-constant control vector: the
 			// pattern materializes from immediates (no ABI slot), the

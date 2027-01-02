@@ -205,20 +205,9 @@ type Options struct {
 	// in the traces of a panic, in a profile and in a debugger. The module
 	// must have been read with ParseDWARF. It costs speed: it implies
 	// PureOnly, and no memory accesses and no SIMD instructions of several
-	// statements are merged, so F16Table has no effect.
+	// statements are merged.
 	DWARFLines bool
 
-	// F16Table opts in to the f16-table-keyed rewrites, which replace
-	// the reads of a module's f16->f32 lookup table with the conversion
-	// instruction. They give the conversion, not what the table holds
-	// when it is read, so they are right only if the table holds the
-	// IEEE conversion whenever it is read: setting F16Table states that
-	// the module keeps it so (ggml's table, which its init fills once,
-	// for instance). The translator finds the table (the data image
-	// holding the IEEE map, or the range an init loop of the module
-	// writes whole), but it cannot know what the memory holds when the
-	// module runs, so it never assumes it.
-	F16Table bool
 	// AsmOverrides is the path of an assembly-override manifest: asm
 	// bodies the project that produced the wasm supplies for exported
 	// leaf functions, wrapped by the asm bundle in a fixed ABI and
@@ -689,9 +678,6 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	res.GoBodies = t.goBodies
 	res.VectorAsm = t.vectorAsm
 	res.Lines = t.lines
-	if err := t.warnUnverifiedF16Tables(); err != nil {
-		return Result{}, err
-	}
 	return res, nil
 }
 
@@ -961,16 +947,6 @@ type translator struct {
 	lines       map[string][]SourceLine
 	stmtOffsets map[ast.Stmt]uint32
 
-	// f16TablesOK caches per-base verification of module-resident
-	// f16->f32 tables (see hasIEEEF16TableAt / the gather rewrite).
-	f16TablesOK map[uint32]bool
-	// runtimeTables holds the store intervals of detected init loops
-	// (nil until the first f16TableOK query triggers the scan); a
-	// gather base covered by one verifies without any assertion.
-	runtimeTables []initStoreRegion
-	// f16Announced dedups the auto-detection log line per base.
-	f16Announced map[uint32]bool
-
 	// goBodies collects Result.GoBodies, and vectorAsm Result.VectorAsm.
 	goBodies  map[uint32]bool
 	vectorAsm map[string]map[uint32]*vecasm.Func
@@ -1022,9 +998,6 @@ type translator struct {
 	// fusedShapes interns the fused SIMD regions the scalarizer
 	// creates; see simd_fuse.go and internal/simdfuse.
 	fusedShapes *fusedShapeState
-	// segPlacements caches passiveSegmentPlacements' result (nil until
-	// first use; empty map = scanned, nothing found).
-	segPlacements map[int]int64
 	// excSlots is the operand-slot count the module's exception state
 	// needs (lower.ExceptionSlots), or 0 when the module has no EH (the
 	// state fields are then omitted entirely). See emitModuleStruct.
@@ -3579,11 +3552,6 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32) (body *ast.BlockStmt, err
 			t.useHelper("simd_v128_load_rng")
 			t.useHelper("simd_v128_load_nc")
 		}
-	}
-	// f16 table-gather idiom -> pure lane conversion (bit-exact only
-	// against a verified IEEE table; see pass.RecognizeF16Gather).
-	if !t.accessesHaveLines() && pass.RecognizeF16Gather(ssaFn, t.f16TableOK) {
-		pass.DCE(ssaFn)
 	}
 	// f16 store-side idiom -> one packed conversion per four lanes
 	// (bit-exact: the packed op reproduces the idiom's rounding and

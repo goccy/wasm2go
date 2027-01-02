@@ -377,11 +377,7 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 	if err := t.appendLinearMemoryFiles(files); err != nil {
 		return Result{}, err
 	}
-	res := Result{Files: files, Sidecars: sidecars, FusedSimd: t.FusedTrees(), GoBodies: t.goBodies, VectorAsm: t.vectorAsm, Lines: t.lines}
-	if err := t.warnUnverifiedF16Tables(); err != nil {
-		return Result{}, err
-	}
-	return res, nil
+	return Result{Files: files, Sidecars: sidecars, FusedSimd: t.FusedTrees(), GoBodies: t.goBodies, VectorAsm: t.vectorAsm, Lines: t.lines}, nil
 }
 
 // formatAliasFile renders a per-package alias file from a given list
