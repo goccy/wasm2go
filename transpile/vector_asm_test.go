@@ -1033,6 +1033,18 @@ func requireVectorAsm(t *testing.T, want int, outputs ...map[string]string) {
 	requireVectorAsmOf(t, map[string]int{"amd64": want, "arm64": want}, outputs...)
 }
 
+// ownAssembly returns the names of the functions in asm that compute with vectors
+// and are not made from their Go bodies, as far as they read the memory.
+func ownAssembly(asm string) (names []string) {
+	for f := range strings.SplitSeq(asm, "TEXT ") {
+		if strings.Contains(f, "const_wasm2goAtM(") {
+			name, _, _ := strings.Cut(f, "(")
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
 // requireVectorAsmOf is requireVectorAsm with a number for each architecture.
 func requireVectorAsmOf(t *testing.T, wanted map[string]int, outputs ...map[string]string) {
 	t.Helper()
@@ -1042,14 +1054,7 @@ func requireVectorAsmOf(t *testing.T, wanted map[string]int, outputs ...map[stri
 			if asm[file] == "" && arch != runtime.GOARCH {
 				continue
 			}
-			var got []string
-			for f := range strings.SplitSeq(asm[file], "TEXT ") {
-				if strings.Contains(f, "const_wasm2goAtM(") {
-					name, _, _ := strings.Cut(f, "(")
-					got = append(got, name)
-				}
-			}
-			if len(got) != want {
+			if got := ownAssembly(asm[file]); len(got) != want {
 				t.Errorf("%s: %d functions have assembly of their own, not %d: %s", file, len(got), want, got)
 			}
 		}
@@ -1442,6 +1447,85 @@ func main() {
 }
 `)
 	requireVectorAsm(t, 2, single, multi)
+}
+
+// TestVectorAsmAmongGoBodies has functions whose assembly comes from Go's compiler
+// call functions with vectors and the other way round. On amd64 the code of the
+// compiler expects g and zero in registers that the other assembly uses for its
+// values, as do the Go functions that it calls through a table.
+func TestVectorAsmAmongGoBodies(t *testing.T) {
+	// $busy has more values in a loop than there are registers.
+	var locals, start, loop, sum strings.Builder
+	for i := range 15 {
+		fmt.Fprintf(&locals, "(local $v%d i32)", i)
+		fmt.Fprintf(&start, "(local.set $v%d (i32.load8_u offset=%d (i32.const 0)))\n", i, i)
+		fmt.Fprintf(&loop, "(local.set $v%d (i32.add (i32.mul (local.get $v%d) (i32.const 5)) (local.get $v%d)))\n", i, i, (i+1)%15)
+		fmt.Fprintf(&sum, "(i32.xor (local.get $v%d))\n", i)
+	}
+	single, multi := requireSameAsPure(t, testfixture.WasmOf(t, `(module
+  (type $binary (func (param i32 i32) (result i32)))
+  (memory 1)
+  (table funcref (elem $divide $clear))
+  (data (i32.const 0) "fifteen numbers")
+  (func $divide (type $binary) (i32.div_u (local.get 0) (local.get 1)))
+  (func $clear (param $p i32)
+    (i64.store (local.get $p) (i64.const 0))
+    (i64.store offset=8 (local.get $p) (i64.const 0)))
+  (func $clearIndirect (param i32) (call_indirect (param i32) (local.get 0) (i32.const 1)))
+
+  ;; The functions named call... stand between the two kinds: a function takes the
+  ;; place of its call if it is small.
+  (func $busy (param $n i32) (result i32) `+locals.String()+`
+    (v128.store (i32.const 64) (i32x4.add (v128.load (i32.const 64)) (i32x4.splat (local.get $n))))
+    `+start.String()+`
+    (loop $again
+      `+loop.String()+`
+      (br_if $again (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+    (i32.const 0) `+sum.String()+`)
+  (func $callBusy (param i32) (result i32) (call $busy (local.get 0)))
+  (func $least (param $p i32)
+    (v128.store (local.get $p) (f32x4.min (v128.load (local.get $p)) (f32x4.splat (f32.const -3)))))
+  (func $callLeast (param i32) (call $least (local.get 0)))
+  (func $callClearIndirect (param i32) (call $clearIndirect (local.get 0)))
+
+  (func (export "quotient") (param i32) (result i32)
+    (i32.add (call $callBusy (i32.const 3))
+      (call_indirect (type $binary) (i32.const 1000) (local.get 0) (i32.const 0))))
+  (func (export "zeros") (param $p i32) (result i64)
+    (call $callLeast (i32.const 128))
+    (i64.store (local.get $p) (i64.const 0))
+    (i64.store offset=8 (local.get $p) (i64.const 0))
+    (i64.or (i64.load (i32.const 256)) (i64.load (i32.const 264))))
+  (func (export "zerosOfCallee") (param $p i32) (result i64)
+    (v128.store (i32.const 128) (f32x4.min (v128.load (i32.const 128)) (f32x4.splat (f32.const -3))))
+    (call $callClearIndirect (local.get $p))
+    (i64.or (i64.load (i32.const 272)) (i64.load (i32.const 280)))))`), transpile.Options{}, `package main
+
+import (
+	"fmt"
+
+	"prog/pkg"
+)
+
+func main() {
+	m := pkg.New()
+	fmt.Println($CALL{Quotient}(7), $CALL{Zeros}(256), $CALL{ZerosOfCallee}(272))
+	run(func() int32 { return $CALL{Quotient}(0) })
+}
+
+func run(f func() int32) {
+	defer printTrap()
+	fmt.Println(f())
+}
+
+func printTrap() {
+	if r := recover(); r != nil {
+		fmt.Println(r)
+	}
+}
+`)
+	// $busy, $callBusy, $least, $callLeast and zerosOfCallee.
+	requireVectorAsm(t, 5, single, multi)
 }
 
 // TestVectorAsmManyParameters calls a function with a vector and many other

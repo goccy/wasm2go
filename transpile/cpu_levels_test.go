@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -91,7 +92,8 @@ func goRunAtCPULevels(t *testing.T, dir string, args ...string) map[string]strin
 // module m, which is a method in single-package output and a function in
 // multi-package output. It requires what holds for the assembly of every
 // translation, and returns the program's directory and the text of the
-// package's assembly by its file's base name.
+// package's assembly by its file's base name. What it writes may differ from that
+// text by withSpoiledRegisters.
 func writeProgram(t *testing.T, bin []byte, opts transpile.Options, multi bool, mainSrc string) (dir string, asm map[string]string) {
 	t.Helper()
 	if multi {
@@ -135,8 +137,7 @@ func writeProgram(t *testing.T, bin []byte, opts transpile.Options, multi bool, 
 		maps.Copy(files, set)
 	}
 	asm = map[string]string{}
-	for name, data := range files {
-		write(pkgDir+"/"+name, data)
+	for name := range files {
 		if base := filepath.Base(name); filepath.Ext(base) == ".s" {
 			text, _ := testfixture.ExpandAsmMacros(testfixture.AsmText(files, name))
 			asm[base] += text
@@ -144,7 +145,29 @@ func writeProgram(t *testing.T, bin []byte, opts transpile.Options, multi bool, 
 	}
 	requireIncludedBodies(t, files)
 	requireAmd64Baseline(t, files)
+	// Output of one package stays as it is: the tests run that of the translator, too.
+	spoil := multi && runtime.GOARCH == "amd64" && len(ownAssembly(asm["amd64.s"])) > 0
+	for name, data := range files {
+		if base := filepath.Base(name); spoil && (base == "amd64.h" || base == "macros.h") {
+			data = withSpoiledRegisters(data)
+		}
+		write(pkgDir+"/"+name, data)
+	}
 	return dir, asm
+}
+
+var asmFuncRe, asmRetRe = regexp.MustCompile(`(?m)^TEXT .*`), regexp.MustCompile(`\bRET\b`)
+
+// withSpoiledRegisters returns assembly for amd64 in which every function leaves
+// -1 in R14 and X15 when it starts and when it returns. The code of Go's compiler
+// expects g and zero there, but a function whose body does not come from it may
+// leave anything, and which one does depends on how many registers its values
+// take: with this, no test depends on that to find code that relies on them after
+// such a call. Output without such bodies may rely on them.
+func withSpoiledRegisters(asm []byte) []byte {
+	const spoil = "MOVQ $-1,R14;PCMPEQL X15,X15"
+	asm = asmFuncRe.ReplaceAllFunc(asm, func(head []byte) []byte { return append(head[:len(head):len(head)], ";"+spoil...) })
+	return asmRetRe.ReplaceAllLiteral(asm, []byte(spoil+";RET"))
 }
 
 // requireSameAsPure runs the program at every CPU level, in single- and

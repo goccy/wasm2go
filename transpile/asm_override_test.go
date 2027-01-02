@@ -19,6 +19,8 @@ const asmOverrideWat = `(module
   (memory (export "memory") 1)
   (func (export "sumf") (param $p i32) (param $n i32) (result f32)
     (local $acc f32)
+    ;; If sumf takes the place of its call in clear, this call remains there.
+    (if (i32.lt_s (local.get $n) (i32.const 0)) (then (return (call 0 (local.get $p) (i32.const 0)))))
     (block $done
       (loop $l
         (br_if $done (i32.le_s (local.get $n) (i32.const 0)))
@@ -26,7 +28,14 @@ const asmOverrideWat = `(module
         (local.set $p (i32.add (local.get $p) (i32.const 4)))
         (local.set $n (i32.sub (local.get $n) (i32.const 1)))
         (br $l)))
-    (local.get $acc)))
+    (local.get $acc))
+  ;; clear has assembly from the code of Go's compiler, which writes the zeros from
+  ;; a register that the override for amd64 uses.
+  (func (export "clear") (param $p i32) (result i64)
+    (drop (call 0 (i32.const 64) (i32.const -1)))
+    (i64.store (local.get $p) (i64.const 0))
+    (i64.store offset=8 (local.get $p) (i64.const 0))
+    (i64.or (i64.load (i32.const 8192)) (i64.load (i32.const 8200)))))
 `
 
 // Override bodies for the host baselines. Both follow the contract:
@@ -56,6 +65,7 @@ done:
 
 const asmOverrideSSE4 = `	MOVL	l0+8(FP), SI
 	MOVL	l1+12(FP), CX
+	PCMPEQL	X15, X15 // an override may use any register
 	XORPS	X0, X0
 	TESTL	CX, CX
 	JLE	done
@@ -115,6 +125,7 @@ func main() {
 	for _, c := range [][2]int32{{64, 0}, {64, 1}, {64, 7}, {68, 100}, {64, 1000}, {64, -5}} {
 		fmt.Println(m.Sumf(c[0], c[1]))
 	}
+	fmt.Println(m.Clear(8192))
 	if len(os.Args) > 1 && os.Args[1] == "oob" {
 		func() {
 			defer func() {
@@ -188,7 +199,7 @@ func TestAsmOverrideEndToEnd(t *testing.T) {
 		if buf.Len() > 0 {
 			w("pkg/gen.go", buf.Bytes())
 		} else { // the exports are functions
-			driver = strings.NewReplacer("m.Memory()", "pkg.Memory(m)", "m.Sumf(", "pkg.Sumf(m, ").Replace(driver)
+			driver = strings.NewReplacer("m.Memory()", "pkg.Memory(m)", "m.Sumf(", "pkg.Sumf(m, ", "m.Clear(", "pkg.Clear(m, ").Replace(driver)
 		}
 		var asm strings.Builder
 		for rel, data := range res.Files {
@@ -217,13 +228,13 @@ func TestAsmOverrideEndToEnd(t *testing.T) {
 		t.Fatalf("output of several packages gives\n%s\nthat of one\n%s", several, over)
 	}
 	overLines := strings.Split(strings.TrimSpace(over), "\n")
-	if len(overLines) != 7 || overLines[6] != "trap" {
-		t.Fatalf("override build: expected six sums and a trap:\n%s", over)
+	if len(overLines) != 8 || overLines[7] != "trap" {
+		t.Fatalf("override build: expected six sums, a zero and a trap:\n%s", over)
 	}
-	if want := strings.Join(overLines[:6], "\n") + "\n"; plain != want {
+	if want := strings.Join(overLines[:7], "\n") + "\n"; plain != want {
 		t.Fatalf("outputs differ\nlowered:\n%s\noverride:\n%s", plain, want)
 	}
-	if overLines[0] != "0" || overLines[2] != "-15.75" {
+	if overLines[0] != "0" || overLines[2] != "-15.75" || overLines[6] != "0" {
 		t.Fatalf("unexpected sums:\n%s", over)
 	}
 	feature := map[string]string{"arm64": "ovrneon", "amd64": "ovrsse4"}[runtime.GOARCH]
