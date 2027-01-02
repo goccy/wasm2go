@@ -25,8 +25,9 @@ code instead, in three layers.
   the start of a reservation of its limit plus a 4 GiB + 64 KiB guard.
 - **wasm32**: the limit is 4 GiB. A base plus a u32 address plus a u32
   offset cannot leave the reservation, so accesses carry **no check**.
-- **memory64**: the limit is the declared maximum (up to 2^47 bytes), else
-  `-memory64-max`, else 4 GiB. Each access compares its address with that constant; the
+- **memory64**: the limit is the maximum the memory declares, or 4 GiB if it
+  declares none of at most 2^47 bytes; a module that needs more must declare
+  it (wasm-ld: `--max-memory`). Each access compares its address with that constant; the
   guard covers its offset and width. Redundant compares are removed,
   and a strided loop is compared once on entry. Measured cost on a
   memory-heavy memory64 workload (Perl): 1.3%.
@@ -35,12 +36,21 @@ code instead, in three layers.
   `wasm: memory access out of bounds`.
 - **`memory.grow`** commits pages in place. The memory never moves and
   never grows past the limit.
+- **Not yet safe on Windows**: when a goroutine faults, Windows writes the
+  registers of the CPU onto its stack, and Go leaves too little room for
+  them ([golang/go#81238](https://github.com/golang/go/issues/81238)). On a
+  CPU with AMX these are about 12 KB, where Go leaves 4 KB. A fault near the
+  end of the stack becomes a trap as elsewhere, but it can also damage memory
+  of the host process, or end it. On other CPUs these are less than half as
+  much. We have not seen a crash on one, but with AVX-512 there is hardly
+  any room left. This concerns every fault that a Go program recovers from,
+  and needs a fix in Go.
 
 Other hosts (32-bit, other Unix) have no reservation: linear memory
 lives on the Go heap, memory64 accesses are compared with `memory.size`
 exactly, and nothing else confines an out-of-bounds access to the
-instance's memory. Run untrusted guests on 64-bit Linux, macOS or
-Windows.
+instance's memory. Run untrusted guests on 64-bit Linux or macOS, and on
+64-bit Windows only with a version of Go that fixes the issue above.
 
 ## Host access
 

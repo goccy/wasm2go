@@ -367,7 +367,8 @@ func (s *selector) callGo(v *ssa.Value) {
 	s.call(Callee{Name: name, Helper: true}, sig, v)
 }
 
-// call selects the call v of a function that gets the instance, too.
+// call selects the call v of a function that gets the instance, too. See Text for
+// where the arguments and results of one of the module are.
 func (s *selector) call(c Callee, sig ssa.FuncSig, v *ssa.Value) {
 	if !fits(sig) {
 		s.fail("a call with references or too many arguments")
@@ -375,10 +376,16 @@ func (s *selector) call(c Callee, sig ssa.FuncSig, v *ssa.Value) {
 	}
 	at := frameOf(sig)
 	s.out.outArgs = max(s.out.outArgs, (at.size+7)&^7)
+	load := func(w *writer, d reg, i int64) {
+		w.load(sig.Results[i], d, w.reach(sig.Results[i], w.outArg(at.results[i])))
+	}
+	in := &inst{call: true}
 	result := func(v *ssa.Value, i int64) {
-		s.add(&inst{dst: s.result(v), write: func(w *writer, d reg, _ []reg) {
-			w.load(sig.Results[i], d, w.reach(sig.Results[i], w.outArg(at.results[i])))
-		}})
+		if i == 0 && in.dst == nil {
+			in.dst = s.result(v)
+			return
+		}
+		s.add(&inst{dst: s.result(v), write: func(w *writer, d reg, _ []reg) { load(w, d, i) }})
 	}
 	switch {
 	case len(sig.Results) > 1:
@@ -390,13 +397,33 @@ func (s *selector) call(c Callee, sig ssa.FuncSig, v *ssa.Value) {
 	case s.needed[v.ID] != 0:
 		result(v, 0)
 	}
-	s.add(&inst{call: true, write: func(w *writer, _ reg, _ []reg) { w.call(c) }})
-	for i, t := range sig.Params {
-		s.add(&inst{args: []*value{s.use(v.Args[i])}, write: func(w *writer, _ reg, a []reg) {
-			w.store(t, w.reach(t, w.outArg(at.params[i])), a[0])
-		}})
+	in.write = func(w *writer, d reg, _ []reg) {
+		if registers := w.call(c); !registers && in.dst != nil {
+			load(w, d, 0)
+		}
 	}
-	s.add(&inst{args: []*value{s.instance}, write: func(w *writer, _ reg, a []reg) { w.store(ssa.TypeI64, w.outArg(0), a[0]) }})
+	s.add(in)
+	if !c.Helper {
+		s.out.calls = append(s.out.calls, call{c, in})
+		if in.dst != nil {
+			in.dstIn = 1 << s.arch.registers(sig.Results)[0]
+		}
+	}
+	// give gives x, of type t, to the callee, in r, too, unless that is noReg.
+	give := func(x *value, t ssa.Type, r reg, offset int) {
+		if r != noReg {
+			in.args, in.argIn = append(in.args, x), append(in.argIn, 1<<r)
+		}
+		s.add(&inst{args: []*value{x}, write: func(w *writer, _ reg, a []reg) { w.store(t, w.reach(t, w.outArg(offset)), a[0]) }})
+	}
+	instance, registers := noReg, slices.Repeat([]reg{noReg}, len(sig.Params))
+	if !c.Helper {
+		instance, registers = s.arch.instance, s.arch.registers(sig.Params)
+	}
+	for i, t := range sig.Params {
+		give(s.use(v.Args[i]), t, registers[i], at.params[i])
+	}
+	give(s.instance, ssa.TypeI64, instance, 0)
 }
 
 // frame is where the arguments of a function and its results are, from the first
@@ -466,10 +493,15 @@ func selectFunc(f *ssa.Func, env *Env, arch *architecture) (*function, error) {
 		}
 		w.load(ssa.TypeI64, d, w.field(env.Name("M"), from))
 	}
+	s.out.entry = []place{{arch.instance, s.instance}}
+	registers := arch.registers(f.Sig.Params)
 	for i, t := range f.Sig.Params {
 		v := s.out.newValue(t)
 		v.remake = func(w *writer, d, _ reg) { w.load(t, d, w.reach(t, fmt.Sprintf("l%d+%d(FP)", i, at.params[i]))) }
 		s.params = append(s.params, v)
+		if registers[i] != noReg {
+			s.out.entry = append(s.out.entry, place{registers[i], v})
+		}
 	}
 	heads := s.layout(f)
 	if s.count(f); s.err != nil {
@@ -656,6 +688,9 @@ func (s *selector) leave(b *ssa.Block, out *block) {
 		out.term = &inst{write: func(w *writer, _ reg, _ []reg) { w.op("RET") }}
 		for i, v := range s.returned(b) {
 			t := s.results[i]
+			if i == 0 {
+				out.term.args, out.term.argIn = []*value{s.use(v)}, []regSet{1 << s.arch.registers(s.results)[0]}
+			}
 			s.add(&inst{args: []*value{s.use(v)}, write: func(w *writer, _ reg, a []reg) {
 				w.store(t, w.reach(t, fmt.Sprintf("r%d+%d(FP)", i, s.frame.results[i])), a[0])
 			}})

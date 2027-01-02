@@ -14,12 +14,13 @@ import (
 // linux, darwin and windows), every linear memory lives at the head of one
 // as long as its limit plus linearMemoryGuardBytes, and only the pages of
 // the memory are accessible (see helpers/linearmem_guard.go). The limit is
-// a constant of the translation (linearMemoryLimit): 4 GiB for wasm32, the
-// declared maximum or Options.Memory64Max for memory64. memory.grow never
-// passes it, and a reserved memory never moves. An access that lands past
-// memory.size faults on an inaccessible page, and the entry points turn the
-// fault into the trap. The generated code only has to keep every access
-// inside the reservation:
+// a constant of the translation (linearMemoryLimit): for memory64 the
+// declared maximum, unless it is above 2^47 bytes, and 4 GiB for such a
+// memory, one without a maximum and wasm32. memory.grow never passes it,
+// and a reserved memory never moves. An access that lands past memory.size
+// faults on an inaccessible page, and the entry points turn the fault into
+// the trap. The generated code only has to keep every access inside the
+// reservation:
 //
 //   - wasm32: nothing to do. The effective address is a u32 address plus a
 //     u32 offset computed without wrapping, so it and the access's width

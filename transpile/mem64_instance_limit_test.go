@@ -73,8 +73,8 @@ func TestMem64InstanceLimit(t *testing.T) {
 		name string
 		opts transpile.Options
 	}{
-		{name: "asm", opts: transpile.Options{Memory64Max: 64 << 30, Memory64InstanceLimit: true}},
-		{name: "pure", opts: transpile.Options{Memory64Max: 64 << 30, Memory64InstanceLimit: true, PureOnly: true}},
+		{name: "asm", opts: transpile.Options{Memory64InstanceLimit: true}},
+		{name: "pure", opts: transpile.Options{Memory64InstanceLimit: true, PureOnly: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := runMem64(t, buildMem64Main(t, "cg_mem64_instance_limit.wat", `package main
@@ -196,7 +196,7 @@ func main() {
 	d := pkg.NewWithWASI(pkg.NewWASI(pkg.HostWASIConfig()))
 	run("default grow 32", func() any { return d.Grow(32) })
 }
-`+pageAboveSrc, transpile.Options{Memory64Max: 64 << 30, Memory64InstanceLimit: true}))
+`+pageAboveSrc, transpile.Options{Memory64InstanceLimit: true}))
 	want := strings.Join([]string{
 		"grow 15: 1",
 		"grow 1: -1",
@@ -222,11 +222,11 @@ func TestMem64InstanceLimitOfALongerMemory(t *testing.T) {
 		name string
 		opts transpile.Options
 	}{
-		{name: "asm", opts: transpile.Options{Memory64Max: 1 << 20, Memory64InstanceLimit: true}},
-		{name: "pure", opts: transpile.Options{Memory64Max: 1 << 20, Memory64InstanceLimit: true, PureOnly: true}},
+		{name: "asm", opts: transpile.Options{Memory64InstanceLimit: true}},
+		{name: "pure", opts: transpile.Options{Memory64InstanceLimit: true, PureOnly: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := runMem64(t, buildMem64Main(t, "cg_mem64_instance_limit.wat", `package main
+			got := runMem64(t, buildMem64Main(t, "cg_mem64_limit.wat", `package main
 
 import (
 	"fmt"
@@ -348,7 +348,7 @@ func main() {
 	mm := pkg.NewWithMemory(pkg.NewWASI(cfg), mem, pkg.InitialMemoryBytes)
 	fmt.Println("parent run:", mm.Run())
 }
-`, transpile.Options{Memory64Max: 1 << 20, Memory64InstanceLimit: true}))
+`, transpile.Options{Memory64InstanceLimit: true}))
 	child := []string{
 		"a page fits past the copy and a guard: false",
 		"child load8 past the copy and a guard: trap wasm: memory access out of bounds",

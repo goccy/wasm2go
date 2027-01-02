@@ -46,7 +46,7 @@ type importNames struct {
 type importKey struct {
 	module, name    string
 	kind            wasm.ImportKind
-	params, results string          // of a function
+	params, results string          // of a function or a tag
 	global          wasm.GlobalType // of a global
 }
 
@@ -55,6 +55,9 @@ func (t *translator) importKey(imp wasm.Import) importKey {
 	if imp.Kind == wasm.ImportFunc && !servedByWASI(imp.Module) { // whose functions have one type each
 		ft := t.mod.Types[imp.TypeIdx]
 		key.params, key.results = string(ft.Params), string(ft.Results)
+	}
+	if imp.Kind == wasm.ImportTag {
+		key.params = string(t.mod.Types[imp.Tag.TypeIdx].Params)
 	}
 	return key
 }
