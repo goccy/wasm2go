@@ -3,6 +3,9 @@
 package helpers
 
 import (
+	"errors"
+	"fmt"
+	"math"
 	"os"
 	"syscall"
 	"testing"
@@ -52,12 +55,44 @@ func TestMapLinearMemoryIsGuarded(t *testing.T) {
 	}
 }
 
+// requireErrno requires that err wraps errno, whose text follows doing in its.
+func requireErrno(t *testing.T, err error, doing string, errno syscall.Errno) {
+	t.Helper()
+	if want := doing + ": " + errno.Error(); err == nil || err.Error() != want || !errors.Is(err, errno) {
+		t.Errorf("got the error %v, want %s", err, want)
+	}
+}
+
+func TestLinearMemoryErrors(t *testing.T) {
+	_, _, err := newLinearMemory(page, 1<<62)
+	requireErrno(t, err, "reserving linear memory", syscall.ENOMEM)
+	_, mem, err := newLinearMemory(page, linearMemoryLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Neither starts on a page of the host.
+	requireErrno(t, commitLinearMemory(mem, 1, 2), "committing linear memory", syscall.EINVAL)
+	requireErrno(t, decommitLinearMemory(mem, 1, 2), "closing linear memory", syscall.EINVAL)
+	releaseLinearMemory(mem)
+	for _, mem := range [][]byte{mem, nil} {
+		want := fmt.Sprintf("releasing linear memory: %p is not the start of a linear memory mapping", mem)
+		if err := unmapLinearMemory(mem); err == nil || err.Error() != want {
+			t.Errorf("got the error %v, want %s", err, want)
+		}
+	}
+	const tooLong = "a linear memory of 18446744073709551615 bytes is larger than this host's address space"
+	if _, err := heapLinearMemory(math.MaxUint64, 0); err == nil || err.Error() != tooLong {
+		t.Errorf("got the error %v, want %s", err, tooLong)
+	}
+}
+
 func TestMapLinearMemoryErrors(t *testing.T) {
 	if _, err := mapLinearMemory(-1, page, syscall.MAP_PRIVATE); err == nil {
 		t.Fatal("mapping an invalid descriptor succeeded")
 	}
-	if _, err := mapLinearMemory(-1, 0, syscall.MAP_PRIVATE); err == nil {
-		t.Fatal("mapping an empty memory succeeded")
+	const empty = "linear memory of 0 bytes cannot be mapped"
+	if _, err := mapLinearMemory(-1, 0, syscall.MAP_PRIVATE); err == nil || err.Error() != empty {
+		t.Fatalf("mapping an empty memory: %v, want %s", err, empty)
 	}
 	// A shared mapping of a read-only descriptor reserves fine but cannot be
 	// made writable: the commit fails and the reservation is released.
@@ -76,9 +111,8 @@ func TestMapLinearMemoryErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	closeOnCleanup(t, ro)
-	if _, err := mapLinearMemory(int(ro.Fd()), page, syscall.MAP_SHARED); err == nil {
-		t.Fatal("a writable shared mapping of a read-only file succeeded")
-	}
+	_, err = mapLinearMemory(int(ro.Fd()), page, syscall.MAP_SHARED)
+	requireErrno(t, err, "committing linear memory", syscall.EACCES)
 }
 
 func closeOnCleanup(t *testing.T, f *os.File) {

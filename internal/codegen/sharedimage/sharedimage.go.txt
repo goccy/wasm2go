@@ -45,11 +45,11 @@ package {{.Pkg}}
 import (
 	"cmp"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"runtime"
 	"slices"
+	"strconv"
 	"sync"
 	"unsafe"
 )
@@ -163,39 +163,32 @@ func NewSharedMemoryImage(size int, write func(w io.WriterAt) error) *SharedImag
 		return &SharedImage{err: errNoMappings}
 	}
 	if !imageRangesSupported {
-		return &SharedImage{err: fmt.Errorf("wasm2go: mapping a part of a memory image: %w", errors.ErrUnsupported)}
+		return &SharedImage{err: wrapError("wasm2go: mapping a part of a memory image", errors.ErrUnsupported)}
 	}
 	if size <= 0 {
-		return &SharedImage{err: fmt.Errorf("wasm2go: a memory image of %d bytes", size)}
+		return &SharedImage{err: errors.New("wasm2go: a memory image of " + strconv.Itoa(size) + " bytes")}
 	}
-	f, err := makeImageFile(func() (*os.File, error) { return os.CreateTemp("", "wasm2go-image-*") })
+	f, err := newSharedImageFile(size)
 	if err != nil {
-		return &SharedImage{err: fmt.Errorf("wasm2go: shared memory image: %w", err)}
-	}
-	// Unlink now: the image must never be reachable by name. The pages live
-	// as long as we hold the descriptor.
-	_ = os.Remove(f.Name())
-	if err := ensureImageFits(size); err != nil {
-		f.Close()
 		return &SharedImage{err: err}
 	}
 	if err := f.Truncate(int64(size)); err != nil {
 		f.Close()
-		return &SharedImage{err: fmt.Errorf("wasm2go: sizing the shared memory image: %w", err)}
+		return &SharedImage{err: wrapError("wasm2go: sizing the shared memory image", err)}
 	}
 	w := &imageWriter{f: f, size: int64(size)}
 	if err := write(w); err != nil {
 		f.Close()
-		return &SharedImage{err: fmt.Errorf("wasm2go: writing the shared memory image: %w", err)}
+		return &SharedImage{err: wrapError("wasm2go: writing the shared memory image", err)}
 	}
 	ranges, err := fillImageGaps(f, imageRanges(w.written, uint64(os.Getpagesize()), uint64(size)))
 	if err != nil {
 		f.Close()
-		return &SharedImage{err: fmt.Errorf("wasm2go: writing the shared memory image: %w", err)}
+		return &SharedImage{err: wrapError("wasm2go: writing the shared memory image", err)}
 	}
 	if len(ranges) > maxImageRanges {
 		f.Close()
-		return &SharedImage{err: fmt.Errorf("wasm2go: a memory image written in %d places apart, more than %d: %w", len(ranges), maxImageRanges, errors.ErrUnsupported)}
+		return &SharedImage{err: wrapError("wasm2go: a memory image written in " + strconv.Itoa(len(ranges)) + " places apart, more than " + strconv.Itoa(maxImageRanges), errors.ErrUnsupported)}
 	}
 	return &SharedImage{img: &memImage{f: f, refs: 1, ranges: ranges}, size: uint64(size)}
 }
@@ -219,7 +212,7 @@ type imageWriter struct {
 
 func (w *imageWriter) WriteAt(p []byte, off int64) (int, error) {
 	if off < 0 || off > w.size || int64(len(p)) > w.size-off {
-		return 0, fmt.Errorf("wasm2go: %d bytes at %d are outside the memory image (%d bytes)", len(p), off, w.size)
+		return 0, errors.New("wasm2go: " + strconv.Itoa(len(p)) + " bytes at " + strconv.FormatInt(off, 10) + " are outside the memory image (" + strconv.FormatInt(w.size, 10) + " bytes)")
 	}
 	n, err := w.f.WriteAt(p, off)
 	if n > 0 {
@@ -302,20 +295,13 @@ func buildSharedImageInPlace(ceiling int, build InPlaceImageBuilder, snapshot bo
 	if !mmapSupported {
 		return &SharedImage{err: errNoMappings}
 	}
-	f, err := makeImageFile(func() (*os.File, error) { return os.CreateTemp("", "wasm2go-image-*") })
+	f, err := newSharedImageFile(ceiling)
 	if err != nil {
-		return &SharedImage{err: fmt.Errorf("wasm2go: shared memory image: %w", err)}
-	}
-	// Unlink now: the image must never be reachable by name. The pages live
-	// as long as we hold the descriptor.
-	_ = os.Remove(f.Name())
-	if err := ensureImageFits(ceiling); err != nil {
-		f.Close()
 		return &SharedImage{err: err}
 	}
 	if err := f.Truncate(int64(ceiling)); err != nil {
 		f.Close()
-		return &SharedImage{err: fmt.Errorf("wasm2go: sizing the shared memory image: %w", err)}
+		return &SharedImage{err: wrapError("wasm2go: sizing the shared memory image", err)}
 	}
 	mem, err := mmapShared(f, ceiling)
 	if err != nil {
@@ -329,14 +315,13 @@ func buildSharedImageInPlace(ceiling int, build InPlaceImageBuilder, snapshot bo
 	}
 	m, err := build(mem)
 	if err != nil {
-		return fail(fmt.Errorf("wasm2go: building the shared memory image: %w", err))
+		return fail(wrapError("wasm2go: building the shared memory image", err))
 	}
 	size := m.{{.MemSize}}.Load()
 	dataEnd := m.{{.DataEnd}}
 	if dataEnd == 0 || dataEnd > size {
-		return fail(fmt.Errorf(
-			"wasm2go: shared memory image: no data segments were installed (dataEnd=%d, size=%d)",
-			dataEnd, size))
+		return fail(errors.New("wasm2go: shared memory image: no data segments were installed (dataEnd=" +
+			strconv.FormatUint(dataEnd, 10) + ", size=" + strconv.FormatUint(size, 10) + ")"))
 	}
 	var globals []uint64
 	if snapshot {
@@ -350,10 +335,10 @@ func buildSharedImageInPlace(ceiling int, build InPlaceImageBuilder, snapshot bo
 		// only the start section and spawned no agents, so nothing touches
 		// the mapping above dataEnd after this.
 		if err := f.Truncate(int64(dataEnd)); err != nil {
-			return fail(fmt.Errorf("wasm2go: trimming the shared memory image: %w", err))
+			return fail(wrapError("wasm2go: trimming the shared memory image", err))
 		}
 		if err := f.Truncate(int64(ceiling)); err != nil {
-			return fail(fmt.Errorf("wasm2go: re-extending the shared memory image: %w", err))
+			return fail(wrapError("wasm2go: re-extending the shared memory image", err))
 		}
 	}
 	// The builder's mapping is not GC-managed. A finalizer ties the unmap
@@ -375,14 +360,13 @@ func buildSharedImage(build ImageBuilder, snapshot bool) *SharedImage {
 	}
 	m, err := build()
 	if err != nil {
-		return &SharedImage{err: fmt.Errorf("wasm2go: building the shared memory image: %w", err)}
+		return &SharedImage{err: wrapError("wasm2go: building the shared memory image", err)}
 	}
 	size := m.{{.MemSize}}.Load()
 	dataEnd := m.{{.DataEnd}}
 	if dataEnd == 0 || dataEnd > size {
-		return &SharedImage{err: fmt.Errorf(
-			"wasm2go: shared memory image: no data segments were installed (dataEnd=%d, size=%d)",
-			dataEnd, size)}
+		return &SharedImage{err: errors.New("wasm2go: shared memory image: no data segments were installed (dataEnd=" +
+			strconv.FormatUint(dataEnd, 10) + ", size=" + strconv.FormatUint(size, 10) + ")")}
 	}
 
 	// How much of the built instance the image keeps is the whole difference
@@ -413,22 +397,31 @@ func buildSharedImage(build ImageBuilder, snapshot bool) *SharedImage {
 		globals = {{.SaveGlobals}}(m)
 	}
 
-	f, err := makeImageFile(func() (*os.File, error) { return os.CreateTemp("", "wasm2go-image-*") })
+	f, err := newSharedImageFile(len(img))
 	if err != nil {
-		return &SharedImage{err: fmt.Errorf("wasm2go: shared memory image: %w", err)}
-	}
-	// Unlink now: the image must never be reachable by name. The pages live
-	// as long as we hold the descriptor.
-	_ = os.Remove(f.Name())
-	if err := ensureImageFits(len(img)); err != nil {
-		f.Close()
 		return &SharedImage{err: err}
 	}
 	if _, err := f.Write(img); err != nil {
 		f.Close()
-		return &SharedImage{err: fmt.Errorf("wasm2go: shared memory image: %w", err)}
+		return &SharedImage{err: wrapError("wasm2go: shared memory image", err)}
 	}
 	return &SharedImage{img: &memImage{f: f, refs: 1}, size: size, dataEnd: dataEnd, globals: globals}
+}
+
+// newSharedImageFile returns an empty file for a SharedImage length bytes long.
+func newSharedImageFile(length int) (*os.File, error) {
+	f, err := makeImageFile(func() (*os.File, error) { return os.CreateTemp("", "wasm2go-image-*") })
+	if err != nil {
+		return nil, wrapError("wasm2go: shared memory image", err)
+	}
+	// Unlink now: the image must never be reachable by name. The pages live
+	// as long as we hold the descriptor.
+	_ = os.Remove(f.Name())
+	if err := ensureImageFits(length); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
 // makeImageFile returns the file make makes for the images (an image's
@@ -470,11 +463,14 @@ func (s *SharedImage) Globals() []uint64 { return s.globals }
 // may be attached over a part of the memory of an instance on it (see
 // IPC).
 func (s *SharedImage) Memory(ceiling int) ([]byte, error) {
+	if !mmapSupported {
+		return nil, errNoMappings
+	}
 	if s.err != nil {
 		return nil, s.err
 	}
 	if uint64(ceiling) < s.size {
-		return nil, fmt.Errorf("wasm2go: memory ceiling %d is below the image (%d bytes)", ceiling, s.size)
+		return nil, errors.New("wasm2go: memory ceiling " + strconv.Itoa(ceiling) + " is below the image (" + strconv.FormatUint(s.size, 10) + " bytes)")
 	}
 	mem, err := mapImage(s.img, ceiling)
 	if err != nil {
@@ -482,7 +478,7 @@ func (s *SharedImage) Memory(ceiling int) ([]byte, error) {
 	}
 	if uint64(len(mem)) < s.size {
 		// The memory's limit cut the mapping short of the image.
-		return nil, errors.Join(fmt.Errorf("wasm2go: the memory image (%d bytes) is longer than the memory may be (%d bytes)", s.size, len(mem)), munmap(mem))
+		return nil, errors.Join(errors.New("wasm2go: the memory image (" + strconv.FormatUint(s.size, 10) + " bytes) is longer than the memory may be (" + strconv.Itoa(len(mem)) + " bytes)"), munmap(mem))
 	}
 	recordRuntimeMapping(mem, s.img)
 	return mem, nil
@@ -512,7 +508,7 @@ func mapImage(img *memImage, length int) ([]byte, error) {
 		}
 		part := unsafe.Slice((*byte)(unsafe.Add(start, r.from)), min(r.to, end)-r.from)
 		if err := mapImageRange(img.f, part, r.from); err != nil {
-			return nil, errors.Join(fmt.Errorf("wasm2go: mapping a part of the memory image: %w", err), munmap(mem))
+			return nil, errors.Join(wrapError("wasm2go: mapping a part of the memory image", err), munmap(mem))
 		}
 	}
 	return mem, nil
@@ -540,7 +536,7 @@ func MapMemory(ceiling int) ([]byte, error) {
 		return nil, errNoMappings
 	}
 	if ceiling <= 0 {
-		return nil, fmt.Errorf("wasm2go: a memory ceiling of %d bytes holds no memory", ceiling)
+		return nil, errors.New("wasm2go: a memory ceiling of " + strconv.Itoa(ceiling) + " bytes holds no memory")
 	}
 	mem, err := mmapAnonymous(ceiling)
 	if err != nil {
@@ -602,7 +598,7 @@ func ForkMemory(m *{{.Module}}) (memory []byte, memSize uint64, globals []uint64
 
 // errNoMappings is the failure of MapMemory, ForkMemory and the images
 // (SharedImage.Err) where the platform has no mmap.
-var errNoMappings = fmt.Errorf("wasm2go: memory mappings are not supported on this platform: %w", errors.ErrUnsupported)
+var errNoMappings = wrapError("wasm2go: memory mappings are not supported on this platform", errors.ErrUnsupported)
 
 // forkRuntimeMapping is ForkMemory's duplicate of m's memory and m's
 // memory.size, while nothing but the caller enters m: nil memory when m's

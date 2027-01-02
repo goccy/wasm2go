@@ -4,8 +4,8 @@ package helpers
 
 import (
 	"errors"
-	"fmt"
 	"runtime"
+	"strconv"
 	"syscall"
 	"unsafe"
 )
@@ -40,7 +40,7 @@ func unmapPages(mem []byte) error { return syscall.Munmap(mem) }
 func mapLinearMemory(fd, length, flags int) ([]byte, error) {
 	if length <= 0 {
 		// Nothing could release a mapping that its slice cannot locate.
-		return nil, fmt.Errorf("linear memory of %d bytes cannot be mapped", length)
+		return nil, errors.New("linear memory of " + strconv.Itoa(length) + " bytes cannot be mapped")
 	}
 	if !guardedLinearMemory {
 		return recordedMapping(func() ([]byte, error) {

@@ -4,7 +4,7 @@ package helpers
 
 import (
 	"errors"
-	"fmt"
+	"strconv"
 	"sync"
 	"unsafe"
 )
@@ -46,7 +46,7 @@ const guardedLinearMemory = unsafe.Sizeof(uintptr(0)) == 8
 func newLinearMemory(minBytes, limit uint64) (mem, reserve []byte, err error) {
 	reserve, err = recordedMapping(func() ([]byte, error) { return reservePages(int(limit + linearMemoryGuard)) })
 	if err != nil {
-		return nil, nil, fmt.Errorf("reserving linear memory: %w", err)
+		return nil, nil, wrapError("reserving linear memory", err)
 	}
 	if err := commitLinearMemory(reserve, 0, minBytes); err != nil {
 		return nil, nil, errors.Join(err, unmapLinearMemory(reserve))
@@ -62,7 +62,7 @@ func commitLinearMemory(reserve []byte, from, to uint64) error {
 		return nil
 	}
 	if err := openPages(reserve[from:to]); err != nil {
-		return fmt.Errorf("committing linear memory: %w", err)
+		return wrapError("committing linear memory", err)
 	}
 	return nil
 }
@@ -74,7 +74,7 @@ func decommitLinearMemory(reserve []byte, from, to uint64) error {
 		return nil
 	}
 	if err := closePages(reserve[from:to]); err != nil {
-		return fmt.Errorf("closing linear memory: %w", err)
+		return wrapError("closing linear memory", err)
 	}
 	return nil
 }
@@ -134,15 +134,16 @@ func releaseLinearMemory(mem []byte) {
 // linearMappings recorded it.
 func unmapLinearMemory(mem []byte) error {
 	base := unsafe.SliceData(mem)
+	addr := uintptr(unsafe.Pointer(base))
 	linearMappings.Lock()
-	length, ok := linearMappings.length[uintptr(unsafe.Pointer(base))]
-	delete(linearMappings.length, uintptr(unsafe.Pointer(base)))
+	length, ok := linearMappings.length[addr]
+	delete(linearMappings.length, addr)
 	linearMappings.Unlock()
 	if !ok {
-		return fmt.Errorf("releasing linear memory: %p is not the start of a linear memory mapping", base)
+		return errors.New("releasing linear memory: 0x" + string(strconv.AppendUint(nil, uint64(addr), 16)) + " is not the start of a linear memory mapping")
 	}
 	if err := unmapPages(unsafe.Slice(base, length)); err != nil {
-		return fmt.Errorf("releasing linear memory: %w", err)
+		return wrapError("releasing linear memory", err)
 	}
 	return nil
 }
