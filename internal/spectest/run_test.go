@@ -26,11 +26,11 @@ const commandsRun = 59008
 
 // commandsRunBigEndian is commandsRun for a big-endian CPU, without the modules
 // that errByteOrder is about.
-const commandsRunBigEndian = 58027
+const commandsRunBigEndian = 58276
 
 // errByteOrder is the error for a module that does not run right on a big-endian
 // CPU yet.
-var errByteOrder = errors.New("vectors or atomic values are not read and written in little-endian order")
+var errByteOrder = errors.New("vectors are not read and written in little-endian order")
 
 // TestCommands runs the commands of the scripts on the modules, translated to Go
 // without assembly, which takes a run of the compiler for each: one program,
@@ -71,7 +71,7 @@ func TestCommands(t *testing.T) {
 			mod, ok := translations[string(bin)]
 			if !ok {
 				mod.pkg = fmt.Sprintf("m%d", len(translations))
-				if bigEndian && hasVectorOrAtomicAccess(t, bin) {
+				if bigEndian && hasVectorAccess(t, bin) {
 					mod.err = errByteOrder
 				} else {
 					mod.err = translate(t, bin, filepath.Join(dir, mod.pkg), mod.pkg)
@@ -162,9 +162,9 @@ func writeFile(t *testing.T, name string, data []byte) {
 	}
 }
 
-// hasVectorOrAtomicAccess reports whether the module has an instruction that
-// reads or writes the memory as a vector or atomically.
-func hasVectorOrAtomicAccess(t *testing.T, bin []byte) bool {
+// hasVectorAccess reports whether the module has an instruction that reads or
+// writes the memory as a vector.
+func hasVectorAccess(t *testing.T, bin []byte) bool {
 	t.Helper()
 	m, err := transpile.Parse(bytes.NewReader(bin))
 	if err != nil {
@@ -183,13 +183,12 @@ func hasVectorOrAtomicAccess(t *testing.T, bin []byte) bool {
 			if op, err = r.ReadByte(); err != nil {
 				break
 			}
-			if op == wasm.OpPrefixFD || op == wasm.OpPrefixFE {
+			if op == wasm.OpPrefixFD {
 				sub, err := wasm.NewInstrReader(r.Src()[r.Pos():]).ReadU32()
 				if err != nil {
 					t.Fatal(err)
 				}
-				if op == wasm.OpPrefixFE && sub != 0x03 || // all but atomic.fence
-					op == wasm.OpPrefixFD && (sub <= 0x0b || 0x54 <= sub && sub <= 0x5d) {
+				if sub <= 0x0b || 0x54 <= sub && sub <= 0x5d {
 					return true
 				}
 			}

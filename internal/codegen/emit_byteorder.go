@@ -18,12 +18,18 @@ import (
 //	x = *_L(p)        instead of    x = *(*int32)(p)
 //	*_I(p) = _M(x)                  *(*int32)(p) = x
 //
+//	x = _M(atomic.LoadInt32(_I(p)))        x = int32(atomic.LoadInt32((*int32)(p)))
+//	atomic.StoreInt32(_I(p), _M(x))        atomic.StoreInt32((*int32)(p), int32(x))
+//
 // A file for little-endian CPUs declares _L and _M as other names of the types
 // *int32 and int32. They are conversions then, and gc compiles what it does
 // without them. A file for big-endian CPUs declares functions: _L returns a
 // pointer to the value with its bytes reversed, and _M returns x with its
 // bytes reversed. The names are in bodyTypes, and have the underscore in the
 // package of a single-package output only, as the others there.
+//
+// The helpers for the other atomic instructions use names of the same two
+// files, always with the underscore.
 
 //go:embed helpers/linearmem_little.go
 var linearMemLittleSrc string
@@ -61,6 +67,21 @@ func littleEndianAccesses(body *ast.BlockStmt, prefix string) {
 	})
 }
 
+// atomicValue returns e, the value that an atomic load or store of the type typ
+// reads or writes, under the name of _M or _Y in the package that is emitted now.
+func (t *translator) atomicValue(typ string, e ast.Expr) ast.Expr {
+	name := "_"
+	if t.inBodyPackage() {
+		name = ""
+	}
+	for _, b := range bodyTypes {
+		if b.typ == typ {
+			name += b.value
+		}
+	}
+	return &ast.CallExpr{Fun: newID(name), Args: []ast.Expr{e}}
+}
+
 // accessedType returns the type of an access of the memory as derefExpr makes
 // it, or "" if e is something else.
 func accessedType(e ast.Expr) string {
@@ -89,15 +110,20 @@ func storedValue(v ast.Expr, typ, name string) ast.Expr {
 
 // appendByteOrderFiles adds to files, for the package pkg in dir, those that
 // declare the names for the accesses of the memory which decls, the function
-// bodies of the package, have.
+// bodies and helpers of the package, have.
 func appendByteOrderFiles(files map[string][]byte, dir, pkg, prefix string, decls []ast.Decl) error {
-	called := map[string]bool{}
+	named := map[string]bool{} // what is called, and the conditions
 	for _, d := range decls {
 		ast.Inspect(d, func(n ast.Node) bool {
-			if call, ok := n.(*ast.CallExpr); ok {
-				if id, ok := call.Fun.(*ast.Ident); ok {
-					called[id.Name] = true
-				}
+			var e ast.Expr
+			switch n := n.(type) {
+			case *ast.CallExpr:
+				e = n.Fun
+			case *ast.IfStmt:
+				e = n.Cond
+			}
+			if id, ok := e.(*ast.Ident); ok {
+				named[id.Name] = true
 			}
 			return true
 		})
@@ -114,14 +140,17 @@ func appendByteOrderFiles(files map[string][]byte, dir, pkg, prefix string, decl
 			case *ast.FuncDecl:
 				id = d.Name
 			case *ast.GenDecl:
-				spec, ok := d.Specs[0].(*ast.TypeSpec)
-				if !ok {
+				switch spec := d.Specs[0].(type) {
+				case *ast.TypeSpec:
+					id = spec.Name
+				case *ast.ValueSpec:
+					id = spec.Names[0]
+				default:
 					return true // the imports
 				}
-				id = spec.Name
 			}
 			id.Name = prefix + strings.TrimPrefix(id.Name, "_")
-			return !called[id.Name]
+			return !named[id.Name]
 		})
 		if len(used) == 0 {
 			return nil

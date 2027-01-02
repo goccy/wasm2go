@@ -34,6 +34,8 @@ func TestLittleEndianAccesses(t *testing.T) {
 	}{
 		"int32":                {func() { *(*int32)(p) = _M(int32(low32)) }, uint64(low32)},
 		"int64":                {func() { *(*int64)(p) = _Y(int64(low32) << 24) }, uint64(low32) << 24},
+		"uint32":               {func() { *(*uint32)(p) = _X(low32) }, uint64(low32)},
+		"uint64":               {func() { *(*uint64)(p) = _A(word) }, word},
 		"uint32 from an int64": {func() { *(*uint32)(p) = _X(int64(low32) | 1<<40) }, uint64(low32)},
 		"uint16 from an int32": {func() { *(*uint16)(p) = _W(int32(low16) | 1<<20) }, uint64(low16)},
 		"uint16 from an int64": {func() { *(*uint16)(p) = _W(int64(low16) | 1<<40) }, uint64(low16)},

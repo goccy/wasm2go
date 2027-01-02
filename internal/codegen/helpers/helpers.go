@@ -1534,8 +1534,11 @@ func memoryCopy(m *Module, dst int32, src int32, n int32) {
 // "Inline atomics"). Effective addresses are computed in uint64 so
 // base+offset cannot wrap; misalignment traps, as the proposal requires
 // (unlike plain loads/stores, which tolerate it). 8/16-bit RMWs emulate subword atomicity with a CAS
-// loop on the containing aligned 32-bit word — little-endian hosts only,
-// which is every architecture wasm2go targets.
+// loop on the containing aligned 32-bit word.
+//
+// A word that goes from or to the memory passes through _X (32 bits) or _A (64
+// bits). They reverse its bytes on a big-endian CPU and are conversions on any
+// other (linearmem_big.go, linearmem_little.go).
 
 //go:noinline
 func wasm_trap_atomic_oob() { panic(memoryOutOfBounds{}) }
@@ -1619,19 +1622,19 @@ func atomicPtr64At(m *Module, ea uint64) *uint64 {
 // memory: a wasi thread has been spawned, or the host has joined an instance
 // of its own to m's (JoinAgent, which takes a thread ID for it). Until that
 // happens the engine's own atomic ops (interrupt-flag reads, GC bookkeeping)
-// have no peer to race, so store/RMW helpers take an ordinary
-// read-modify-write instead of a LOCKed one. The 0->1 transition happens on
-// the sole agent (inside threadSpawn, or in the JoinAgent the host makes
-// before the joined instance runs), and the `go` statement that starts the
-// other agent publishes every prior non-atomic write to it, so the fast path
-// is race-free.
+// have no peer to race, so the store helpers and the 8- and 16-bit
+// read-modify-writes access the memory without a LOCK. The 0->1 transition
+// happens on the sole agent (inside threadSpawn, or in the JoinAgent the host
+// makes before the joined instance runs), and the `go` statement that starts
+// the other agent publishes every prior non-atomic write to it, so the fast
+// path is race-free.
 func atomicsContended(m *Module) bool {
 	return m.threads != nil && m.threads.nextTID.Load() != 0
 }
 
 // atomicSubword32 runs op on the byte lanes [shift, shift+bits) of the
 // aligned 32-bit word containing ea, via a CAS loop; returns the OLD lane
-// value zero-extended. Little-endian lane math.
+// value zero-extended.
 //
 //go:noinline
 func atomicSubword32(m *Module, ea uint64, bits uint, op func(old uint32) uint32) uint32 {
@@ -1639,16 +1642,16 @@ func atomicSubword32(m *Module, ea uint64, bits uint, op func(old uint32) uint32
 	shift := uint(ea&3) * 8
 	mask := uint32(1)<<bits - 1
 	if !atomicsContended(m) {
-		cur := *word
+		cur := _X(*word)
 		lane := (cur >> shift) & mask
-		*word = (cur &^ (mask << shift)) | ((op(lane) & mask) << shift)
+		*word = _X((cur &^ (mask << shift)) | ((op(lane) & mask) << shift))
 		return lane
 	}
 	for {
-		cur := atomic.LoadUint32(word)
+		cur := _X(atomic.LoadUint32(word))
 		lane := (cur >> shift) & mask
 		next := (cur &^ (mask << shift)) | ((op(lane) & mask) << shift)
-		if atomic.CompareAndSwapUint32(word, cur, next) {
+		if atomic.CompareAndSwapUint32(word, _X(cur), _X(next)) {
 			return lane
 		}
 	}
@@ -1664,21 +1667,21 @@ func atomicSubword32(m *Module, ea uint64, bits uint, op func(old uint32) uint32
 
 //go:noinline
 func atomicLoad32At(m *Module, ea uint64) int32 {
-	return int32(atomic.LoadUint32(atomicPtr32At(m, ea)))
+	return int32(_X(atomic.LoadUint32(atomicPtr32At(m, ea))))
 }
 
 //go:noinline
 func atomicLoad64At(m *Module, ea uint64) int64 {
-	return int64(atomic.LoadUint64(atomicPtr64At(m, ea)))
+	return int64(_A(atomic.LoadUint64(atomicPtr64At(m, ea))))
 }
 
 //go:noinline
 func atomicStore32At(m *Module, ea uint64, v int32) int32 {
 	p := atomicPtr32At(m, ea)
 	if atomicsContended(m) {
-		atomic.StoreUint32(p, uint32(v))
+		atomic.StoreUint32(p, _X(uint32(v)))
 	} else {
-		*p = uint32(v)
+		*p = _X(uint32(v))
 	}
 	return 0
 }
@@ -1687,24 +1690,22 @@ func atomicStore32At(m *Module, ea uint64, v int32) int32 {
 func atomicStore64At(m *Module, ea uint64, v int64) int32 {
 	p := atomicPtr64At(m, ea)
 	if atomicsContended(m) {
-		atomic.StoreUint64(p, uint64(v))
+		atomic.StoreUint64(p, _A(uint64(v)))
 	} else {
-		*p = uint64(v)
+		*p = _A(uint64(v))
 	}
 	return 0
 }
 
+// The read-modify-write cores are those on a pointer (see below), which the
+// emitter calls itself wherever it knows the offset.
+
 //go:noinline
 func atomicRmw32At(m *Module, ea uint64, op func(old uint32) uint32) int32 {
 	p := atomicPtr32At(m, ea)
-	if !atomicsContended(m) {
-		cur := *p
-		*p = op(cur)
-		return int32(cur)
-	}
 	for {
-		cur := atomic.LoadUint32(p)
-		if atomic.CompareAndSwapUint32(p, cur, op(cur)) {
+		cur := _X(atomic.LoadUint32(p))
+		if atomicRmwCmpxchgU32(p, cur, op(cur)) == cur {
 			return int32(cur)
 		}
 	}
@@ -1713,14 +1714,9 @@ func atomicRmw32At(m *Module, ea uint64, op func(old uint32) uint32) int32 {
 //go:noinline
 func atomicRmw64At(m *Module, ea uint64, op func(old uint64) uint64) int64 {
 	p := atomicPtr64At(m, ea)
-	if !atomicsContended(m) {
-		cur := *p
-		*p = op(cur)
-		return int64(cur)
-	}
 	for {
-		cur := atomic.LoadUint64(p)
-		if atomic.CompareAndSwapUint64(p, cur, op(cur)) {
+		cur := _A(atomic.LoadUint64(p))
+		if atomicRmwCmpxchgU64(p, cur, op(cur)) == cur {
 			return int64(cur)
 		}
 	}
@@ -1728,143 +1724,64 @@ func atomicRmw64At(m *Module, ea uint64, op func(old uint64) uint64) int64 {
 
 //go:noinline
 func atomicRmwAdd32At(m *Module, ea uint64, v int32) int32 {
-	p := atomicPtr32At(m, ea)
-	if !atomicsContended(m) {
-		old := *p
-		*p = old + uint32(v)
-		return int32(old)
-	}
-	return int32(atomic.AddUint32(p, uint32(v)) - uint32(v))
+	return int32(atomicRmwAddU32(atomicPtr32At(m, ea), uint32(v)))
 }
 
 //go:noinline
 func atomicRmwSub32At(m *Module, ea uint64, v int32) int32 {
-	p := atomicPtr32At(m, ea)
-	if !atomicsContended(m) {
-		old := *p
-		*p = old - uint32(v)
-		return int32(old)
-	}
-	return int32(atomic.AddUint32(p, -uint32(v)) + uint32(v))
+	return int32(atomicRmwSubU32(atomicPtr32At(m, ea), uint32(v)))
 }
 
 //go:noinline
 func atomicRmwXchg32At(m *Module, ea uint64, v int32) int32 {
-	p := atomicPtr32At(m, ea)
-	if !atomicsContended(m) {
-		old := *p
-		*p = uint32(v)
-		return int32(old)
-	}
-	return int32(atomic.SwapUint32(p, uint32(v)))
+	return int32(atomicRmwXchgU32(atomicPtr32At(m, ea), uint32(v)))
 }
 
 //go:noinline
 func atomicRmwCmpxchg32At(m *Module, ea uint64, expected, replacement int32) int32 {
-	p := atomicPtr32At(m, ea)
-	if !atomicsContended(m) {
-		cur := *p
-		if cur == uint32(expected) {
-			*p = uint32(replacement)
-		}
-		return int32(cur)
-	}
-	for {
-		cur := atomic.LoadUint32(p)
-		if cur != uint32(expected) {
-			return int32(cur)
-		}
-		if atomic.CompareAndSwapUint32(p, cur, uint32(replacement)) {
-			return int32(cur)
-		}
-	}
+	return int32(atomicRmwCmpxchgU32(atomicPtr32At(m, ea), uint32(expected), uint32(replacement)))
 }
 
 //go:noinline
 func atomicRmwAdd64At(m *Module, ea uint64, v int64) int64 {
-	p := atomicPtr64At(m, ea)
-	if !atomicsContended(m) {
-		old := *p
-		*p = old + uint64(v)
-		return int64(old)
-	}
-	return int64(atomic.AddUint64(p, uint64(v)) - uint64(v))
+	return int64(atomicRmwAddU64(atomicPtr64At(m, ea), uint64(v)))
 }
 
 //go:noinline
 func atomicRmwSub64At(m *Module, ea uint64, v int64) int64 {
-	p := atomicPtr64At(m, ea)
-	if !atomicsContended(m) {
-		old := *p
-		*p = old - uint64(v)
-		return int64(old)
-	}
-	return int64(atomic.AddUint64(p, -uint64(v)) + uint64(v))
+	return int64(atomicRmwSubU64(atomicPtr64At(m, ea), uint64(v)))
 }
 
 //go:noinline
 func atomicRmwXchg64At(m *Module, ea uint64, v int64) int64 {
-	p := atomicPtr64At(m, ea)
-	if !atomicsContended(m) {
-		old := *p
-		*p = uint64(v)
-		return int64(old)
-	}
-	return int64(atomic.SwapUint64(p, uint64(v)))
+	return int64(atomicRmwXchgU64(atomicPtr64At(m, ea), uint64(v)))
 }
 
 //go:noinline
 func atomicRmwCmpxchg64At(m *Module, ea uint64, expected, replacement int64) int64 {
-	p := atomicPtr64At(m, ea)
-	if !atomicsContended(m) {
-		cur := *p
-		if cur == uint64(expected) {
-			*p = uint64(replacement)
-		}
-		return int64(cur)
-	}
-	for {
-		cur := atomic.LoadUint64(p)
-		if cur != uint64(expected) {
-			return int64(cur)
-		}
-		if atomic.CompareAndSwapUint64(p, cur, uint64(replacement)) {
-			return int64(cur)
-		}
-	}
+	return int64(atomicRmwCmpxchgU64(atomicPtr64At(m, ea), uint64(expected), uint64(replacement)))
 }
 
-// The i64 RMW ops over a 32-bit lane (rmw32_u): always LOCKed accesses,
-// matching the pre-refactor helpers (they never had the uncontended fast
-// path the full-width forms have).
+// The i64 RMW ops over a 32-bit lane (rmw32_u).
 
 //go:noinline
 func atomicRmwAdd64_32uAt(m *Module, ea uint64, v int64) int64 {
-	return int64(atomic.AddUint32(atomicPtr32At(m, ea), uint32(v)) - uint32(v))
+	return int64(atomicRmwAddU32(atomicPtr32At(m, ea), uint32(v)))
 }
 
 //go:noinline
 func atomicRmwSub64_32uAt(m *Module, ea uint64, v int64) int64 {
-	return int64(atomic.AddUint32(atomicPtr32At(m, ea), -uint32(v)) + uint32(v))
+	return int64(atomicRmwSubU32(atomicPtr32At(m, ea), uint32(v)))
 }
 
 //go:noinline
 func atomicRmwXchg64_32uAt(m *Module, ea uint64, v int64) int64 {
-	return int64(atomic.SwapUint32(atomicPtr32At(m, ea), uint32(v)))
+	return int64(atomicRmwXchgU32(atomicPtr32At(m, ea), uint32(v)))
 }
 
 //go:noinline
 func atomicRmwCmpxchg64_32uAt(m *Module, ea uint64, expected, replacement int64) int64 {
-	p := atomicPtr32At(m, ea)
-	for {
-		cur := atomic.LoadUint32(p)
-		if cur != uint32(expected) {
-			return int64(cur)
-		}
-		if atomic.CompareAndSwapUint32(p, cur, uint32(replacement)) {
-			return int64(cur)
-		}
-	}
+	return int64(atomicRmwCmpxchgU32(atomicPtr32At(m, ea), uint32(expected), uint32(replacement)))
 }
 
 // ----- Read-modify-write atomics on a pointer -------------------------------
@@ -1883,20 +1800,35 @@ func atomicRmwCmpxchg64_32uAt(m *Module, ea uint64, expected, replacement int64)
 // spawned, so they also hold when agents the module did not spawn share the
 // memory. They return the old value, as the wasm instructions do.
 
-func atomicRmwAddU32(p *uint32, v uint32) uint32 { return atomic.AddUint32(p, v) - v }
+func atomicRmwAddU32(p *uint32, v uint32) uint32 {
+	if _bigEndian { // where the instruction would carry from byte to byte the other way
+		for {
+			cur := _X(atomic.LoadUint32(p))
+			if atomic.CompareAndSwapUint32(p, _X(cur), _X(cur+v)) {
+				return cur
+			}
+		}
+	}
+	return atomic.AddUint32(p, v) - v
+}
 
-func atomicRmwSubU32(p *uint32, v uint32) uint32 { return atomic.AddUint32(p, -v) + v }
+func atomicRmwSubU32(p *uint32, v uint32) uint32 {
+	if _bigEndian {
+		return atomicRmwAddU32(p, -v)
+	}
+	return atomic.AddUint32(p, -v) + v
+}
 
-func atomicRmwAndU32(p *uint32, v uint32) uint32 { return atomic.AndUint32(p, v) }
+func atomicRmwAndU32(p *uint32, v uint32) uint32 { return _X(atomic.AndUint32(p, _X(v))) }
 
-func atomicRmwOrU32(p *uint32, v uint32) uint32 { return atomic.OrUint32(p, v) }
+func atomicRmwOrU32(p *uint32, v uint32) uint32 { return _X(atomic.OrUint32(p, _X(v))) }
 
-func atomicRmwXchgU32(p *uint32, v uint32) uint32 { return atomic.SwapUint32(p, v) }
+func atomicRmwXchgU32(p *uint32, v uint32) uint32 { return _X(atomic.SwapUint32(p, _X(v))) }
 
 func atomicRmwXorU32(p *uint32, v uint32) uint32 {
 	for {
-		cur := atomic.LoadUint32(p)
-		if atomic.CompareAndSwapUint32(p, cur, cur^v) {
+		cur := _X(atomic.LoadUint32(p))
+		if atomic.CompareAndSwapUint32(p, _X(cur), _X(cur^v)) {
 			return cur
 		}
 	}
@@ -1907,27 +1839,42 @@ func atomicRmwXorU32(p *uint32, v uint32) uint32 {
 // swap took place.
 func atomicRmwCmpxchgU32(p *uint32, expected, replacement uint32) uint32 {
 	for {
-		cur := atomic.LoadUint32(p)
-		if cur != expected || atomic.CompareAndSwapUint32(p, cur, replacement) {
+		cur := _X(atomic.LoadUint32(p))
+		if cur != expected || atomic.CompareAndSwapUint32(p, _X(cur), _X(replacement)) {
 			return cur
 		}
 	}
 }
 
-func atomicRmwAddU64(p *uint64, v uint64) uint64 { return atomic.AddUint64(p, v) - v }
+func atomicRmwAddU64(p *uint64, v uint64) uint64 {
+	if _bigEndian { // see atomicRmwAddU32
+		for {
+			cur := _A(atomic.LoadUint64(p))
+			if atomic.CompareAndSwapUint64(p, _A(cur), _A(cur+v)) {
+				return cur
+			}
+		}
+	}
+	return atomic.AddUint64(p, v) - v
+}
 
-func atomicRmwSubU64(p *uint64, v uint64) uint64 { return atomic.AddUint64(p, -v) + v }
+func atomicRmwSubU64(p *uint64, v uint64) uint64 {
+	if _bigEndian {
+		return atomicRmwAddU64(p, -v)
+	}
+	return atomic.AddUint64(p, -v) + v
+}
 
-func atomicRmwAndU64(p *uint64, v uint64) uint64 { return atomic.AndUint64(p, v) }
+func atomicRmwAndU64(p *uint64, v uint64) uint64 { return _A(atomic.AndUint64(p, _A(v))) }
 
-func atomicRmwOrU64(p *uint64, v uint64) uint64 { return atomic.OrUint64(p, v) }
+func atomicRmwOrU64(p *uint64, v uint64) uint64 { return _A(atomic.OrUint64(p, _A(v))) }
 
-func atomicRmwXchgU64(p *uint64, v uint64) uint64 { return atomic.SwapUint64(p, v) }
+func atomicRmwXchgU64(p *uint64, v uint64) uint64 { return _A(atomic.SwapUint64(p, _A(v))) }
 
 func atomicRmwXorU64(p *uint64, v uint64) uint64 {
 	for {
-		cur := atomic.LoadUint64(p)
-		if atomic.CompareAndSwapUint64(p, cur, cur^v) {
+		cur := _A(atomic.LoadUint64(p))
+		if atomic.CompareAndSwapUint64(p, _A(cur), _A(cur^v)) {
 			return cur
 		}
 	}
@@ -1936,8 +1883,8 @@ func atomicRmwXorU64(p *uint64, v uint64) uint64 {
 // atomicRmwCmpxchgU64 is atomicRmwCmpxchgU32 on 64 bits.
 func atomicRmwCmpxchgU64(p *uint64, expected, replacement uint64) uint64 {
 	for {
-		cur := atomic.LoadUint64(p)
-		if cur != expected || atomic.CompareAndSwapUint64(p, cur, replacement) {
+		cur := _A(atomic.LoadUint64(p))
+		if cur != expected || atomic.CompareAndSwapUint64(p, _A(cur), _A(replacement)) {
 			return cur
 		}
 	}
@@ -1947,11 +1894,11 @@ func atomicRmwCmpxchgU64(p *uint64, expected, replacement uint64) uint64 {
 // (0xff or 0xffff) the emitter passes, in a 32-bit word holding it, and
 // return the lane's old value. and and or are one atomic instruction on the
 // word, the bits outside the lane left as they are; the others are a
-// compare-and-swap loop that changes only the lane's bits. Little-endian
-// lane order, as every target wasm2go has.
+// compare-and-swap loop that changes only the lane's bits.
 
 // atomicLane returns the word holding the lane at p and the lane's shift in
-// it. The word is the aligned one holding p, and holds the lane whole: the
+// it, for the word with its bytes in little-endian order. The word is the
+// aligned one holding p, and holds the lane whole: the
 // caller has trapped where the lane is not aligned. The linear memory starts
 // at an address aligned to at least 8 bytes, so p's low bits are the
 // effective address's.
@@ -1962,20 +1909,20 @@ func atomicLane(p unsafe.Pointer) (*uint32, uint32) {
 
 func atomicRmwAndLane(p unsafe.Pointer, mask, v uint32) uint32 {
 	word, shift := atomicLane(p)
-	return (atomic.AndUint32(word, ^((^v&mask)<<shift)) >> shift) & mask
+	return (_X(atomic.AndUint32(word, _X(^((^v&mask)<<shift)))) >> shift) & mask
 }
 
 func atomicRmwOrLane(p unsafe.Pointer, mask, v uint32) uint32 {
 	word, shift := atomicLane(p)
-	return (atomic.OrUint32(word, (v&mask)<<shift) >> shift) & mask
+	return (_X(atomic.OrUint32(word, _X((v&mask)<<shift))) >> shift) & mask
 }
 
 func atomicRmwAddLane(p unsafe.Pointer, mask, v uint32) uint32 {
 	word, shift := atomicLane(p)
 	for {
-		cur := atomic.LoadUint32(word)
+		cur := _X(atomic.LoadUint32(word))
 		lane := (cur >> shift) & mask
-		if atomic.CompareAndSwapUint32(word, cur, cur^((lane^(lane+v))&mask)<<shift) {
+		if atomic.CompareAndSwapUint32(word, _X(cur), _X(cur^((lane^(lane+v))&mask)<<shift)) {
 			return lane
 		}
 	}
@@ -1984,9 +1931,9 @@ func atomicRmwAddLane(p unsafe.Pointer, mask, v uint32) uint32 {
 func atomicRmwSubLane(p unsafe.Pointer, mask, v uint32) uint32 {
 	word, shift := atomicLane(p)
 	for {
-		cur := atomic.LoadUint32(word)
+		cur := _X(atomic.LoadUint32(word))
 		lane := (cur >> shift) & mask
-		if atomic.CompareAndSwapUint32(word, cur, cur^((lane^(lane-v))&mask)<<shift) {
+		if atomic.CompareAndSwapUint32(word, _X(cur), _X(cur^((lane^(lane-v))&mask)<<shift)) {
 			return lane
 		}
 	}
@@ -1995,8 +1942,8 @@ func atomicRmwSubLane(p unsafe.Pointer, mask, v uint32) uint32 {
 func atomicRmwXorLane(p unsafe.Pointer, mask, v uint32) uint32 {
 	word, shift := atomicLane(p)
 	for {
-		cur := atomic.LoadUint32(word)
-		if atomic.CompareAndSwapUint32(word, cur, cur^(v&mask)<<shift) {
+		cur := _X(atomic.LoadUint32(word))
+		if atomic.CompareAndSwapUint32(word, _X(cur), _X(cur^(v&mask)<<shift)) {
 			return (cur >> shift) & mask
 		}
 	}
@@ -2005,9 +1952,9 @@ func atomicRmwXorLane(p unsafe.Pointer, mask, v uint32) uint32 {
 func atomicRmwXchgLane(p unsafe.Pointer, mask, v uint32) uint32 {
 	word, shift := atomicLane(p)
 	for {
-		cur := atomic.LoadUint32(word)
+		cur := _X(atomic.LoadUint32(word))
 		lane := (cur >> shift) & mask
-		if atomic.CompareAndSwapUint32(word, cur, cur^((lane^v)&mask)<<shift) {
+		if atomic.CompareAndSwapUint32(word, _X(cur), _X(cur^((lane^v)&mask)<<shift)) {
 			return lane
 		}
 	}
@@ -2019,9 +1966,9 @@ func atomicRmwXchgLane(p unsafe.Pointer, mask, v uint32) uint32 {
 func atomicRmwCmpxchgLane(p unsafe.Pointer, mask, expected, replacement uint32) uint32 {
 	word, shift := atomicLane(p)
 	for {
-		cur := atomic.LoadUint32(word)
+		cur := _X(atomic.LoadUint32(word))
 		lane := (cur >> shift) & mask
-		if lane != expected&mask || atomic.CompareAndSwapUint32(word, cur, cur^((lane^replacement)&mask)<<shift) {
+		if lane != expected&mask || atomic.CompareAndSwapUint32(word, _X(cur), _X(cur^((lane^replacement)&mask)<<shift)) {
 			return lane
 		}
 	}
@@ -2137,7 +2084,7 @@ func atomicLoad64_16u(m *Module, addr int32, offset int32) int64 {
 
 //go:noinline
 func atomicLoad64_32u(m *Module, addr int32, offset int32) int64 {
-	return int64(atomic.LoadUint32(atomicPtr32At(m, atomicEA(m, addr, offset, 4))))
+	return int64(_X(atomic.LoadUint32(atomicPtr32At(m, atomicEA(m, addr, offset, 4)))))
 }
 
 //go:noinline
@@ -2317,20 +2264,7 @@ func atomicRmwXchg32_16u(m *Module, addr, offset, v int32) int32 {
 //
 //go:noinline
 func atomicCmpxchgSubword(m *Module, ea uint64, bits uint, expected, replacement uint32) uint32 {
-	word := (*uint32)(unsafe.Pointer(&m.memory[ea&^3]))
-	shift := uint(ea&3) * 8
-	mask := uint32(1)<<bits - 1
-	for {
-		cur := atomic.LoadUint32(word)
-		lane := (cur >> shift) & mask
-		if lane != expected&mask {
-			return lane
-		}
-		next := (cur &^ (mask << shift)) | ((replacement & mask) << shift)
-		if atomic.CompareAndSwapUint32(word, cur, next) {
-			return lane
-		}
-	}
+	return atomicRmwCmpxchgLane(unsafe.Add(m.M, uintptr(ea)), 1<<bits-1, expected, replacement)
 }
 
 //go:noinline
@@ -2479,7 +2413,7 @@ func atomicNotify(m *Module, addr int32, offset int32, count int32) int32 {
 func atomicWait32At(m *Module, ea uint64, expected int32, timeout int64) int32 {
 	p := atomicPtr32At(m, ea)
 	return atomicWait(m, ea, timeout, func() bool {
-		return int32(atomic.LoadUint32(p)) == expected
+		return int32(_X(atomic.LoadUint32(p))) == expected
 	})
 }
 
@@ -2487,7 +2421,7 @@ func atomicWait32At(m *Module, ea uint64, expected int32, timeout int64) int32 {
 func atomicWait64At(m *Module, ea uint64, expected int64, timeout int64) int32 {
 	p := atomicPtr64At(m, ea)
 	return atomicWait(m, ea, timeout, func() bool {
-		return int64(atomic.LoadUint64(p)) == expected
+		return int64(_A(atomic.LoadUint64(p))) == expected
 	})
 }
 
@@ -2610,7 +2544,7 @@ func atomicLoad64_16u_m64(m *Module, addr int64, offset int64) int64 {
 
 //go:noinline
 func atomicLoad64_32u_m64(m *Module, addr int64, offset int64) int64 {
-	return int64(atomic.LoadUint32(atomicPtr32At(m, atomicEA64(m, addr, offset, 4))))
+	return int64(_X(atomic.LoadUint32(atomicPtr32At(m, atomicEA64(m, addr, offset, 4)))))
 }
 
 //go:noinline

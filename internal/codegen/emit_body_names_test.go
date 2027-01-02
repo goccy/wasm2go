@@ -53,7 +53,7 @@ func TestNameLocalsOfBodyPackage(t *testing.T) {
 					*(*uint16)(unsafe.Add(m.M, 4)) = uint16(l0)
 					*(*uint32)(unsafe.Add(m.M, 4)) = uint32(l1)
 					*(*float32)(unsafe.Add(m.M, 4)) = l2
-					atomic.StoreUint32((*uint32)(unsafe.Add(m.M, 4)), uint32(v1))
+					atomic.StoreInt32((*int32)(unsafe.Add(m.M, 4)), M(v1))
 					base.G(v1, v2, v3, v4, v5, v6)
 				}`,
 			want: `
@@ -71,7 +71,7 @@ func TestNameLocalsOfBodyPackage(t *testing.T) {
 					*H(p.Add(m.M, 4)) = W(l0)
 					*U(p.Add(m.M, 4)) = X(l1)
 					*F(p.Add(m.M, 4)) = Q(l2)
-					atomic.StoreUint32(U(p.Add(m.M, 4)), u(a))
+					atomic.StoreInt32(I(p.Add(m.M, 4)), M(a))
 					base.G(a, c, d, e, f, g)
 				}`,
 		},

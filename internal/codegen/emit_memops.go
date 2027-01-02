@@ -491,8 +491,10 @@ func storeSpec(v *ssa.Value) (memOpSpec, bool) {
 // load/store) are emitted inline as sync/atomic intrinsics instead of
 // the base.AtomicLoad*/AtomicStore* helper calls:
 //
-//	int32(atomic.LoadUint32((*uint32)(unsafe.Add(mBase, <off>))))
-//	atomic.StoreUint32((*uint32)(unsafe.Add(mBase, <off>)), uint32(vN))
+//	_M(atomic.LoadInt32((*int32)(unsafe.Add(mBase, <off>))))
+//	atomic.StoreInt32((*int32)(unsafe.Add(mBase, <off>)), _M(vN))
+//
+// (_M reverses the bytes on a big-endian CPU, see emit_byteorder.go.)
 //
 // The helper chain is three //go:noinline calls deep (AtomicLoad32 →
 // AtomicPtr32 → AtomicEA — noinline so the closure-taking RMW helpers
@@ -533,11 +535,11 @@ func storeSpec(v *ssa.Value) (memOpSpec, bool) {
 type atomicInlineSpec struct {
 	elemType memElem
 	fn       string // sync/atomic function name of a load or store
-	loadCast string // int32 / int64 wrap on load and read-modify-write results; "" for stores
 	isStore  bool
 
 	rmw     string // the read-modify-write helper; "" for a load or store
 	operand string // uint32 / uint64: the helper's operand type
+	result  string // int32 / int64: the type its result is converted to
 	cmpxchg bool   // two operands, expected and replacement
 }
 
@@ -547,14 +549,14 @@ type atomicInlineSpec struct {
 // memOffsetExpr / memOffsetExpr64); absence means "keep the helper
 // call".
 var atomicInlineSpecs = map[string]atomicInlineSpec{
-	"atomicLoad32":      {elemType: elemUint32, fn: "LoadUint32", loadCast: "int32"},
-	"atomicLoad64":      {elemType: elemUint64, fn: "LoadUint64", loadCast: "int64"},
-	"atomicStore32":     {elemType: elemUint32, fn: "StoreUint32", isStore: true},
-	"atomicStore64":     {elemType: elemUint64, fn: "StoreUint64", isStore: true},
-	"atomicLoad32_m64":  {elemType: elemUint32, fn: "LoadUint32", loadCast: "int32"},
-	"atomicLoad64_m64":  {elemType: elemUint64, fn: "LoadUint64", loadCast: "int64"},
-	"atomicStore32_m64": {elemType: elemUint32, fn: "StoreUint32", isStore: true},
-	"atomicStore64_m64": {elemType: elemUint64, fn: "StoreUint64", isStore: true},
+	"atomicLoad32":      {elemType: elemInt32, fn: "LoadInt32"},
+	"atomicLoad64":      {elemType: elemInt64, fn: "LoadInt64"},
+	"atomicStore32":     {elemType: elemInt32, fn: "StoreInt32", isStore: true},
+	"atomicStore64":     {elemType: elemInt64, fn: "StoreInt64", isStore: true},
+	"atomicLoad32_m64":  {elemType: elemInt32, fn: "LoadInt32"},
+	"atomicLoad64_m64":  {elemType: elemInt64, fn: "LoadInt64"},
+	"atomicStore32_m64": {elemType: elemInt32, fn: "StoreInt32", isStore: true},
+	"atomicStore64_m64": {elemType: elemInt64, fn: "StoreInt64", isStore: true},
 }
 
 func init() {
@@ -573,7 +575,7 @@ func init() {
 		for _, sz := range sizes {
 			spec := atomicInlineSpec{
 				elemType: sz.elemType,
-				loadCast: sz.result,
+				result:   sz.result,
 				operand:  "uint32",
 				cmpxchg:  f == "Cmpxchg",
 			}
@@ -852,11 +854,11 @@ func (em *ssaEmitter) emitAtomicInline(v *ssa.Value, emitExpr func(*ssa.Value) (
 		}
 		return &ast.CallExpr{
 			Fun:  atomicFn,
-			Args: []ast.Expr{ptr, &ast.CallExpr{Fun: newID(spec.elemType.name), Args: []ast.Expr{valExpr}}},
+			Args: []ast.Expr{ptr, em.t.atomicValue(spec.elemType.name, valExpr)},
 		}, true, nil
 	}
 	loaded := &ast.CallExpr{Fun: atomicFn, Args: []ast.Expr{ptr}}
-	return &ast.CallExpr{Fun: newID(spec.loadCast), Args: []ast.Expr{loaded}}, true, nil
+	return em.t.atomicValue(spec.elemType.name, loaded), true, nil
 }
 
 // emitAtomicRmw renders a read-modify-write OpAtomicCall as a call of its
@@ -892,7 +894,7 @@ func (em *ssaEmitter) emitAtomicRmw(v *ssa.Value, spec atomicInlineSpec, addr as
 	}
 	em.useHelper(spec.rmw)
 	call := &ast.CallExpr{Fun: em.helperRef(spec.rmw), Args: args}
-	return &ast.CallExpr{Fun: newID(spec.loadCast), Args: []ast.Expr{call}}, nil
+	return &ast.CallExpr{Fun: newID(spec.result), Args: []ast.Expr{call}}, nil
 }
 
 // atomicOperandExpr converts e, a wasm i32 or i64 operand, to the helper's

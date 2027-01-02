@@ -75,7 +75,7 @@ test-spec:
 # Without one they fail.
 test-spec-big-endian:
 	WASM2GO_SPEC_SUITE=$(BIN)/spec-suite go test -count=1 -exec 'env GOOS=linux GOARCH=s390x' \
-		-run '^(TestCommands|TestMemoryIsLittleEndian)$$' ./internal/spectest ./transpile
+		-run '^(TestCommands|TestMemoryIsLittleEndian|TestAtomicsAreLittleEndian|TestGcasmAtomicRmw)$$' ./internal/spectest ./transpile
 
 # benchmark compares the speed of a translated module that computes with and
 # without vectors with that of wazero and wasmtime. Each engine has processes of
