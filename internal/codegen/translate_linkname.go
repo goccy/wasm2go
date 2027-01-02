@@ -211,6 +211,9 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 			return Result{}, fmt.Errorf("format chunk p%d: %w", chunkIdx, err)
 		}
 		files[path] = buf.Bytes()
+		if err := appendByteOrderFiles(files, pkgFile.Name.Name+"/", pkgFile.Name.Name, "", bodies); err != nil {
+			return Result{}, err
+		}
 
 		// Per-chunk alias files — see emitChunkAliasFiles for the
 		// per-arch split (wrapper-pair on amd64/arm64, bare alias on

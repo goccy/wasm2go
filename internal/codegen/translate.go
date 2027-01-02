@@ -706,6 +706,9 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	if err := t.appendLinearMemoryFiles(res.Files); err != nil {
 		return Result{}, err
 	}
+	if err := appendByteOrderFiles(res.Files, "", opts.Package, "_", bodyDecls); err != nil {
+		return Result{}, err
+	}
 	res.FusedSimd = t.FusedTrees()
 	res.Outlined = t.outlinedByChunk
 	res.OutlinedSigs = t.outlinedSigs

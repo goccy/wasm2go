@@ -134,6 +134,11 @@ m := mymodule.NewWithWASI(mymodule.NewWASI(mymodule.WASIConfig{
 
 All flags: [docs/cli.md](docs/cli.md).
 
+The generated code runs on big-endian CPUs (`mips`, `mips64`, `ppc64` and
+`s390x`) as well, except for the SIMD and atomic instructions that access the
+memory, and loads whose value goes into a SIMD instruction: they still use the
+byte order of the CPU, which gives wrong results there.
+
 ### As a library
 
 ```go
