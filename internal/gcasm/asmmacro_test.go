@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -87,7 +88,12 @@ func TestAsmMacrosAssembleSame(t *testing.T) {
 				continue
 			}
 			stub := tree[strings.TrimSuffix(name, ".h")+".s"]
-			expanded, macros := testfixture.ExpandAsmMacros(string(data))
+			shared := tree[path.Join(path.Dir(name), "macros.h")]
+			if len(shared) > 0 {
+				used["macros.h"] = true
+			}
+			// The lines keep their numbers with the shared macros after them.
+			expanded, macros := testfixture.ExpandAsmMacros(string(data) + string(shared))
 			for _, line := range strings.Split(expanded, "\n") {
 				if c := strings.Index(line, "//"); c >= 0 {
 					line = line[:c]
@@ -122,6 +128,9 @@ func TestAsmMacrosAssembleSame(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(dir, arch+".h"), []byte(text), 0o644); err != nil {
 					t.Fatal(err)
 				}
+				if err := os.WriteFile(filepath.Join(dir, "macros.h"), shared, 0o644); err != nil {
+					t.Fatal(err)
+				}
 				obj := filepath.Join(dir, "out.o")
 				cmd := exec.Command("go", "tool", "asm", "-p", pkgPath, "-trimpath", dir, "-I", include,
 					"-D", "GOOS_linux", "-D", "GOARCH_"+arch, "-o", obj, src)
@@ -138,9 +147,9 @@ func TestAsmMacrosAssembleSame(t *testing.T) {
 			}
 		}
 	}
-	for _, stem := range []string{"Fn", "Hp", "To", "Tb", "Ts", "Ty", "Ls", "Po", "text"} {
+	for _, stem := range []string{"Fn", "Hp", "To", "Tb", "Ts", "Ty", "Ls", "Po", "text", "macros.h"} {
 		if !used[stem] {
-			t.Errorf("no file has a %s macro; the fixtures no longer exercise it", stem)
+			t.Errorf("no file has %s; the fixtures no longer exercise it", stem)
 		}
 	}
 }
@@ -157,11 +166,12 @@ func TestTextMacrosExpandToSpelled(t *testing.T) {
 	const importPath = "github.com/gentest/pkg"
 	named := 0
 	for _, fixture := range []string{"cg_indirect", "cg_memops", "cg_numerics", "cg_mem64"} {
-		for name, data := range macroBundleTree(t, fixture, importPath, 64) {
-			if !strings.HasSuffix(name, ".h") {
+		tree := macroBundleTree(t, fixture, importPath, 64)
+		for name, data := range tree {
+			if !strings.HasSuffix(name, ".h") || path.Base(name) == "macros.h" {
 				continue
 			}
-			expanded, _ := testfixture.ExpandAsmMacros(string(data))
+			expanded, _ := testfixture.ExpandAsmMacros(string(tree[path.Join(path.Dir(name), "macros.h")]) + string(data))
 			var lines []string
 			for _, line := range strings.Split(strings.TrimLeft(expanded, "\n"), "\n") {
 				if line == "" || strings.HasPrefix(line, "TEXT ") || strings.HasPrefix(line, "DATA ") || strings.HasPrefix(line, "GLOBL ") || strings.Contains(line, "//") {

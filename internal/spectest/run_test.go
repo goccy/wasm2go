@@ -66,6 +66,10 @@ func TestCommands(t *testing.T) {
 			}
 		}
 	}
+	// (module (memory (export "memory") 1 2))
+	if err := translate(t, []byte("\x00asm\x01\x00\x00\x00\x05\x04\x01\x01\x01\x02\x07\x0a\x01\x06memory\x02\x00"), filepath.Join(dir, "host"), "host"); err != nil {
+		t.Fatal(err)
+	}
 	program, err := os.ReadFile("testdata/run/main.go")
 	if err != nil {
 		t.Fatal(err)
@@ -158,7 +162,11 @@ func translate(t *testing.T, bin []byte, dir, pkg string) error {
 		}
 	}
 	var code bytes.Buffer
-	res, err := transpile.Translate(&code, m, transpile.Options{Package: pkg, PureOnly: true, EntryExports: entries})
+	res, err := transpile.Translate(&code, m, transpile.Options{
+		Package: pkg, PureOnly: true, EntryExports: entries,
+		// A 64-bit memory of another module may have a lower limit than m wants.
+		Memory64InstanceLimit: m.NumImportedMems > 0,
+	})
 	if err != nil {
 		return err
 	}
@@ -198,7 +206,7 @@ const tableType = "*struct{ Elems []any; Max uint32 }"
 // imports what I0, I1, ... name from a module host and exports E0, E1, ...
 func instantiateSource(pkg string, m *wasm.Module) string {
 	var fields, methods, links, exports strings.Builder
-	args := "host"
+	args, constructor := "host", "New"
 	var globals []string // pointers to the imported globals
 	for i, imp := range m.Imports {
 		from := fmt.Sprintf("link(%q, %q)", imp.Module, imp.Name)
@@ -231,8 +239,11 @@ func instantiateSource(pkg string, m *wasm.Module) string {
 		case wasm.ImportTable:
 			typ, result, value = tableType, tableType, fmt.Sprintf("h.i%d", i)
 		case wasm.ImportMemory:
-			fmt.Fprintf(&links, "\tmemory := %s.([]byte)\n\tInstallDataSegments(memory)\n", from)
-			args = "host, memory[:cap(memory)], uint64(len(memory))"
+			args, constructor = "host, "+from, "NewWithLinkedMemory"
+			if imp.Memory.Limits.Shared {
+				fmt.Fprintf(&links, "\tmemory := %s.([]byte)\n\tInstallDataSegments(memory)\n", from)
+				args, constructor = "host, memory[:cap(memory)], uint64(len(memory))", "NewWithMemory"
+			}
 		}
 		if typ != "" {
 			fmt.Fprintf(&fields, "\ti%d %s\n", i, typ)
@@ -250,7 +261,10 @@ func instantiateSource(pkg string, m *wasm.Module) string {
 		case wasm.ExportTable:
 			value = fmt.Sprintf("m.E%d()", i)
 		case wasm.ExportMemory:
-			value = "m.Memory()"
+			value = "m.LinkedMemory()"
+			if m.MemorySpace()[0].Limits.Shared {
+				value = "m.Memory()"
+			}
 		case wasm.ExportGlobal:
 			if e.Index < m.NumImportedGlobals {
 				value = globals[e.Index]
@@ -263,10 +277,6 @@ func instantiateSource(pkg string, m *wasm.Module) string {
 			continue
 		}
 		fmt.Fprintf(&exports, "\t\t%q: func() any { return %s },\n", e.Name, value)
-	}
-	constructor := "New"
-	if args != "host" {
-		constructor = "NewWithMemory"
 	}
 	return fmt.Sprintf(`package %s
 
@@ -313,20 +323,14 @@ var knownFailures = outcomes{
 		},
 	},
 	{
-		reason: "signaling NaNs: the Go compiler leaves out operations such as x*1, which make a NaN quiet, and " +
-			"f32.copysign makes one quiet",
+		reason: "signaling NaNs: the Go compiler leaves out operations such as x*1, which make a NaN quiet",
 		lines: map[string][]int{
 			"core/float_exprs": {106, 107, 136, 137, 148, 149, 172, 173, 2405, 2406, 2407, 2408, 2411, 2412, 2413, 2414},
-			"core/float_misc":  {646, 647, 648, 649},
 		},
 	},
 	{
-		reason: "an instance cannot grow the memory of another one",
-		lines:  map[string][]int{"core/linking": {550, 551, 552, 553, 554, 556, 581}},
-	},
-	{
 		reason: "data segments: one that does not fit traps before the others are copied and the globals are set",
-		lines:  map[string][]int{"core/linking": {440, 580}},
+		lines:  map[string][]int{"core/linking": {440}},
 	},
 	{
 		reason: "an exception of another instance is not caught",

@@ -144,38 +144,34 @@ func (w x64Writer) constant(c constant, d reg) {
 	}
 }
 
-// table goes there by halves.
-func (w x64Writer) table(x reg, to []*block, def *block) {
-	// Each of these is for the numbers from that one on, up to the next one.
-	type span struct {
-		from int
-		to   *block
+func (w x64Writer) from(n int, x reg, label string) {
+	w.op("CMPL", w.name(x), number(int64(n)))
+	w.op("JCC", label)
+}
+
+// list: the list has the distance to each block. Go's assembler only writes such a
+// distance as a part of an instruction. XBEGIN, which begins a transaction, always
+// has it in 4 bytes, the last ones of its 6. Nothing ever runs the list.
+func (w x64Writer) list(x, temp reg, to []*block, def *block) {
+	start, s, t := w.local(), w.name(x64Scratch), w.name(temp)
+	w.op("CMPL", w.name(x), number(int64(len(to))))
+	w.op("JCS", start)
+	w.op("JMP", w.label(w.goal(def)))
+	for _, b := range to {
+		w.op("XBEGIN", w.label(w.goal(b)))
 	}
-	var spans []span
-	for i, b := range append(to[:len(to):len(to)], def) {
-		if b = w.goal(b); len(spans) == 0 || spans[len(spans)-1].to != b {
-			spans = append(spans, span{i, b})
-		}
-	}
-	var find func(spans []span)
-	find = func(spans []span) {
-		for len(spans) > 1 {
-			half := len(spans) / 2
-			w.op("CMPL", w.name(x), number(int64(spans[half].from)))
-			if half == len(spans)-1 {
-				w.op("JCC", w.label(spans[half].to))
-				spans = spans[:half]
-				continue
-			}
-			upper := w.local()
-			w.op("JCC", upper)
-			find(spans[:half])
-			w.text(upper + ":\n")
-			spans = spans[half:]
-		}
-		w.op("JMP", w.label(spans[0].to))
-	}
-	find(spans)
+	w.text(start + ":\n")
+	// These 7 bytes are the LEA of the list, which ends right before them, to temp,
+	// and not to R15: for a plugin, the assembler refuses to read R15 after it has
+	// used it for something global, if it has seen nothing else written to it.
+	w.op("BYTE", imm(uint64(0x48|temp>>3<<2)))
+	w.op("WORD", imm(uint64(0x058D|uint32(temp&7)<<11)))
+	w.op("LONG", imm(uint64(-uint32(7+6*len(to)))))
+	w.op("LEAQ", fmt.Sprintf("(%s)(%[1]s*2)", w.name(x)), s)
+	w.op("LEAQ", fmt.Sprintf("(%s)(%s*2)", t, s), t)
+	w.op("MOVLQSX", fmt.Sprintf("2(%s)", t), s)
+	w.op("LEAQ", fmt.Sprintf("6(%s)(%s*1)", t, s), s)
+	w.op("JMP", s)
 }
 
 // x64Condition is one of the flags. That of c^1 is the contrary.

@@ -485,7 +485,7 @@ func f64_neg(x float64) float64 {
 }
 
 func f32_copysign(x, y float32) float32 {
-	return float32(math.Copysign(float64(x), float64(y)))
+	return math.Float32frombits(math.Float32bits(x)&^(1<<31) | math.Float32bits(y)&(1<<31))
 }
 
 func f64_copysign(x, y float64) float64 { return math.Copysign(x, y) }

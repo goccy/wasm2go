@@ -986,6 +986,21 @@ var controlWat = `(module
       (return (i32.load (i32.const 0))))
       (local.set $x (i32.const 3)))
     (i32.add (local.get $x) (i32.const 100)))
+  (func (export "cases") (param $x i32) (result i32) (local $sum i32) (local $v v128)
+    (local.set $v (v128.load (i32.const 0)))
+    (block $out
+      (loop $again
+        (local.set $v (i32x4.add (i32x4.mul (local.get $v) (v128.const i32x4 3 5 7 9)) (i32x4.splat (local.get $x))))
+        (block $e (block $d (block $c (block $b (block $a
+          (br_table $a $b $c $again $d $e $a $c $b $again $out
+            (local.tee $x (i32.sub (local.get $x) (i32.const 1)))))
+          (local.set $sum (i32.add (local.get $sum) (i32.const 1))) (br $again))
+          (local.set $sum (i32.mul (local.get $sum) (i32.const 3))) (br $again))
+          (local.set $sum (i32.xor (local.get $sum) (i32.const 0x55))) (br $again))
+          (local.set $sum (i32.shl (local.get $sum) (i32.const 2))) (br $again))
+        (local.set $sum (i32.sub (local.get $sum) (i32.const 7)))
+        (br $again)))
+    (i32.add (local.get $sum) (i32x4.extract_lane 0 (local.get $v))))
   (func (export "wideTable") (param $x i32) (result i64) (local $v v128) (local $sum i64)
     (loop $again
       (local.set $v (v128.not (local.get $v)))
@@ -1038,6 +1053,7 @@ func TestVectorAsmVet(t *testing.T) {
 	type program struct {
 		name, dir string
 		asm       map[string]string
+		asmflags  string // for amd64
 	}
 	var programs []program
 	func() {
@@ -1047,34 +1063,36 @@ func TestVectorAsmVet(t *testing.T) {
 		for _, module := range []struct {
 			name, wat string
 			vectorAsm int // functions
+			asmflags  string
 		}{
-			{"control", strings.TrimSuffix(controlWat, ")") + farVectors() + ")", 21},
-			{"operations", operations, len(operationNames)},
-			{"scalars", scalars, len(scalarNames)},
+			// As for a plugin, in which an access to what is global changes R15.
+			{"control", strings.TrimSuffix(controlWat, ")") + farVectors() + ")", 22, "-dynlink"},
+			{"operations", operations, len(operationNames), ""},
+			{"scalars", scalars, len(scalarNames), ""},
 		} {
 			dir, asm := writeProgram(t, testfixture.WasmOf(t, module.wat), transpile.Options{}, false, "package main\n\nfunc main() {}\n")
 			if asm["amd64.s"] == "" || asm["arm64.s"] == "" {
 				t.Fatalf("%s: there is no assembly for one of the architectures", module.name)
 			}
 			requireVectorAsm(t, module.vectorAsm, asm)
-			programs = append(programs, program{module.name, dir, asm})
+			programs = append(programs, program{module.name, dir, asm, module.asmflags})
 		}
 	}()
 	t.Parallel()
 	for _, p := range programs {
 		t.Run(p.name, func(t *testing.T) {
 			t.Parallel()
-			for _, arch := range []string{"amd64", "arm64"} {
-				requireVettedAsm(t, filepath.Join(p.dir, "pkg"), arch, p.asm[arch+".s"])
-			}
+			requireVettedAsm(t, filepath.Join(p.dir, "pkg"), "amd64", p.asm["amd64.s"], p.asmflags)
+			requireVettedAsm(t, filepath.Join(p.dir, "pkg"), "arm64", p.asm["arm64.s"], "")
 		})
 	}
 }
 
-// requireVettedAsm requires that the assembly asm of the package in dir builds,
-// and that go vet finds nothing in it. go vet looks neither into macros nor past
-// the first instruction of a line, so the assembly is spelled out for it.
-func requireVettedAsm(t *testing.T, dir, arch, asm string) {
+// requireVettedAsm requires that the assembly asm of the package in dir builds
+// with these flags, and that go vet finds nothing in it. go vet looks neither into
+// macros nor past the first instruction of a line, so the assembly is spelled out
+// for it.
+func requireVettedAsm(t *testing.T, dir, arch, asm, asmflags string) {
 	t.Helper()
 	text := "//go:build " + arch + "\n\n#include \"textflag.h\"\n#include \"funcdata.h\"\n#include \"go_asm.h\"\n" + strings.ReplaceAll(asm, ";", "\n")
 	if err := os.WriteFile(filepath.Join(dir, arch+".s"), []byte(text), 0o644); err != nil {
@@ -1087,7 +1105,7 @@ func requireVettedAsm(t *testing.T, dir, arch, asm string) {
 		t.Errorf("%s: %v\n%s", arch, err, out)
 	}
 
-	cmd = exec.Command("go", "build", "-asmflags=-S", ".")
+	cmd = exec.Command("go", "build", "-asmflags=-S "+asmflags, ".")
 	cmd.Dir, cmd.Env = dir, env
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -1367,6 +1385,9 @@ func main() {
 		fmt.Println("empty", $CALL{Empty}(x), "table", $CALL{Table}(x-1), $CALL{SameTarget}(x), "choices", $CALL{Choices}(x), "many locals", $CALL{ManyLocals}(x+1))
 		fmt.Println("conditions", $CALL{Conditions}(x))
 	}
+	for x := range int32(13) {
+		fmt.Println("cases", $CALL{Cases}(x))
+	}
 	for x := range int32(9) {
 		fmt.Println("wide table", $CALL{WideTable}(x-833), $CALL{WideTable}(x+4163-833), $CALL{WideTable}(4990+2*x-833), $CALL{WideTable}(-x-833))
 	}
@@ -1385,10 +1406,10 @@ func printTrap() {
 }
 `)
 	// $several, difference, loops, $callMixed, $callNothing, $mixed, $nothing, calls,
-	// globals, bulk, conditions, trap, empty, sameTarget, choices, table, wideTable
-	// and manyLocals, and $callSeveral, in which the body of $several replaces the
-	// call.
-	requireVectorAsm(t, 19, single, multi)
+	// globals, bulk, conditions, trap, empty, sameTarget, choices, table, cases,
+	// wideTable and manyLocals, and $callSeveral, in which the body of $several
+	// replaces the call.
+	requireVectorAsm(t, 20, single, multi)
 }
 
 // TestVectorAsmFarVectors runs functions whose vectors are far from what their

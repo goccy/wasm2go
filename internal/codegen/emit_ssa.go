@@ -1204,7 +1204,11 @@ func (em *ssaEmitter) emitOp(v *ssa.Value, emit func(*ssa.Value) (ast.Expr, erro
 		if err != nil {
 			return nil, err
 		}
-		return &ast.CallExpr{Fun: em.helperRef(name), Args: []ast.Expr{newID("m"), delta}}, nil
+		fun := em.helperRef(name)
+		if em.t != nil {
+			fun = em.t.memoryGrowRef()
+		}
+		return &ast.CallExpr{Fun: fun, Args: []ast.Expr{newID("m"), delta}}, nil
 	}
 	// Inline memory loads: emit the unsafe deref expression directly
 	// rather than calling a helper. See emit_memops.go for the per-
@@ -1902,14 +1906,11 @@ func runtimeValue(v *ssa.Value) bool {
 // float32(<lit>); NaN/Inf/-0 bits go through math.Float32frombits because
 // Go has no literal for them (`float32(-0)` is +0).
 func goConstF32(v float32) ast.Expr {
-	bits := math.Float32bits(v)
 	if floatNeedsBitsEmission(float64(v)) {
 		return &ast.CallExpr{
 			Fun: &ast.SelectorExpr{X: newID("math"), Sel: newID("Float32frombits")},
 			Args: []ast.Expr{
-				&ast.CallExpr{Fun: newID("uint32"), Args: []ast.Expr{
-					&ast.BasicLit{Kind: token.INT, Value: fmt.Sprintf("0x%08x", bits)},
-				}},
+				&ast.BasicLit{Kind: token.INT, Value: fmt.Sprintf("0x%x", math.Float32bits(v))},
 			},
 		}
 	}
@@ -1924,14 +1925,11 @@ func goConstF32(v float32) ast.Expr {
 // goConstF64 renders an f64 constant. Same NaN/Inf/-0 consideration as
 // goConstF32.
 func goConstF64(v float64) ast.Expr {
-	bits := math.Float64bits(v)
 	if floatNeedsBitsEmission(v) {
 		return &ast.CallExpr{
 			Fun: &ast.SelectorExpr{X: newID("math"), Sel: newID("Float64frombits")},
 			Args: []ast.Expr{
-				&ast.CallExpr{Fun: newID("uint64"), Args: []ast.Expr{
-					&ast.BasicLit{Kind: token.INT, Value: fmt.Sprintf("0x%016x", bits)},
-				}},
+				&ast.BasicLit{Kind: token.INT, Value: fmt.Sprintf("0x%x", math.Float64bits(v))},
 			},
 		}
 	}

@@ -41,8 +41,9 @@ func GoConstraint(m *wasm.Module) string {
 
 // An assembly file is written as two files: name.s, which holds the build
 // constraint and the includes and then includes name.h, and name.h, which
-// holds everything else (the macros, the functions, the data). The
-// assembler reads both as one text. The tools that lint assembly from the
+// holds everything else (the macros, the functions, the data), except for
+// macros that files of several architectures include from one file. The
+// assembler reads them as one text. The tools that lint assembly from the
 // text of the .s files (go vet's asmdecl and framepointer, and the linters
 // built on them) do not follow an #include, so they find nothing to report
 // in assembly that is generated and not theirs to judge.

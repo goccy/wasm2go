@@ -24,7 +24,7 @@ runtime) is derived from the input.
 
 | Flag | Description |
 |---|---|
-| `-entry-exports` | Comma-separated exports that are dead-code-elimination roots; `NONE` for none. Also limits the per-export wrappers, and gives a named exported global or table an accessor. |
+| `-entry-exports` | Comma-separated exports that are dead-code-elimination roots; `NONE` for none. Also limits the per-export wrappers, and gives a named exported global, table or memory an accessor. |
 | `-bulk-export-prefix` | Emit exports matching `<prefix><svc>_<mt>` as standalone `Inv_<svc>_<mt>` functions, so the linker drops unused ones. |
 | `-keep-dead-funcs` | Disable dead-code elimination. |
 
@@ -52,7 +52,8 @@ runtime) is derived from the input.
 The constructors take, for each module that the wasm imports from, the host's
 implementation of an interface named after it (`EnvImports` for `env`). It has
 a method for each function, and for each global and table that the module uses
-(see [Shared tables](#shared-tables)). The constructor calls the method of a
+(see [Shared tables](#shared-tables); an imported memory has none, see
+[Linked memories](#linked-memories)). The constructor calls the method of a
 global once: it returns the value of a constant, and the address of a variable,
 which the host and other instances can read and write as well.
 
@@ -143,6 +144,39 @@ the functions of the instance are those of the new one.
 
 A module that starts threads cannot import a table. One with active elements
 in an imported table cannot fork.
+
+## Linked memories
+
+An instance of a module that imports a memory has one of its own, with the
+limits of the import, like that of any other module. With the constructor
+`NewWithLinkedMemory` it has the memory of another instance instead, of this
+module or of another one that wasm2go translated: `LinkedMemory` returns that,
+for a module whose exported memory `-entry-exports` names.
+
+```go
+ma := a.New()                                          // translated with -entry-exports memory,...
+mb := b.NewWithLinkedMemory(env{}, ma.LinkedMemory())  // (import "env" "memory" (memory 1))
+```
+
+What one instance writes, the others see, and `memory.grow` and `GrowMemory` of
+any of them grow the memory of all. The constructor copies the active data
+segments of the module into the memory. The memory stays as long as one of the
+instances does, but `ReleaseMemory` of the instance that made it releases it for
+all, as `UnmapMemory` does for a memory that the host made. A fork gets a copy of
+the memory for itself. Only one goroutine at a time may use the instances.
+
+The constructor panics if the memory is smaller than the module declares, or can
+be larger than the module's limit: the maximum that it declares, but at most
+65534 pages for a 32-bit memory, or the minimum if that is more, and
+`-memory64-max` for a memory64 without a maximum or with one above 2^47 bytes.
+On a host with [reservations](security.md) a memory64 must also be one that can
+grow as far as that limit, unless the module is translated with
+`-memory64-instance-limit`: an instance made with `NewWithMemory` or
+`NewWithWASIReserve` can have a lower limit than its module.
+
+The memory of a module that starts threads cannot be linked, nor can a shared
+memory (the threads proposal). Instances of one module can have a shared memory
+together: see [Copy-on-write instances](memory-sharing.md#several-instances-on-one-shared-memory).
 
 ## Diagnostics
 

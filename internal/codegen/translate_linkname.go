@@ -273,6 +273,13 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 	for name, content := range steps {
 		files["base/"+name] = content
 	}
+	linked, err := t.linkedMemoryRuntime("base")
+	if err != nil {
+		return Result{}, err
+	}
+	for name, content := range linked {
+		files["base/"+name] = content
+	}
 
 	// Step 7: serialize main file.
 	t.currentChunk = chunkMain

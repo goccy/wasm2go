@@ -66,7 +66,7 @@ func TestCrossChunkFallbackBodyCallsUseTrampolines(t *testing.T) {
 	for _, dir := range chunkDirsOf(tree) {
 		for _, arch := range []string{"amd64", "arm64"} {
 			decls := archDecls(tree, dir, arch)
-			asm, _ := testfixture.ExpandAsmMacros(string(tree[dir+"/"+arch+".h"]))
+			asm, _ := testfixture.ExpandAsmMacros(testfixture.AsmText(tree, dir+"/"+arch+".s"))
 			for _, m := range plainPullRe.FindAllStringSubmatch(decls, -1) {
 				t.Errorf("%s decls for %s: bodyless //go:linkname pull of %s (%s) — asm-referenced remote fns must use a trampoline", dir, arch, m[2], m[1])
 			}
@@ -105,7 +105,7 @@ func TestCrossChunkFallbackBodyCallsKeepPullOnUnspellablePath(t *testing.T) {
 	for _, dir := range chunkDirsOf(tree) {
 		for _, arch := range []string{"amd64", "arm64"} {
 			pulls += len(plainPullRe.FindAllString(archDecls(tree, dir, arch), -1))
-			asm, _ := testfixture.ExpandAsmMacros(string(tree[dir+"/"+arch+".h"]))
+			asm, _ := testfixture.ExpandAsmMacros(testfixture.AsmText(tree, dir+"/"+arch+".s"))
 			tramps += len(trampRe.FindAllString(asm, -1))
 			spelled += strings.Count(asm, "∕")
 		}
