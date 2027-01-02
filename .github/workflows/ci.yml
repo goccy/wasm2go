@@ -149,6 +149,9 @@ jobs:
       - name: Test on arm64 hardware
         run: go test -count=1 ./transpile/... ./internal/gcasm/...
 
+      - name: Run the specification suite on arm64 assembly
+        run: make test-spec TESTFLAGS='-run TestCommands/assembly'
+
       - *drop-unused-builds
 
       - *save-build-cache
@@ -207,9 +210,19 @@ jobs:
       - name: Test the out-of-bounds traps
         run: go test -count=1 -run '^(TestOutOfBoundsAccessTraps|TestOutOfBoundsStartSectionTraps|TestAddressPlusOffsetPast4GiBTraps|TestMemory64OutOfBoundsAccessTraps|TestMem64ExactBounds|TestMem64LoopEntryBounds|TestMem64BeyondFourGiB)$' ./transpile/
 
+      # Most of its tests are those of the WASI runtime. The tests that are left
+      # out do not pass on Windows yet. Some want what Windows does not have: the
+      # modes, users and processes of Unix, a root of all drives, the mappings of
+      # a shared image. In the others the runtime is wrong there: it gives another
+      # error number, no address of a socket's peer, or the wrong file for a ".."
+      # after a symbolic link.
+      - name: Test the generated Go code
+        run: go test -count=1 -skip '^(TestForkedInstanceChangesNoHostCredentials|TestHostSyscalls_NumbersOfTheLinuxABI|TestHostUsers|TestHostUsersFilesFirst|TestMemFS_RenameOntoAnExistingName|TestOSFSInterface|TestOSFSRootIsSlash|TestSharedImageInPlace|TestSharedMemoryImage|TestSharedMemoryWasiBoundsAtMemorySize|TestSyslogGoesToTheSyslogger|TestWasi_ChangesOfANameThatEndsInDots|TestWasi_FdDupEdgeCases|TestWasi_FdDupfdTakesTheLowestNumberFromMin|TestWasi_FdPathIsCanonical|TestWasi_HostFSNeedsASearchableRoot|TestWasi_HostFSRootContainment|TestWasi_MemFSTrailingSlash|TestWasi_OwnDescriptorNamesOfEveryPathOperation|TestWasi_OwnDescriptorNamesOfTheRootAndAClosedStream|TestWasi_PathChmodAndFilestatMode|TestWasi_PathRemoveDirectoryRejectsFile|TestWasi_ProcSpawnExecHookDenies|TestWasi_ProcSpawnLooksUpTheGuestsPath|TestWasi_ProcSpawnNotAProgram|TestWasi_ProcSpawnNotFound|TestWasi_RootDescriptorIsTheRootDirectory|TestWasi_SockSocketConnect|TestWasi_WholeHostGuestPaths|TestWasiErrnoOf)$' ./internal/codegen/
+
   # The WebAssembly specification test suite. The modules and the commands that do
-  # not have the right outcome yet are listed in internal/spectest.
-  test-spec:
+  # not have the right outcome yet are listed in internal/spectest. The run on
+  # assembly is a job of its own, as it is the longest part.
+  test-spec-assembly:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -224,8 +237,25 @@ jobs:
       - name: Install wat2wasm
         run: make install/wat2wasm
 
+      - name: Run the suite on amd64 assembly
+        run: make test-spec TESTFLAGS='-run TestCommands/assembly'
+
+  test-spec:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install wat2wasm
+        run: make install/wat2wasm
+
       - name: Run the suite
-        run: make test-spec
+        run: make test-spec TESTFLAGS='-skip TestCommands/assembly'
 
       - name: Install the emulator of s390x
         run: sudo apt-get update && sudo apt-get install -y qemu-user-binfmt
