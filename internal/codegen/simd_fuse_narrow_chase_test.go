@@ -153,30 +153,6 @@ func TestChaseNarrowExtract16Rejections(t *testing.T) {
 	}
 }
 
-func TestIdentWritesSeesNestedAssignments(t *testing.T) {
-	w := identWrites(parseStmts(t, `
-	a = 1
-	if cond {
-		b = 2
-		if deeper {
-			c = 3
-		}
-	} else {
-		d = 4
-	}
-	for {
-		e = 5
-	}`))
-	for _, name := range []string{"a", "b", "c", "d", "e"} {
-		if !w[name] {
-			t.Fatalf("write to %s not seen: %v", name, w)
-		}
-	}
-	if w["cond"] || w["deeper"] {
-		t.Fatalf("reads misclassified as writes: %v", w)
-	}
-}
-
 // A chased read of the table of large constants passes whole: as an int64
 // in a memory64 module, whose table holds u64 addresses and offsets (an
 // offset of 2 GiB or more does not fit an int32), and as an int32 in a

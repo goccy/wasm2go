@@ -10,17 +10,15 @@ var HasAVX = detectAVX()
 
 // HasAVX2 reports AVX2 (plus FMA and F16C, which every AVX2 CPU ever
 // shipped carries) with OS-enabled YMM state. Feature-gated splice
-// bodies — the AVX2 8-bit dot kernels and the fast-math 2x2 tile
-// kernel, which uses VCVTPH2PS and VFMADD — dispatch on it at
-// runtime; the portable twin body runs when it is false. The
+// bodies (8-bit dot products, half-precision conversions) dispatch on
+// it at runtime; the portable twin body runs when it is false. The
 // check mirrors the standard three-step CPUID/XGETBV probe: OSXSAVE +
 // AVX + FMA + F16C (leaf 1), the OS actually saving XMM+YMM state
 // (XCR0), and AVX2 (leaf 7).
 var HasAVX2 = detectAVX2()
 
 // HasAVX512VNNI reports AVX-512 VNNI usable at 256-bit width (VL) with
-// OS-enabled ZMM/opmask state — VPDPBUSD on ymm, the single-instruction
-// int8 dot product the fast-math tile kernel branches to at runtime.
+// OS-enabled ZMM/opmask state, which assembly overrides can ask for.
 var HasAVX512VNNI = detectAVX512VNNI()
 
 // cpuidAMD64 executes CPUID for the given leaf/subleaf.

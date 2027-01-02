@@ -721,7 +721,6 @@ func TestDWARFLinesKeepAccessesApart(t *testing.T) {
 	}{
 		{testfixture.Wasm(t, "simd_m64_word_gather_high.wasm"), transpile.Options{F16Table: true}},
 		{testfixture.Wasm(t, "cg_simd_loop.wasm"), transpile.Options{SIMDUnroll: 4}},
-		{testfixture.Wasm(t, "cg_simd_loop.wasm"), transpile.Options{FuseLoops: true, FuseLoopUnroll: 4}},
 	} {
 		bin := withDWARF(t, tc.module, 0)
 		translate := func(opts transpile.Options, lines bool) map[string][]byte {

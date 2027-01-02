@@ -84,8 +84,7 @@ type ssaEmitter struct {
 	// Reset per function.
 	simdCalls  map[*ast.CallExpr]simdCallMark
 	simdConsts map[*ast.CompositeLit]bool
-	// curFn is the function whose body is being emitted; the fusion
-	// pass names it in its diagnostics.
+	// curFn is the function whose body is being emitted.
 	curFn *ssa.Func
 
 	// untypedInts (per function) lets the emitter write integer
@@ -203,7 +202,7 @@ func (em *ssaEmitter) emitFuncBody(f *ssa.Func) (*ast.BlockStmt, error) {
 			Rhs: []ast.Expr{&ast.SelectorExpr{X: newID("m"), Sel: newID("M")}},
 		}
 		// The scalarizer's chases may consume EVERY inline access (a
-		// fused loop internalizes whole scale chains), leaving the
+		// fused region internalizes whole scale chains), leaving the
 		// hoisted base otherwise unused.
 		keep := &ast.AssignStmt{
 			Tok: token.ASSIGN,

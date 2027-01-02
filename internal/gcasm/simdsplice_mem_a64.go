@@ -23,22 +23,11 @@ import (
 	"github.com/goccy/wasm2go/internal/vecasm"
 )
 
-// Config is the build configuration the splice emitters consult.
+// Config is the build configuration of Build.
 type Config struct {
-	// FastMath opts splice synthesis out of wasm bit-exactness: SDOT
-	// lane grouping without the TBL permutation, and fused
-	// multiply-adds. The output no longer matches the wasm program
-	// bit-for-bit (like a native build vs the wasm), so integrators
-	// gate it and validate with token-level equivalence instead of
-	// the byte-equality probe.
-	FastMath bool
 	// AsmOverrides are the project-supplied bodies for exported
 	// leaf functions (see asmoverride.go); nil when none.
 	AsmOverrides *AsmOverrides
-	// FuseLoopUnroll is the in-splice unroll factor: how many
-	// iteration steps a fused loop's fast lane emits per branch.
-	// 0 or 1 means no in-splice unrolling; 2..8 unroll.
-	FuseLoopUnroll int
 	// GoBodies has the indexes of the functions that keep their Go bodies
 	// because the transform cannot marshal a call in them, or because only Go
 	// values lead to them.
@@ -49,33 +38,18 @@ type Config struct {
 }
 
 // ModuleOffsets are the *Module field offsets the memory-op splices
-// hardcode, extracted per architecture from the captured probe, plus
-// the build configuration they emit under.
+// hardcode, extracted per architecture from the captured probe.
 type ModuleOffsets struct {
 	M       int // unsafe.Pointer to linear memory (backing array)
 	MemSize int // *atomic.Uint64 holding the current memory size
-	Cfg     Config
 	// HoistM and HoistMemSizeVal, when non-empty, name registers holding
 	// m.M and the memSize VALUE. Valid only where memory cannot grow —
-	// inside one fused region or fused loop (splices contain no calls) —
+	// inside one fused region (splices contain no calls) —
 	// where the x64 emitters then skip the load of m.M and bounds-check
 	// with a single CMPQ instead of the pointer-load + dereference pair
 	// per checked access.
 	HoistM          string
 	HoistMemSizeVal string
-}
-
-// fastMath is the nil-safe read of Cfg.FastMath: error paths probe
-// splice emitters with a nil ModuleOffsets.
-func (o *ModuleOffsets) fastMath() bool { return o != nil && o.Cfg.FastMath }
-
-// fuseLoopUnroll is the nil-safe, range-clamped in-splice unroll
-// factor (1 = no unrolling).
-func (o *ModuleOffsets) fuseLoopUnroll() int {
-	if o == nil || o.Cfg.FuseLoopUnroll < 2 || o.Cfg.FuseLoopUnroll > 8 {
-		return 1
-	}
-	return o.Cfg.FuseLoopUnroll
 }
 
 var (

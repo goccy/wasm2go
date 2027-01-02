@@ -52,11 +52,6 @@ func (fb *fusedTreeBuilder) fuseF16Gather(roots []int) []int {
 		if fb.nodes[tailIdx].Op != "v128_load32_lane" {
 			continue
 		}
-		fn := ""
-		if fb.sc != nil && fb.sc.em != nil && fb.sc.em.curFn != nil {
-			fn = fb.sc.em.curFn.Name
-		}
-		_ = fn
 		u := uses()
 		chain, ok := fb.f16GatherChain(tailIdx, u)
 		if !ok {
@@ -64,14 +59,12 @@ func (fb *fusedTreeBuilder) fuseF16Gather(roots []int) []int {
 		}
 		snap := fb.snapshotChase()
 		fb.wideChase = true
-		fb.capRelax = true
 		if fb.rewriteF16GatherGroup(tailIdx, chain, tableOK) {
 			changed = true
 		} else {
 			fb.restoreChase(snap)
 		}
 		fb.wideChase = false
-		fb.capRelax = false
 	}
 	if !changed {
 		return roots

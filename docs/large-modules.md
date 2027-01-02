@@ -97,8 +97,8 @@ function that the assembly calls. These still get the compiler's output:
 - functions that wait for another thread in a loop;
 - with `-outline`, the loops that get a function of their own, and the
   functions they come from;
-- all functions with `-fuse-loops` or `-step-budget`, and those of a module
-  with a 64-bit memory with `-memory64-instance-limit`.
+- all functions with `-step-budget`, and those of a module with a 64-bit
+  memory with `-memory64-instance-limit`.
 
 The assembly runs on every CPU of its architecture. What only some have
 is tested at run time: a function that uses SIMD holds a body per level

@@ -48,12 +48,8 @@ func main() {
 	dwarfLines := flag.Bool("dwarf-lines", false, "place the generated code on the lines of the source the wasm was compiled from, which its DWARF has (implies -pure)")
 	outlineMin := flag.Int("outline", 0, "outline large loops into their own functions; the value is the minimum loop body size in SSA values (0 disables)")
 	simdUnroll := flag.Int("simd-unroll", 0, "unroll eligible SIMD loops by this factor (2..8; 0 disables)")
-	fuseLoops := flag.Bool("fuse-loops", false, "fuse whole countdown loops around fused SIMD regions into single asm splices")
-	fuseLoopUnroll := flag.Int("fuse-loop-unroll", 0, "in-splice unroll factor for fused loops (2..8; 0 disables)")
 	f16Table := flag.Bool("f16-table", false, "replace the reads of the module's f16->f32 lookup table (found from the module) with the conversion instruction; set it only for a module whose table holds the IEEE conversion whenever it is read")
-	fastMath := flag.Bool("fast-math", false, "allow asm splices that trade wasm bit-exactness for native-style rounding (SDOT raw grouping, FMA, SMMLA pairing)")
 	asmOverrides := flag.String("asm-overrides", "", "path of an assembly-override manifest: asm bodies the wasm's own project supplies for exported leaf functions (see docs/asm-overrides.md)")
-	fuseDebug := flag.Bool("fuse-debug", false, "print SIMD fusion diagnostics (failed window trials and loop-upgrade rejections) to stderr")
 	stepBudget := flag.Bool("step-budget", false, "have the generated code count its steps, so that the host can limit them, read them and interrupt the code (Module.SetStepLimit, Steps, Interrupt)")
 	flag.Parse()
 
@@ -111,12 +107,8 @@ func main() {
 		DWARFLines:            *dwarfLines,
 		OutlineMinValues:      *outlineMin,
 		SIMDUnroll:            *simdUnroll,
-		FuseLoops:             *fuseLoops,
-		FuseLoopUnroll:        *fuseLoopUnroll,
 		F16Table:              *f16Table,
-		FastMath:              *fastMath,
 		AsmOverrides:          *asmOverrides,
-		FuseDebug:             *fuseDebug,
 		StepBudget:            *stepBudget,
 	}
 

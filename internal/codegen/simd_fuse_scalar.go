@@ -669,9 +669,6 @@ func (fb *fusedTreeBuilder) chaseAddr(e ast.Expr) (simdfuse.Arg, bool) {
 // member.
 func (fb *fusedTreeBuilder) addScalarNode(op string, args []simdfuse.Arg) (int, bool) {
 	if len(fb.nodes) >= fusedMaxNodes {
-		if fb.failWhy == "" {
-			fb.failWhy = "node cap (scalar chain)"
-		}
 		return 0, false
 	}
 	for _, a := range args {
@@ -732,10 +729,7 @@ func (fb *fusedTreeBuilder) addChaseScalarArg(src ast.Expr, key string) (simdfus
 		fb.noteChaseRead(src)
 		return simdfuse.Arg{Kind: simdfuse.ArgScalar, Index: idx}, true
 	}
-	if !fb.capRelax && 1+len(fb.scalars)+1 > fusedMaxIntRegs {
-		if fb.failWhy == "" {
-			fb.failWhy = "int cap (chased scalar)"
-		}
+	if !fb.wideChase && 1+len(fb.scalars)+1 > fusedMaxIntRegs {
 		return simdfuse.Arg{}, false
 	}
 	idx := len(fb.scalars)
