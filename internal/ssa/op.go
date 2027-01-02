@@ -180,6 +180,10 @@ const (
 	// with other agents, so they must never be DCE'd, CSE'd or reordered.
 	OpAtomicCall
 
+	// OpTagCall delegates to a function of the runtime of shared tags
+	// (emitted as fn(m, args...), see linkedtags.go.txt). Aux is its name.
+	OpTagCall
+
 	// OpMemSize / OpMemGrow are the wasm linear-memory size queries.
 	// OpMemSize takes (mem) and returns the current page count.
 	// OpMemGrow takes (delta_pages, mem) and returns the previous page
@@ -383,6 +387,7 @@ var opNames = [...]string{
 
 	OpHelperCall: "OpHelperCall",
 	OpAtomicCall: "OpAtomicCall",
+	OpTagCall:    "OpTagCall",
 
 	OpMemSize:    "OpMemSize",
 	OpMemGrow:    "OpMemGrow",
@@ -472,6 +477,7 @@ func (op Op) HasSideEffect() bool {
 		OpCallDirect, OpCallIndirect, OpCallImport, OpTailCall,
 		OpHelperCall,                       // may trap (div, rem, non-saturating trunc-to-int)
 		OpAtomicCall,                       // synchronizes with other agents; never removable
+		OpTagCall,                          // may trap, and reads the module's tags
 		OpSimdMemCall,                      // v128 loads/stores: keep statement order, may trap OOB
 		OpExcRaise, OpExcRearm, OpExcClear, // write the module's exception state
 		OpUnreachable, OpInMemory,

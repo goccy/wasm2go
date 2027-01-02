@@ -14,9 +14,9 @@ import (
 // `throw_ref`, when it calls a may-throw function, or when it performs a
 // `call_indirect` whose type could resolve to one (conservatively: any
 // indirect call through a type equal to that of some may-throw function).
-// Host imports never throw:
-// a wasm exception can only be raised by wasm code, and the generated host
-// interfaces have no way to set the pending state.
+// Host imports never throw, unless the module has a tag in common with others
+// (wasm.Module.SharesTags): a wasm exception can only be raised by wasm code,
+// and only such a module takes one of others.
 //
 // Being conservative only costs a predictable branch on a flag that is
 // almost always false, so the analysis stays simple: no attempt is made to
@@ -24,7 +24,14 @@ import (
 type ThrowSet struct {
 	may           map[uint32]bool // function index → may leave an exception pending
 	indirectTypes map[uint32]bool // type index → some may-throw function has an equal type
-	anyIndirect   bool            // any may-throw function is a call_indirect target
+	takesForeign  bool            // see TakesForeign
+}
+
+// Others are the functions of others that a module can call, whose exceptions
+// it may have to take.
+type Others struct {
+	Imports []uint32 // function indexes
+	Tables  bool     // whether tables can have such functions
 }
 
 // MayThrow reports whether calling funcIdx can leave an exception pending.
@@ -49,29 +56,54 @@ func (t *ThrowSet) IndirectMayThrow(typeIdx uint32) bool {
 // skipped.
 func (t *ThrowSet) AnyThrows() bool { return t != nil && len(t.may) > 0 }
 
+// TakesForeign reports whether the functions of others may throw: the module
+// has a tag in common with others, and a handler. Without a handler what they
+// throw passes the module, as a panic, and it need not take it.
+func (t *ThrowSet) TakesForeign() bool { return t != nil && t.takesForeign }
+
 // ComputeThrowSet runs the analysis over a module. callees maps a function
 // index to the indices it calls directly (the call graph codegen already
 // builds); when nil the direct-call edges are rescanned here.
-func ComputeThrowSet(mod *wasm.Module, callees map[uint32][]uint32) (*ThrowSet, error) {
+func ComputeThrowSet(mod *wasm.Module, callees map[uint32][]uint32, others Others) (*ThrowSet, error) {
 	ts := &ThrowSet{may: map[uint32]bool{}, indirectTypes: map[uint32]bool{}}
 	if ExceptionSlots(mod) == 0 {
 		return ts, nil // no tag, so no exception
 	}
 
-	// Seed: functions whose own body raises. Also record which of them can
-	// be reached indirectly, and whether any body uses call_indirect at all
-	// (a may-throw callee reached that way propagates to its caller).
+	if !mod.SharesTags() {
+		others = Others{}
+	}
+
+	// Seed: functions whose own body raises, and those that call functions of
+	// others that may. Also record which of them can be reached indirectly,
+	// and whether any body uses call_indirect at all (a may-throw callee
+	// reached that way propagates to its caller).
 	hasIndirect := map[uint32]bool{}
+	var callsOthers []uint32
 	for i := range mod.Functions {
 		idx := mod.NumImportedFuncs + uint32(i)
-		raises, indirect, err := scanThrowOps(mod.Functions[i].Body)
+		ops, err := scanThrowOps(mod.Functions[i].Body, others.Imports)
 		if err != nil {
 			return nil, err
 		}
-		if raises {
+		if ops.raises {
 			ts.may[idx] = true
 		}
-		hasIndirect[idx] = indirect
+		hasIndirect[idx] = ops.indirect
+		if ops.callsImport || ops.indirect && others.Tables {
+			callsOthers = append(callsOthers, idx)
+		}
+		ts.takesForeign = ts.takesForeign || ops.handles && (len(others.Imports) > 0 || others.Tables)
+	}
+	if ts.takesForeign {
+		for _, idx := range slices.Concat(others.Imports, callsOthers) {
+			ts.may[idx] = true
+		}
+		if others.Tables {
+			for i := range mod.Types {
+				ts.indirectTypes[uint32(i)] = true
+			}
+		}
 	}
 	if len(ts.may) == 0 {
 		return ts, nil // module has no EH at all
@@ -130,10 +162,15 @@ func ComputeThrowSet(mod *wasm.Module, callees map[uint32][]uint32) (*ThrowSet, 
 	for {
 		changed := false
 		for idx := range elemTargets {
-			if !ts.may[idx] || idx < mod.NumImportedFuncs {
+			if !ts.may[idx] {
 				continue
 			}
-			ti := mod.Functions[idx-mod.NumImportedFuncs].TypeIdx
+			var ti uint32
+			if imp, ok := mod.FuncImport(idx); ok {
+				ti = imp.TypeIdx
+			} else {
+				ti = mod.Functions[idx-mod.NumImportedFuncs].TypeIdx
+			}
 			if !ts.indirectTypes[ti] {
 				// A call through any type that is equal reaches it.
 				ft := mod.Types[ti]
@@ -142,7 +179,6 @@ func ComputeThrowSet(mod *wasm.Module, callees map[uint32][]uint32) (*ThrowSet, 
 						ts.indirectTypes[uint32(i)] = true
 					}
 				}
-				ts.anyIndirect = true
 				changed = true
 			}
 		}
@@ -180,29 +216,45 @@ func ComputeThrowSet(mod *wasm.Module, callees map[uint32][]uint32) (*ThrowSet, 
 	return ts, nil
 }
 
-// scanThrowOps reports whether a body raises an exception itself and
-// whether it contains any call_indirect.
-func scanThrowOps(body []byte) (raises, indirect bool, err error) {
+// throwOps is what a body has that matters for exceptions.
+type throwOps struct {
+	raises      bool // it raises one itself
+	handles     bool // it has a handler
+	indirect    bool // it has a call_indirect
+	callsImport bool // it calls one of the imports
+}
+
+// scanThrowOps returns the throwOps of a body, for these imports.
+func scanThrowOps(body []byte, imports []uint32) (ops throwOps, err error) {
 	r := wasm.NewInstrReader(body)
 	if err := skipLocalDecls(r); err != nil {
-		return false, false, err
+		return ops, err
 	}
 	for !r.EOF() {
 		op, err := r.ReadByte()
 		if err != nil {
-			return false, false, err
+			return ops, err
 		}
 		switch op {
 		case wasm.OpThrow, wasm.OpRethrow, wasm.OpThrowRef:
-			raises = true
+			ops.raises = true
+		case wasm.OpCatch, wasm.OpCatchAll, wasm.OpTryTable:
+			ops.handles = true
 		case wasm.OpCallIndirect, wasm.OpReturnCallIndirect:
-			indirect = true
+			ops.indirect = true
+		case wasm.OpCall, wasm.OpReturnCall:
+			idx, err := r.ReadU32()
+			if err != nil {
+				return ops, err
+			}
+			ops.callsImport = ops.callsImport || slices.Contains(imports, idx)
+			continue
 		}
 		if err := r.SkipImmediates(op); err != nil {
-			return false, false, err
+			return ops, err
 		}
 	}
-	return raises, indirect, nil
+	return ops, nil
 }
 
 func scanDirectCallees(body []byte) ([]uint32, error) {

@@ -1,6 +1,7 @@
 package transpile_test
 
 import (
+	"bytes"
 	"math/bits"
 	"os"
 	"path/filepath"
@@ -13,14 +14,24 @@ import (
 )
 
 // requireOfLinkedModules requires the output want of the program src with two
-// modules, pkg and other, in each layout. The names of src are those of several
-// packages, where pkgbase and otherbase are the packages of the Modules. With
-// opts.PureOnly there is no assembly in any layout.
+// modules, pkg and other, whose exports are all entry exports, in each layout.
+// The names of src are those of several packages, where pkgbase and otherbase
+// are the packages of the Modules. With opts.PureOnly there is no assembly in
+// any layout.
 func requireOfLinkedModules(t *testing.T, pkg, other []byte, src, want string, opts transpile.Options) {
 	t.Helper()
+	for _, bin := range [][]byte{pkg, other} {
+		m, err := transpile.Parse(bytes.NewReader(bin))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, exp := range m.Exports {
+			opts.EntryExports = append(opts.EntryExports, exp.Name)
+		}
+	}
 	// The exports are methods in the single-package output.
 	single := strings.NewReplacer(
-		"\tpkgbase \"m64test/pkg/base\"\n", "", "pkgbase.", "pkg.", "pkg.New", "pkg.New", "pkg.", "(*pkg.Module).",
+		"\tpkgbase \"m64test/pkg/base\"\n", "", "pkgbase.", "pkg.", "pkg.New", "pkg.New", "pkg.Inv_", "pkg.Inv_", "pkg.", "(*pkg.Module).",
 		"\totherbase \"m64test/other/base\"\n", "", "otherbase.", "other.", "other.New", "other.New", "other.", "(*other.Module).",
 	).Replace(src)
 	for _, l := range layouts {
@@ -212,7 +223,7 @@ true
 true
 2 164 0
 trap: wasm: memory access out of bounds
-trap: runtime error: invalid memory address or nil pointer dereference`, transpile.Options{EntryExports: []string{"mem", "again", "start", "load", "store", "size", "grow", "fill", "sizes", "growAndStore"}})
+trap: runtime error: invalid memory address or nil pointer dereference`, transpile.Options{})
 }
 
 // Each data segment makes as much Go code in a module that imports its memory as
@@ -285,7 +296,7 @@ func main() {
 }
 `
 	// The constructor is the same Go code with assembly.
-	opts := transpile.Options{PureOnly: true, EntryExports: []string{"mem", "load", "f"}}
+	opts := transpile.Options{PureOnly: true}
 	requireOfLinkedModules(t, pkg, other, src, "wasm: table access out of bounds\n0\n<nil>\n7", opts)
 }
 
@@ -389,7 +400,6 @@ func main() {
 			other := testfixture.WasmOf(t, `(module (import "env" "mem" (memory `+c.imported+`))
   (func (export "size") (result `+addr+`) (memory.size))
   (func (export "load") (param `+addr+`) (result i32) (i32.load (local.get 0))))`)
-			c.opts.EntryExports = []string{"mem", "size", "load"}
 			c.opts.PureOnly = true // the constructors are the same Go code
 			requireOfLinkedModules(t, pkg, other, src, c.want, c.opts)
 		})

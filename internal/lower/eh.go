@@ -2,6 +2,7 @@ package lower
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/goccy/wasm2go/internal/ssa"
 	"github.com/goccy/wasm2go/internal/wasm"
@@ -175,14 +176,7 @@ func ExceptionSlots(mod *wasm.Module) int {
 		if int(typeIdx) >= len(mod.Types) {
 			return
 		}
-		slots := 0
-		for _, p := range mod.Types[typeIdx].Params {
-			slots++
-			if p == wasm.ValV128 {
-				slots++
-			}
-		}
-		n = max(n, slots)
+		n = max(n, OperandSlots(mod.Types[typeIdx]))
 	}
 	for _, imp := range mod.Imports {
 		if imp.Kind == wasm.ImportTag {
@@ -199,6 +193,53 @@ func ExceptionSlots(mod *wasm.Module) int {
 		n = 1
 	}
 	return n
+}
+
+// OperandSlots returns how many slots the operands of a tag of type ft take.
+func OperandSlots(ft wasm.FuncType) int {
+	slots := len(ft.Params)
+	for _, p := range ft.Params {
+		if p == wasm.ValV128 {
+			slots++
+		}
+	}
+	return slots
+}
+
+// tagNumber returns the number that the exception state has for a tag of the
+// module: its index, or if the tag is the same as others of the module the
+// index of the first one. That is only known when the module runs.
+func (ls *lowerState) tagNumber(tagIdx uint32) *ssa.Value {
+	idx := ls.b.Const32(int32(tagIdx))
+	if ls.mayBeTheSameTag(tagIdx) {
+		return ls.b.NewValueAux(ssa.OpTagCall, ssa.TypeI32, "tagNumber", idx)
+	}
+	return idx
+}
+
+// mayBeTheSameTag reports whether the host can give the module the same tag as
+// the one at tagIdx and as another one: one of the two is imported, others than
+// the instance have both, and they have the same operands.
+func (ls *lowerState) mayBeTheSameTag(tagIdx uint32) bool {
+	tags := ls.mod.TagSpace()
+	for i, other := range tags {
+		tag, i := tags[tagIdx], uint32(i)
+		if i != tagIdx && min(i, tagIdx) < ls.mod.NumImportedTags && tag.Shared && other.Shared &&
+			slices.Equal(ls.mod.Types[tag.TypeIdx].Params, ls.mod.Types[other.TypeIdx].Params) {
+			return true
+		}
+	}
+	return false
+}
+
+// excRefCall calls the helper name, for a reference to an exception. It is one
+// of the runtime of shared tags if others can have the exception.
+func (ls *lowerState) excRefCall(typ ssa.Type, name string, args ...*ssa.Value) *ssa.Value {
+	op := ssa.OpHelperCall
+	if ls.mod.SharesTags() {
+		op = ssa.OpTagCall
+	}
+	return ls.b.NewValueAux(op, typ, name, args...)
 }
 
 // raiseAndGo emits the state write for a raise and branches to its target.
@@ -300,7 +341,7 @@ func (ls *lowerState) beginClause(f *ctrlFrame, catchAll bool, tagIdx uint32) (*
 		return handler, nil
 	}
 	cur := ls.b.Current()
-	cmp := ls.b.NewValue(ssa.OpEq32, ssa.TypeBool, f.excTagVal, ls.b.Const32(int32(tagIdx)))
+	cmp := ls.b.NewValue(ssa.OpEq32, ssa.TypeBool, f.excTagVal, ls.tagNumber(tagIdx))
 	cur.Kind = ssa.BlockIf
 	cur.Control = cmp
 	ssa.AddEdge(cur, handler)
@@ -325,7 +366,7 @@ func (ls *lowerState) branchToCatches(f *ctrlFrame) error {
 		}
 		if c.Ref {
 			state := append([]*ssa.Value{f.excSavedTag}, f.excSavedVals...)
-			ls.push(ls.b.NewValueAux(ssa.OpHelperCall, ssa.TypeRef, "exc_ref", state...))
+			ls.push(ls.excRefCall(ssa.TypeRef, "exc_ref", state...))
 		}
 		if err := ls.branch(c.Label); err != nil {
 			return err
@@ -345,7 +386,7 @@ func (ls *lowerState) handleThrowRef() error {
 		return err
 	}
 	slot := func(i int) *ssa.Value {
-		return ls.b.NewValueAux(ssa.OpHelperCall, ssa.TypeI64, "exc_ref_slot", ref, ls.b.Const32(int32(i)))
+		return ls.excRefCall(ssa.TypeI64, "exc_ref_slot", ref, ls.b.Const32(int32(i)))
 	}
 	tag := ls.b.NewValue(ssa.OpTrunc64To32, ssa.TypeI32, slot(0))
 	vals := make([]*ssa.Value, ls.excSlots)
