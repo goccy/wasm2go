@@ -15,18 +15,26 @@ import (
 // host.
 func TestLargeConstantsBuildFor32BitHosts(t *testing.T) {
 	t.Parallel()
-	bin := testfixture.WasmOf(t, `(module
-  (memory 32769)
-  (table $t i64 1 funcref)
-  (type $void (func))
-  (func (export "get") (result i32) (ref.is_null (table.get $t (i64.const 2147483648))))
-  (func (export "set") (table.set $t (i64.const 4294967296) (ref.null func)))
-  (func (export "call") (call_indirect $t (type $void) (i64.const 2147483648)))
-  (data (i32.const 2147483648) "\2a")
-  (func (export "data") (result i32) (i32.load (i32.const 2147483648)))
-  (func (export "load") (result i32) (i32.load offset=16777216 (i32.const -8)))
-  (func (export "store") (i64.store offset=4294967295 (i32.const -1) (i64.const 1)))
-  (func (export "vector") (result i32) (i32x4.extract_lane 0 (v128.load offset=16777216 (i32.const -8)))))`)
+	// A binary for the 64-bit table, as in table64_test.go:
+	// (module
+	//   (memory 32769)
+	//   (table $t i64 1 funcref)
+	//   (type $void (func))
+	//   (func (export "get") (result i32) (ref.is_null (table.get $t (i64.const 2147483648))))
+	//   (func (export "set") (table.set $t (i64.const 4294967296) (ref.null func)))
+	//   (func (export "call") (call_indirect $t (type $void) (i64.const 2147483648)))
+	//   (data (i32.const 2147483648) "\2a")
+	//   (func (export "data") (result i32) (i32.load (i32.const 2147483648)))
+	//   (func (export "load") (result i32) (i32.load offset=16777216 (i32.const -8)))
+	//   (func (export "store") (i64.store offset=4294967295 (i32.const -1) (i64.const 1)))
+	//   (func (export "vector") (result i32) (i32x4.extract_lane 0 (v128.load offset=16777216 (i32.const -8)))))
+	bin := fromHex(t, "0061736d010000000108026000006000017f030807010000010100010404"+
+		"01700401050501008180020733070367657400000373657400010463616c"+
+		"6c000204646174610003046c6f616400040573746f726500050676656374"+
+		"6f7200060a5a070b004280808080082500d10b0c00428080808010d07026"+
+		"000b0b004280808080081100000b0b004180808080782802000b0a004178"+
+		"2802808080080b0d00417f42013703ffffffff0f0b0e004178fd00048080"+
+		"8008fd1b000b0b0b01004180808080780b012a")
 	const src = `package main
 
 import (
