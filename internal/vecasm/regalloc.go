@@ -97,6 +97,7 @@ type allocator struct {
 	steps [][]step // by block
 
 	// What liveness finds.
+	liveIn  [][]liveAt // by block, without its phis
 	liveOut [][]liveAt // by block, nearest use first
 	length  []int64    // by block: the distance from its start to its end
 
@@ -175,7 +176,7 @@ func (a *allocator) liveness() {
 			a.length[b.id] += b.term.length()
 		}
 	}
-	liveIn := make([][]liveAt, n)
+	a.liveIn = make([][]liveAt, n)
 	phiDist := make([]int64, len(f.values)) // of the phis, in their blocks
 	dist := make([]int64, len(f.values))    // of the live values; 0 for the others
 	var live []*value
@@ -208,7 +209,7 @@ func (a *allocator) liveness() {
 				if !b.loop.has(s) {
 					way = far
 				}
-				for _, l := range liveIn[s.id] {
+				for _, l := range a.liveIn[s.id] {
 					set(l.v, l.dist+way)
 				}
 				if len(s.phis) > 0 {
@@ -276,7 +277,7 @@ func (a *allocator) liveness() {
 					dist[v.id] = 0
 				}
 			}
-			liveIn[i], spare = in, liveIn[i]
+			a.liveIn[i], spare = in, a.liveIn[i]
 			// What is found to be live stays so, and only more is found.
 			if len(in) > len(spare) {
 				for _, p := range b.preds {
@@ -286,7 +287,7 @@ func (a *allocator) liveness() {
 			}
 		}
 	}
-	for _, l := range liveIn[0] {
+	for _, l := range a.liveIn[0] {
 		if l.v.remake == nil {
 			a.err = fmt.Errorf("vecasm: %v is used where it may have no value yet", l.v)
 		}
@@ -844,45 +845,151 @@ type liveStore struct {
 	step step
 }
 
+// span is a part of the code: the steps with these numbers, which count through the
+// blocks in order. The end of a block has a number, too.
+type span struct{ from, to int }
+
+// slotSpans returns for each value the parts of the code in which its slot has to
+// keep it, in order. It is nil for a value that has no slot.
+func (a *allocator) slotSpans() [][]span {
+	hasSlot := make([]bool, len(a.f.values))
+	for _, steps := range a.steps {
+		for _, s := range steps {
+			if s.op == stepLoad || s.op == stepStore || s.op == stepCopy {
+				hasSlot[s.v.id] = true
+			}
+		}
+	}
+	spans := make([][]span, len(a.f.values))
+	first := 0
+	for i, steps := range a.steps {
+		end := first + len(steps)
+		// cover adds what is between two numbers of the block.
+		cover := func(v *value, from, to int) {
+			if !hasSlot[v.id] {
+				return
+			}
+			s := spans[v.id]
+			if n := len(s); n > 0 && (s[n-1].to >= first || s[n-1].to+1 == from) {
+				s[n-1].to = max(s[n-1].to, to)
+				return
+			}
+			spans[v.id] = append(s, span{from, to})
+		}
+		for j, s := range steps {
+			switch s.op {
+			case stepLoad: // if it is not live before, it is a phi of the block
+				cover(s.v, first, first+j)
+			case stepStore, stepCopy:
+				cover(s.v, first+j, first+j)
+			}
+		}
+		for _, s := range a.f.blocks[i].succs {
+			for _, l := range a.liveIn[s.id] {
+				cover(l.v, first, end)
+			}
+			for _, p := range s.phis {
+				if a.defs[p.dst.id].r == noReg {
+					cover(p.dst, first, end)
+				}
+			}
+		}
+		first = end + 1
+	}
+	return spans
+}
+
+// joined returns the parts of the code that are in x or y, in order, and whether
+// none is in both. It may change x and y if so.
+func joined(x, y []span) ([]span, bool) {
+	if len(x) < len(y) {
+		x, y = y, x
+	}
+	// after returns the index of the first span of x that does not end before s.
+	after := func(s span) int {
+		i, _ := slices.BinarySearchFunc(x, s.from, func(t span, from int) int { return cmp.Compare(t.to, from) })
+		return i
+	}
+	for _, s := range y {
+		if i := after(s); i < len(x) && x[i].from <= s.to {
+			return nil, false
+		}
+	}
+	for _, s := range y {
+		i := after(s)
+		next := i
+		if i > 0 && x[i-1].to+1 == s.from {
+			i--
+			s.from = x[i].from
+		}
+		if next < len(x) && s.to+1 == x[next].from {
+			s.to = x[next].to
+			next++
+		}
+		x = slices.Replace(x, i, next, s)
+	}
+	return x, true
+}
+
+// joinSlots puts each phi and its arguments into one slot as far as they are not
+// needed at the same time: what stays as it is from one iteration of a loop to the
+// next is then not copied. It returns for each value the one that stands for all
+// those in its slot, whose spans are then those of all. They are of one kind, as a
+// slot has only the bytes of the kind that was stored.
+func (a *allocator) joinSlots(spans [][]span) []*value {
+	with := make([]*value, len(spans))
+	for _, v := range a.f.values {
+		with[v.id] = v
+	}
+	root := func(v *value) *value {
+		for with[v.id] != v {
+			with[v.id] = with[with[v.id].id]
+			v = with[v.id]
+		}
+		return v
+	}
+	tried := make([]*phi, len(spans)) // by value that stands for others: the last phi that has met it
+	for _, b := range a.f.blocks {
+		for _, p := range b.phis {
+			if a.defs[p.dst.id].r != noReg {
+				continue // no edge writes its slot
+			}
+			for _, v := range p.args {
+				x, y := root(p.dst), root(v)
+				if x == y || x.kind != y.kind || spans[y.id] == nil || tried[y.id] == p {
+					continue
+				}
+				tried[y.id] = p // what is not apart from a slot never will be
+				if all, ok := joined(spans[x.id], spans[y.id]); ok {
+					with[y.id], spans[x.id], spans[y.id] = x, all, nil
+				}
+			}
+		}
+	}
+	for _, v := range a.f.values {
+		with[v.id] = root(v)
+	}
+	return with
+}
+
 // placeSlots returns the place on the stack of every value that is in a slot, and
-// the size of all. Two values share one when the ranges of the code, in the order
-// of the blocks, that hold all of where they live are apart.
+// the size of all. Values share one that joinSlots puts together, or when the
+// ranges of the code that hold all of where they live are apart.
 func (a *allocator) placeSlots() (slots []int, size int) {
-	type span struct {
+	all := a.slotSpans()
+	with := a.joinSlots(all)
+	slots = make([]int, len(a.f.values))
+	type ranged struct {
 		v        *value
 		from, to int
 	}
-	slots = make([]int, len(a.f.values))
-	index := make([]int, len(a.f.values)) // by value: one more than its place in spans
-	var spans []span
-	cover := func(v *value, from, to int) {
-		if index[v.id] == 0 {
-			spans = append(spans, span{v: v, from: from, to: to})
-			index[v.id] = len(spans)
-			return
-		}
-		s := &spans[index[v.id]-1]
-		s.from, s.to = min(s.from, from), max(s.to, to)
-	}
-	first := make([]int, len(a.steps)+1) // by block: the number of its first step
-	for i, steps := range a.steps {
-		first[i+1] = first[i] + len(steps) + 1
-		for j, s := range steps {
-			switch s.op {
-			case stepLoad, stepStore, stepCopy:
-				cover(s.v, first[i]+j, first[i]+j)
-			}
+	var spans []ranged
+	for _, v := range a.f.values {
+		if s := all[v.id]; len(s) > 0 {
+			spans = append(spans, ranged{v, s[0].from, s[len(s)-1].to})
 		}
 	}
-	// A value that is stored before a loop and loaded in it is live at the end
-	// of every block of the loop.
-	for i, out := range a.liveOut {
-		for _, l := range out {
-			if index[l.v.id] != 0 {
-				cover(l.v, first[i], first[i+1]-1)
-			}
-		}
-	}
+	slices.SortStableFunc(spans, func(x, y ranged) int { return x.from - y.from })
 	// The vectors come first, as they are aligned to 16 bytes.
 	for _, kind := range []struct {
 		vector bool
@@ -903,6 +1010,21 @@ func (a *allocator) placeSlots() (slots []int, size int) {
 			list[i].until = s.to
 			slots[s.v.id] = list[i].off
 		}
+	}
+	for i, v := range with {
+		slots[i] = slots[v.id]
+	}
+	// A phi that gets a value from the slot they share has it.
+	for i, steps := range a.steps {
+		out := steps[:0]
+		for _, s := range steps {
+			if n := len(out); s.op == stepCopy && s.s == a.t.via && out[n-1].op == stepLoad && with[out[n-1].v.id] == with[s.v.id] {
+				out = out[:n-1]
+			} else {
+				out = append(out, s)
+			}
+		}
+		a.steps[i] = out
 	}
 	return slots, size
 }
