@@ -70,7 +70,7 @@ func TestTextPassesRegisters(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			text, _, err := f.Text("caller", false, func(c Callee) (string, bool, error) { return "·" + c.Name, registers, nil }, nil)
+			text, _, err := f.Text("caller", false, false, func(c Callee) (string, bool, error) { return "·" + c.Name, registers, nil }, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

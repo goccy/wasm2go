@@ -52,17 +52,13 @@ func Compile(f *ssa.Func, env *Env, goarch string) (*Func, error) {
 // Helpers returns the names of the helpers that f calls.
 func (f *Func) Helpers() []string { return f.f.helpers }
 
-// Calls returns the indexes of the functions of the module that f calls.
-func (f *Func) Calls() (indexes []uint32) {
+// Calls returns the functions of the module that f calls.
+func (f *Func) Calls() (callees []Callee) {
 	for _, c := range f.f.calls {
-		indexes = append(indexes, c.to.Index)
+		callees = append(callees, c.to)
 	}
-	return indexes
+	return callees
 }
-
-// FieldConst is the name of the Go constant for the offset of a field of the
-// instance, which the package of an assembly body has to declare.
-func FieldConst(field string) string { return "wasm2goAt" + field }
 
 // ArgBytes returns the size of the arguments and the result.
 func (f *Func) ArgBytes() int { return f.f.args }
@@ -82,10 +78,11 @@ func (arch *architecture) registers(types []ssa.Type) []reg {
 }
 
 // Text allocates the registers of f, and returns it in Go's assembly as the function
-// of the given name, and the fields of the instance that it uses. symbol returns the
-// operand for a callee, and whether it is one written with registers, always the same
-// for one, and data returns the operand for bytes that are in the memory of the
-// program. Text can be called once.
+// of the given name, and whether it uses fields of the instance. Their offsets come
+// from "go_asm.h", in which the compiler defines those of the type Module of the
+// package. symbol returns the operand for a callee, and whether it is one written with
+// registers, always the same for one, and data returns the operand for bytes that are
+// in the memory of the program. Text can be called once.
 //
 // The arguments and the results are on the stack, where Go's ABI0 has them. With
 // registers, as many of the arguments as possible are in registers, too, and so is
@@ -94,7 +91,10 @@ func (arch *architecture) registers(types []ssa.Type) []reg {
 // the instance is 0 then, and f takes its arguments from the stack. To call f by
 // ABI0, one has to make it 0 (see FromStack). Of the functions that Calls returns
 // for one, those of Text have to be written with registers.
-func (f *Func) Text(name string, registers bool, symbol func(Callee) (operand string, registers bool, err error), data func([]byte) string) (text string, fields []string, err error) {
+//
+// An inner function is one that Go has no declaration of, and so no map of its
+// arguments for the garbage collector. To the runtime, it has no arguments.
+func (f *Func) Text(name string, registers, inner bool, symbol func(Callee) (operand string, registers bool, err error), data func([]byte) string) (text string, fields bool, err error) {
 	if !registers {
 		f.f.entry = nil
 		for _, b := range f.f.blocks {
@@ -106,7 +106,7 @@ func (f *Func) Text(name string, registers bool, symbol func(Callee) (operand st
 	for _, c := range f.f.calls {
 		_, registers, err := symbol(c.to)
 		if err != nil {
-			return "", nil, err
+			return "", false, err
 		}
 		if !registers {
 			c.in.args, c.in.argIn, c.in.dstIn = nil, nil, 0
@@ -114,7 +114,7 @@ func (f *Func) Text(name string, registers bool, symbol func(Callee) (operand st
 	}
 	a, err := allocate(f.f, &f.arch.target)
 	if err != nil {
-		return "", nil, err
+		return "", false, err
 	}
 	w := &writer{arch: f.arch, f: f.f, a: a, symbol: symbol, data: data, goals: make([]*block, len(f.f.blocks)), named: make([]bool, len(f.f.blocks))}
 	w.instructions = f.arch.instructions(w)
@@ -166,11 +166,15 @@ func (f *Func) Text(name string, registers bool, symbol func(Callee) (operand st
 		w.op("JMP", w.label(first))
 	}
 	if w.err != nil {
-		return "", nil, w.err
+		return "", false, w.err
 	}
 
 	var out strings.Builder
-	fmt.Fprintf(&out, "TEXT ·%s(SB), $%d-%d\n", name, size, f.f.args)
+	args := f.f.args
+	if inner {
+		args = 0
+	}
+	fmt.Fprintf(&out, "TEXT ·%s(SB), $%d-%d\n", name, size, args)
 	if size > 0 {
 		out.WriteString("\tNO_LOCAL_POINTERS\n")
 	}
@@ -234,7 +238,7 @@ type writer struct {
 	locals int      // how many labels local returned
 	next   *block   // the one that is written after the block at hand
 	traps  []Callee // the helpers to whose calls something jumps
-	fields []string
+	fields bool     // whether field was called
 }
 
 func (w *writer) text(s string) { w.WriteString(s) }
@@ -379,8 +383,6 @@ func (w *writer) call(c Callee) (registers bool) {
 
 // field returns the operand for a field of the instance, whose address m has.
 func (w *writer) field(name string, m reg) string {
-	if !slices.Contains(w.fields, name) {
-		w.fields = append(w.fields, name)
-	}
-	return fmt.Sprintf("const_%s(%s)", FieldConst(name), w.name(m))
+	w.fields = true
+	return fmt.Sprintf("Module_%s(%s)", name, w.name(m))
 }

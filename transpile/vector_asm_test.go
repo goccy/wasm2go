@@ -1,12 +1,18 @@
 package transpile_test
 
 import (
+	"bytes"
 	"fmt"
+	"go/ast"
+	"go/format"
+	"go/parser"
+	"go/token"
 	"maps"
 	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -902,7 +908,9 @@ var controlWat = `(module
     (i64.add (i64.load (i32.const 64)) (i64.load (i32.const 72))))
 
   ;; Calls that need a larger stack now and then, which loses the registers.
-  (func $deep (export "deep") (param $n i32) (param $a i64) (param $b f32) (param $c f64) (param $v v128) (result i64)
+  (func (export "deep") (param i32 i64 f32 f64 v128) (result i64)
+    (call $deep (local.get 0) (local.get 1) (local.get 2) (local.get 3) (v128.not (local.get 4))))
+  (func $deep (param $n i32) (param $a i64) (param $b f32) (param $c f64) (param $v v128) (result i64)
     (v128.store (i32.const 64) (i32x4.add (local.get $v) (i32x4.splat (local.get $n))))
     (i64.add
       (i64.mul (local.get $a) (i64.extend_i32_u (local.get $n)))
@@ -1044,7 +1052,7 @@ func requireVectorAsmOf(t *testing.T, wanted map[string]int, outputs ...map[stri
 			}
 			var got []string
 			for f := range strings.SplitSeq(asm[file], "TEXT ") {
-				if strings.Contains(f, "const_wasm2goAtM(") {
+				if strings.Contains(f, "Module_M(") {
 					name, _, _ := strings.Cut(f, "(")
 					got = append(got, name)
 				}
@@ -1076,7 +1084,7 @@ func TestVectorAsmVet(t *testing.T) {
 			asmflags  string
 		}{
 			// As for a plugin, in which an access to what is global changes R15.
-			{"control", strings.TrimSuffix(controlWat, ")") + farVectors() + ")", 23, "-dynlink"},
+			{"control", strings.TrimSuffix(controlWat, ")") + farVectors() + ")", 24, "-dynlink"},
 			{"operations", operations, len(operationNames), ""},
 			{"scalars", scalars, len(scalarNames), ""},
 		} {
@@ -1108,16 +1116,21 @@ func requireVettedAsm(t *testing.T, dir, arch, asm, asmflags string) {
 	if err := os.WriteFile(filepath.Join(dir, arch+".s"), []byte(text), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	declareInner(t, dir, arch, text)
 	env := append(os.Environ(), "GOARCH="+arch)
 	cmd := exec.Command("go", "vet", "-asmdecl", ".")
 	cmd.Dir, cmd.Env = dir, env
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Errorf("%s: %v\n%s", arch, err, out)
+	out, err := cmd.CombinedOutput()
+	found := slices.DeleteFunc(strings.Split(strings.TrimSpace(string(out)), "\n"), func(line string) bool {
+		return line == "# prog/pkg" || strings.Contains(line, ": wrong argument size 0; expected ")
+	})
+	if err != nil && (len(found) > 0 || len(out) == 0) {
+		t.Errorf("%s: %v\n%s", arch, err, strings.Join(found, "\n"))
 	}
 
 	cmd = exec.Command("go", "build", "-asmflags=-S "+asmflags, ".")
 	cmd.Dir, cmd.Env = dir, env
-	out, err := cmd.CombinedOutput()
+	out, err = cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("%s: %v\n%s", arch, err, out)
 	}
@@ -1142,6 +1155,48 @@ func requireVettedAsm(t *testing.T, dir, arch, asm, asmflags string) {
 	}
 	if want := strings.Count(text, "TEXT ·"); len(last) != want {
 		t.Errorf("the listing has %d functions, not %d", len(last), want)
+	}
+}
+
+// innerRe matches the start of a function of the module that only the assembly of
+// others calls: Go has no declaration of it, and it says that it has no arguments.
+var innerRe = regexp.MustCompile(`(?m)^TEXT ·([Ff]n\d+)(\w*)\(SB\), \$\d+-0$`)
+
+// declareInner adds to the package in dir the declarations of the functions that
+// only the assembly asm calls, which are those of their Go bodies: go vet needs
+// them to look into such a function.
+func declareInner(t *testing.T, dir, arch, asm string) {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(dir, "*.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodies := map[string]*ast.FuncDecl{}
+	for _, file := range files {
+		f, err := parser.ParseFile(token.NewFileSet(), file, nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range f.Decls {
+			if fn, ok := d.(*ast.FuncDecl); ok && fn.Body != nil {
+				bodies[fn.Name.Name] = fn
+			}
+		}
+	}
+	decls := &ast.File{Name: ast.NewIdent("pkg")}
+	for _, m := range innerRe.FindAllStringSubmatch(asm, -1) {
+		typ := bodies[m[1]].Type
+		if typ.Results != nil {
+			typ.Results.List[0].Names = []*ast.Ident{ast.NewIdent("r0")}
+		}
+		decls.Decls = append(decls.Decls, &ast.FuncDecl{Name: ast.NewIdent(m[1] + m[2]), Type: typ})
+	}
+	var src bytes.Buffer
+	if err := format.Node(&src, token.NewFileSet(), decls); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "inner_"+arch+".go"), src.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -1360,6 +1415,7 @@ func TestVectorAsmControl(t *testing.T) {
 
 import (
 	"fmt"
+	"runtime"
 
 	"prog/pkg"
 )
@@ -1387,7 +1443,10 @@ func main() {
 		v := $CALL{Mixed}(x, [2]uint64{1, 2}, 1.5, 3, 4.5, 6)
 		fmt.Println("calls", v, $CALL{Calls}(x-2, float64(x)+0.75), $CALL{Globals}(x), h.shared)
 	}
-	fmt.Println("deep", $CALL{Deep}(10000, 7, 1.5, 2.5, [2]uint64{3, 4}))
+	go collect()
+	for x := range int64(3) {
+		fmt.Println("deep", $CALL{Deep}(10000, x, 1.5, 2.5, [2]uint64{3, 4}))
+	}
 	fmt.Println("bulk", $CALL{Bulk}(200, 190, 33), $CALL{Bulk}(190, 200, 33))
 	for x := range int32(5) {
 		for y := range int64(3) {
@@ -1405,6 +1464,14 @@ func main() {
 	run(func() int64 { return $CALL{Bulk}(65536*4, 0, 1<<20) })
 }
 
+// collect makes the garbage collector read the stacks all the time. It also makes a
+// stack small again that a call has made large.
+func collect() {
+	for {
+		runtime.GC()
+	}
+}
+
 func run(f func() int64) {
 	defer printTrap()
 	fmt.Println(f())
@@ -1417,10 +1484,24 @@ func printTrap() {
 }
 `)
 	// $several, difference, loops, $callMixed, $callNothing, $mixed, $nothing, calls,
-	// $deep, globals, bulk, conditions, trap, empty, sameTarget, choices, table,
+	// deep, $deep, globals, bulk, conditions, trap, empty, sameTarget, choices, table,
 	// cases, wideTable and manyLocals, and $callSeveral, in which the body of
 	// $several replaces the call.
-	requireVectorAsm(t, 21, single, multi)
+	requireVectorAsm(t, 22, single, multi)
+	for _, asm := range []string{single["arm64.s"], multi["arm64.s"]} {
+		if asm == "" {
+			continue
+		}
+		inner := innerRe.FindAllStringSubmatch(asm, -1)
+		if len(inner) != 2 { // $nothing and $deep
+			t.Errorf("only assembly calls %d functions, not 2: %s", len(inner), inner)
+		}
+		for _, m := range inner {
+			if strings.Contains(asm, "TEXT ·"+m[1]+"(SB)") {
+				t.Errorf("%s is called, though only assembly calls it", m[1])
+			}
+		}
+	}
 }
 
 // TestVectorAsmFarVectors runs functions whose vectors are far from what their

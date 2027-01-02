@@ -139,6 +139,8 @@ func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importP
 	// Signatures. FnN come from the wasm module (exact); everything
 	// else from parsing the pure sources per package.
 	pkgSigs := map[string]map[string]goSigB{} // relDir → name → sig
+	named := map[string][]string{}            // what Go code names functions (see namedFuncs)
+	goBodies := "//go:build " + asmhost.GoConstraint(mod)
 	for name, data := range pure {
 		if !strings.HasSuffix(name, ".go") {
 			continue
@@ -150,9 +152,13 @@ func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importP
 		if pkgSigs[rel] == nil {
 			pkgSigs[rel] = map[string]goSigB{}
 		}
-		if err := parseSigsAST(data, pkgSigs[rel]); err != nil {
+		f, err := parseGo(data)
+		if err != nil {
 			return nil, nil, fmt.Errorf("parse %s: %w", name, err)
 		}
+		signatures(f, pkgSigs[rel])
+		directive, _ := buildDirective(string(all[name]))
+		namedFuncs(f, directive == goBodies, named)
 	}
 
 	// The fallback set is decided by signature alone, up front, so
@@ -272,13 +278,21 @@ func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importP
 		// capture — a module with no SIMD) keeps memory ops on the
 		// marshalled path.
 		modOffs := FindModuleOffsets(ac.fns, spec.name)
+		overrides := maps.Clone(ovr)
+		maps.DeleteFunc(overrides, func(_ string, o *AsmOverride) bool {
+			return modOffs == nil || len(o.Bodies[spec.name]) == 0
+		})
+		vec, err := newVectorAsm(spec, cfg.VectorAsm[spec.name], overrides, ac.byPkg, fnOwnerByArch[spec.name], named)
+		if err != nil {
+			return nil, nil, err
+		}
 		var helpers []string // those of all packages (pkgDecls.helpers)
 		for _, rel := range pkgList {
 			pfns := ac.byPkg[rel]
 			if len(pfns) == 0 {
 				continue
 			}
-			asm, pd, err := buildPkg(mod, importPath, rel, pfns, ac.dm, pkgSigs, fnKinds, isFallbackSig, fnOwnerByArch[spec.name], pure, archStats, spec, modOffs, fused, ovr, cfg)
+			asm, pd, err := buildPkg(mod, importPath, rel, pfns, ac.dm, pkgSigs, fnKinds, isFallbackSig, fnOwnerByArch[spec.name], pure, archStats, modOffs, fused, vec)
 			if err != nil {
 				return nil, nil, fmt.Errorf("gcasm bundle %s/%s: %w", pkgOrRoot(rel), spec.name, err)
 			}
@@ -501,18 +515,16 @@ func (s goSigB) resultKinds() []ArgKind {
 	return s.results
 }
 
-// parseSigsAST extracts plain top-level function signatures via
-// go/parser (exact, unlike regex parsing).
-func parseSigsAST(src []byte, out map[string]goSigB) error {
-	fset := token.NewFileSet()
-	// SkipObjectResolution: only top-level func signatures are read
-	// below (no ident.Obj / scope use), so the deprecated resolver is
-	// dead work — and its maxScopeDepth=1000 bailout would reject the
-	// deeply nested bodies gc compiles fine (setjmp/longjmp dispatch).
-	f, err := parser.ParseFile(fset, "src.go", src, parser.SkipObjectResolution)
-	if err != nil {
-		return err
-	}
+// parseGo parses a Go file of the output, of which names are read but not what
+// they stand for (no ident.Obj): the deprecated resolver is dead work, and its
+// maxScopeDepth=1000 bailout would reject the deeply nested bodies gc compiles
+// fine (setjmp/longjmp dispatch).
+func parseGo(src []byte) (*ast.File, error) {
+	return parser.ParseFile(token.NewFileSet(), "src.go", src, parser.SkipObjectResolution)
+}
+
+// signatures adds the signatures of the plain top-level functions of f to out.
+func signatures(f *ast.File, out map[string]goSigB) {
 	for _, d := range f.Decls {
 		fd, ok := d.(*ast.FuncDecl)
 		if !ok || fd.Recv != nil {
@@ -555,7 +567,6 @@ func parseSigsAST(src []byte, out map[string]goSigB) error {
 		}
 		out[fd.Name.Name] = sig
 	}
-	return nil
 }
 
 func exprKind(e ast.Expr) (ArgKind, bool) {
@@ -682,9 +693,9 @@ var (
 
 // declSig renders the Go declaration signature shared by the plain
 // decl and the gated stub decls.
-func declSig(rel string, declParams, declResults []wasm.ValType) string {
+func declSig(declParams, declResults []wasm.ValType) string {
 	var sigB strings.Builder
-	fmt.Fprintf(&sigB, "(m %s", moduleTypeName(rel))
+	sigB.WriteString("(m *Module")
 	for i, p := range declParams {
 		fmt.Fprintf(&sigB, ", l%d %s", i, goTypeName(wasmKind(p)))
 	}
@@ -712,12 +723,11 @@ func buildPkg(
 	fnOwner map[string]string,
 	pure map[string][]byte,
 	stats *BuildStats,
-	arch archSpec,
 	modOffs *ModuleOffsets,
 	fused map[string]*simdfuse.Tree,
-	ovr map[string]*AsmOverride,
-	cfg Config,
+	vec *vectorAsm,
 ) (*pkgAsm, *pkgDecls, error) {
+	arch := vec.arch
 	selfPath := importPath
 	if rel != "" {
 		selfPath = importPath + "/" + rel
@@ -762,14 +772,6 @@ func buildPkg(
 	// project supplies (an assembly override) has none: such a body may
 	// use any name, which a macro defined above it would replace.
 	macros := asmMacros{}
-	// overrideOf returns the assembly override of the function name
-	// for this architecture, or nil.
-	overrideOf := func(name string) *AsmOverride {
-		if ov := ovr[name]; ov != nil && modOffs != nil && len(ov.Bodies[arch.name]) > 0 {
-			return ov
-		}
-		return nil
-	}
 	// callRefs counts, per callee, the CALLs of this package's captured
 	// listings, which become the CALLs of its asm: what decides whether
 	// naming a callee by a macro shortens the file (macroPays). A body
@@ -778,7 +780,7 @@ func buildPkg(
 	// bytes longer than it could be, and assembles the same.
 	callRefs := map[string]int{}
 	for _, f := range pfns {
-		if overrideOf(f.Name[strings.LastIndex(f.Name, ".")+1:]) != nil {
+		if vec.overrides[f.Name[strings.LastIndex(f.Name, ".")+1:]] != nil {
 			macros = nil
 		}
 		for _, in := range f.Insns {
@@ -795,8 +797,15 @@ func buildPkg(
 	declMirror := func(mirror, ref string) {
 		decls = append(decls, declPart{key: mirror, text: fmt.Sprintf("// %s mirrors %s for the feature-dispatch stubs\n// (asm reads package-local data only).\nvar %s = %s\n\n", mirror, ref, mirror, ref)})
 	}
-	mirrorVars := map[string]bool{}  // feature mirrors already declared in this package
-	fieldConsts := map[string]bool{} // and the offsets of fields of the Module
+	mirrorVars := map[string]bool{} // feature mirrors already declared in this package
+	// Multi-package output keeps the Module and the helpers in base.
+	_, multi := pkgSigs["base"]
+	if multi && rel != "base" {
+		// The declarations use the name, and the assembly the offsets of the fields,
+		// which the compiler defines by it (see vecasm.Func.Text).
+		decls = append(decls, declPart{key: "Module", text: "type Module = base.Module\n\n"})
+	}
+	fields := false // whether the assembly uses those
 
 	// helperOperand returns how the asm names sym, a Go helper of another
 	// package: by its own name, for which Build gives it a linkname in its
@@ -927,40 +936,24 @@ func buildPkg(
 		return hs.params, hs.resultKinds(), helperOperand(sym, hs), true
 	}
 
-	// alwaysOwn reports whether f, one of cfg.VectorAsm, is also used if a CPU
-	// without the feature runs the Go body. Then Go calls both the stub and that body
-	// through a wrapper of the compiler, so there are two of them that do not test
-	// the stack.
-	alwaysOwn := func(f *vecasm.Func) bool {
-		return arch.simdVar == "" || f.ArgBytes() <= vecasm.MaxArgs/2
-	}
-	// inRegisters has the functions that one of cfg.VectorAsm calls, and so gives the
-	// arguments in registers, too, if it is one itself.
-	inRegisters := map[uint32]bool{}
-	for _, f := range cfg.VectorAsm[arch.name] {
-		for _, idx := range f.Calls() {
-			inRegisters[idx] = true
-		}
-	}
-
 	sort.Slice(pfns, func(i, j int) bool { return pfns[i].Name < pfns[j].Name })
 	// levelBody is a body named sym for a CPU that has featureVar.
 	type levelBody struct{ featureVar, sym, text string }
 	for _, f := range pfns {
 		name := f.Name[strings.LastIndex(f.Name, ".")+1:]
-		idx64, err := strconv.ParseUint(fnSymRe.FindStringSubmatch(name)[1], 10, 32)
+		idx, err := funcIndex(name)
 		if err != nil {
 			return nil, nil, err
 		}
-		idx := uint32(idx64)
 		params, names, hasRes, res := fnKinds(idx)
 		ft := mod.FuncTypeOf(idx)
 		goBodyOnly := isFallbackSig(idx) // whether the assembly cannot come from the Go body
-		own := cfg.VectorAsm[arch.name][idx]
+		own := vec.funcs[idx]
 		var vector *levelBody // the text of own
 		var entry string      // what a stub does first
 		var argBytes string
-		ov := overrideOf(name)
+		ov := vec.overrides[name]
+		inner := vec.inner(idx, name)
 		// useGoBody leaves the function to its Go body, which also takes the
 		// place of an assembly override: a body without a lowered one has
 		// nothing to run on a CPU it does not cover. A failed attempt
@@ -979,18 +972,18 @@ func buildPkg(
 		}
 		if own != nil && ov == nil {
 			vector = &levelBody{featureVar: arch.simdVar, sym: name}
-			if arch.simdVar != "" || inRegisters[idx] {
+			if arch.simdVar != "" || vec.called[idx] {
 				vector.sym += arch.portableSuffix
 			}
-			if inRegisters[idx] {
+			if vec.called[idx] {
 				entry = own.FromStack()
 			}
 			argBytes = strconv.Itoa(own.ArgBytes())
-			var fields []string
-			vector.text, fields, err = own.Text(vector.sym, inRegisters[idx], func(c vecasm.Callee) (operand string, registers bool, err error) {
+			var ofInstance bool
+			vector.text, ofInstance, err = own.Text(vector.sym, vec.called[idx], inner, func(c vecasm.Callee) (operand string, registers bool, err error) {
 				if !c.Helper {
-					cpkg, callee := fnOwner[c.Name], cfg.VectorAsm[arch.name][c.Index]
-					if callee != nil && overrideOf(c.Name) == nil && alwaysOwn(callee) && (cpkg == selfPath || asmhost.Plan9AsmPathSafe(cpkg)) {
+					cpkg := fnOwner[c.Name]
+					if vec.inRegisters(selfPath, cpkg, c) {
 						return fnOperand(cpkg, c.Name, c.Index, arch.portableSuffix), true, nil
 					}
 					return fnOperand(cpkg, c.Name, c.Index, ""), false, nil
@@ -1008,13 +1001,7 @@ func buildPkg(
 			if err != nil {
 				return nil, nil, err
 			}
-			for _, field := range fields {
-				key := vecasm.FieldConst(field)
-				if !fieldConsts[key] {
-					fieldConsts[key] = true
-					decls = append(decls, declPart{key: key, text: fmt.Sprintf("const %s = unsafe.Offsetof((%s)(nil).%s)\n", key, moduleTypeName(rel), field)})
-				}
-			}
+			fields = fields || ofInstance
 		} else if goBodyOnly {
 			useGoBody()
 			continue
@@ -1064,7 +1051,11 @@ func buildPkg(
 			}
 			stats.Transformed++
 			textNames[name] = true
-			sig := declSig(rel, ft.Params, ft.Results)
+			if inner {
+				asmB.WriteString(levels[0].text + "\n")
+				return
+			}
+			sig := declSig(ft.Params, ft.Results)
 			if last := len(levels) - 1; levels[last].sym != name {
 				var tested [][2]string
 				for _, l := range levels[:last] {
@@ -1109,7 +1100,7 @@ func buildPkg(
 				return nil, nil, fmt.Errorf("transform %s (twin that calls the SIMD helpers): %w", f.Name, err)
 			}
 			if text == "" {
-				if !alwaysOwn(own) {
+				if !vec.alwaysUsed(own) {
 					useGoBody()
 					continue
 				}
@@ -1379,8 +1370,6 @@ func buildPkg(
 			decls = append(decls, declPart{key: w.wrap, text: w.body + "\n", imports: []goImport{{path: std}}})
 		}
 	}
-	// Multi-package output keeps the Module and the helpers in base.
-	_, multi := pkgSigs["base"]
 	// Go forwards via linkname (fallback fns + cross-package helpers).
 	if len(goForwards) > 0 {
 		var keys []string
@@ -1398,7 +1387,7 @@ func buildPkg(
 				}
 				tn := goTypeName(p)
 				if i == 0 && p == ArgPtr {
-					tn = moduleTypeName(rel)
+					tn = "*Module"
 				}
 				fmt.Fprintf(&ps, "a%d %s", i, tn)
 				fmt.Fprintf(&call, "a%d", i)
@@ -1478,7 +1467,7 @@ func buildPkg(
 		}
 		ft := mod.FuncTypeOf(uint32(idx))
 		var sb strings.Builder
-		fmt.Fprintf(&sb, "func %s(m %s", k, moduleTypeName(rel))
+		fmt.Fprintf(&sb, "func %s(m *Module", k)
 		for i, pk := range ft.Params {
 			fmt.Fprintf(&sb, ", l%d %s", i, goTypeOf(pk))
 		}
@@ -1546,7 +1535,7 @@ func buildPkg(
 	// keepalive files below.
 	constraint := asmhost.AsmConstraint(mod, arch.name)
 	head := "//go:build " + constraint + "\n\n#include \"textflag.h\"\n#include \"funcdata.h\"\n"
-	if len(fieldConsts) > 0 {
+	if fields {
 		head += "#include \"go_asm.h\"\n"
 	}
 	// compactAsm adds the macros that name what the instructions repeat.
@@ -1746,8 +1735,7 @@ func renderDecls(buildTag string, pd *pkgDecls, parts []declPart) []byte {
 	b.WriteString("// Code generated by wasm2go (gcasm backend). DO NOT EDIT.\n\n")
 	b.WriteString("package " + pd.pkgName + "\n\n")
 	// unsafe is always imported: gcasmTypePtr needs it, and the
-	// //go:linkname forwards require it in scope. Chunk packages
-	// reference the shared Module type as base.Module.
+	// //go:linkname forwards require it in scope.
 	imports := []goImport{{path: "unsafe"}}
 	for _, p := range parts {
 		for _, imp := range p.imports {
@@ -1778,15 +1766,6 @@ func renderDecls(buildTag string, pd *pkgDecls, parts []declPart) []byte {
 		b.WriteString(p.text)
 	}
 	return []byte(b.String())
-}
-
-// moduleTypeName spells the Module pointer type from inside a chunk
-// package (base.Module) or the root package (Module).
-func moduleTypeName(rel string) string {
-	if rel == "" || rel == "base" {
-		return "*Module"
-	}
-	return "*base.Module"
 }
 
 func goTypeName(k ArgKind) string {
