@@ -101,6 +101,21 @@ On 64-bit Linux, macOS and Windows the memory of an instance is a
   that is only dropped keeps it until the garbage collector runs, which does
   not see how large it is. On Windows all of the memory counts against what
   the system can commit, also the pages that were never written.
+- If the guest starts threads (`wasi_thread_spawn`), call `ThreadsWait(m)`
+  before `ReleaseMemory`: a thread can run on after the call that started it,
+  and for a while after the end of the instance, and it crashes the process
+  without the memory. `ThreadsWait` returns when all of these threads have
+  ended; no other code of the instance may run during the call. It is in the
+  package of the module, or in its package `base` if the output has several.
+- `ThreadsWait` ends no thread. A thread returns by itself, or ends once the
+  guest has ended the instance (`proc_exit`): at once in a
+  `memory.atomic.wait`, otherwise when it next makes a call such as `fd_read`,
+  `fd_write`, `poll_oneoff` or `sock_recv`. A thread that only computes, or
+  makes only calls such as `fd_pread` and `sched_yield`, runs on, and
+  `ThreadsWait` waits for it; with [`-step-budget`](security.md#cpu-limits),
+  `Interrupt` stops such threads, too.
+- An export that reaches `proc_exit` panics with a `*WasiExitError`, also for
+  status 0: recover from it before you call `ThreadsWait`.
 - What an image's `Memory`, `MapMemory` and `ForkMemory` return, the host
   gives back with `UnmapMemory`; the garbage collector never does.
 - The memory of an instance is valid as long as that instance is reachable,

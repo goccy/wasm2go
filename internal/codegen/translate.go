@@ -451,6 +451,10 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 			t.helpers["Notify"] = true
 			t.helpers["EndAgents"] = true
 		}
+		// The host waits for the threads that the code started.
+		if t.startsThreads() {
+			t.helpers["ThreadsWait"] = true
+		}
 		// The constructors and the export entry points reference these from
 		// the main package, which multi-package output renders after base's
 		// helper set is fixed.
