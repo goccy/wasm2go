@@ -15,6 +15,12 @@ import (
 // tag rather than name-filtered out of helpers.go. Its functions keep their
 // lowercase names in both layouts — only the helpers.go helpers that call
 // them (initLinearMemory, memoryGrow) are referenced across packages.
+//
+// These files and those of the shared images (package sharedimage) are in
+// every program with a linear memory. They do not use package fmt, which would
+// be a tenth of a small one: wrapError is its Errorf. Every program of a current
+// Go has strconv.AppendUint, as the Go runtime uses it, but not
+// strconv.FormatUint.
 
 //go:embed helpers/linearmem_guard.go
 var linearMemGuardSrc string

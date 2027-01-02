@@ -5,7 +5,6 @@ package {{.Pkg}}
 import (
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"io/fs"
 	"os"
 	"runtime"
@@ -46,7 +45,7 @@ func newImageFile() (*os.File, error) {
 		return nil, nil
 	}
 	if errno != 0 {
-		return nil, fmt.Errorf("wasm2go: memory image: memfd_create: %w", errno)
+		return nil, wrapError("wasm2go: memory image: memfd_create", errno)
 	}
 	return os.NewFile(fd, "wasm2go-image"), nil
 }
@@ -65,11 +64,11 @@ func writeImage(mem []byte, runs []pageRun, length int) (*memImage, error) {
 		return nil, err
 	}
 	if err := f.Truncate(int64(length)); err != nil {
-		return nil, errors.Join(fmt.Errorf("wasm2go: sizing a memory image: %w", err), f.Close())
+		return nil, errors.Join(wrapError("wasm2go: sizing a memory image", err), f.Close())
 	}
 	for _, r := range runs {
 		if _, err := f.WriteAt(mem[r.from:r.to], int64(r.from)); err != nil {
-			return nil, errors.Join(fmt.Errorf("wasm2go: memory image: %w", err), f.Close())
+			return nil, errors.Join(wrapError("wasm2go: memory image", err), f.Close())
 		}
 	}
 	return &memImage{f: f}, nil
@@ -82,7 +81,7 @@ func remapImage(f *os.File, mem []byte) error {
 	_, _, errno := syscall.Syscall6(syscall.SYS_MMAP, addr, uintptr(len(mem)),
 		syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_FIXED|mapNoReserve, f.Fd(), 0)
 	if errno != 0 {
-		return fmt.Errorf("wasm2go: mapping a memory image in place: %w", errno)
+		return wrapError("wasm2go: mapping a memory image in place", errno)
 	}
 	return nil
 }
@@ -100,7 +99,7 @@ func remapUncharged() (bool, error) {
 		return false, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("wasm2go: the overcommit policy: %w", err)
+		return false, wrapError("wasm2go: the overcommit policy", err)
 	}
 	return strings.TrimSpace(string(policy)) != "2", nil
 }
@@ -129,11 +128,11 @@ func privatePages(mem []byte) (runs []pageRun, total uint64, ok bool, err error)
 		return nil, 0, false, nil
 	}
 	if err != nil {
-		return nil, 0, false, fmt.Errorf("wasm2go: the page map: %w", err)
+		return nil, 0, false, wrapError("wasm2go: the page map", err)
 	}
 	defer func() {
 		if closeErr := f.Close(); closeErr != nil {
-			runs, total, ok, err = nil, 0, false, errors.Join(err, fmt.Errorf("wasm2go: the page map: %w", closeErr))
+			runs, total, ok, err = nil, 0, false, errors.Join(err, wrapError("wasm2go: the page map", closeErr))
 		}
 	}()
 	page := uint64(os.Getpagesize())
@@ -141,7 +140,7 @@ func privatePages(mem []byte) (runs []pageRun, total uint64, ok bool, err error)
 	pages := (uint64(len(mem)) + page - 1) / page
 	entries := make([]byte, 8*pages)
 	if _, err := f.ReadAt(entries, int64(start/page*8)); err != nil {
-		return nil, 0, false, fmt.Errorf("wasm2go: reading the page map: %w", err)
+		return nil, 0, false, wrapError("wasm2go: reading the page map", err)
 	}
 	for i := range pages {
 		e := binary.NativeEndian.Uint64(entries[8*i:])
