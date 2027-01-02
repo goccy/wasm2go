@@ -550,25 +550,13 @@ func TestDWARFLinesOfTraps(t *testing.T) {
     call $deep                                    ;; 1104
     i32.const 1
     i32.add)
-  (func (export "calling") (param i32) (result i32)
-    loop                                          ;; 1201
-      local.get 0
-      i32.const 100
-      local.get 0
-      i32.div_u
-      call $deep                                  ;; 1206
-      i32.add
-      local.tee 0
-      br_if 0
-    end
-    local.get 0)
   (func (export "half") (param i64 i64) (local v128 f32 i32 i32 i32)
     local.get 1
     v128.load
     local.set 2
 `+halfStore(0)+halfStore(1)+halfStore(2)+halfStore(3)+`))
 `), 0)
-	secondHalf := 1303 + 2*strings.Count(halfStore(0), "\n")
+	secondHalf := 1203 + 2*strings.Count(halfStore(0), "\n")
 	calls := `
 	trace(func() { m.Loop(77, 1, 1) })
 	trace(func() { m.Loop(3, 0, 1) })
@@ -590,9 +578,7 @@ func TestDWARFLinesOfTraps(t *testing.T) {
 		opts              transpile.Options
 	}{
 		{"plain", calls, fmt.Sprint("105 / 111 / 122 / 210 / 303 / 305 / 307 / 404 / 407 / 617 / 706 / 806 / 1003 / ", secondHalf, " /"),
-			transpile.Options{SIMDUnroll: 4}},
-		{"loops are functions", calls, fmt.Sprint("105 / 111 107 / 122 / 210 207 / 303 / 305 / 307 / 404 / 407 / 617 603 / 706 / 806 801 / 1003 1001 / ", secondHalf, " /"),
-			transpile.Options{OutlineMinValues: 5}},
+			transpile.Options{}},
 		{"steps", `
 	m.SetStepLimit(5)
 	trace(func() { m.Loop(-1, 1, 1) })
@@ -605,13 +591,6 @@ func TestDWARFLinesOfTraps(t *testing.T) {
 	m.SetStepLimit(1)
 	trace(func() { m.Deep(1) })
 `, "107 / 503 / 901 / 1001 / 1101 1104 1104 /", transpile.Options{StepBudget: true}},
-		{"steps of loops that are functions", `
-	m.SetStepLimit(5)
-	trace(func() { m.Tail(1, 1000) })
-	m.SetStepLimit(2)
-	m.Loop(1, 1, 1) // takes both
-	trace(func() { m.Calling(1) })
-`, "1001 1001 / 1201 1201 /", transpile.Options{StepBudget: true, OutlineMinValues: 5}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.opts.DWARFLines = true
@@ -712,37 +691,30 @@ func halfStore(lane int) string {
 `, lane, 2*lane)
 }
 
-// The options that merge or reorder memory accesses have no effect on output
-// that has lines: a trap is on the line of one access.
+// The option that merges memory accesses has no effect on output that has lines:
+// a trap is on the line of one access.
 func TestDWARFLinesKeepAccessesApart(t *testing.T) {
-	for _, tc := range []struct {
-		module []byte
-		opts   transpile.Options
-	}{
-		{testfixture.Wasm(t, "simd_m64_word_gather_high.wasm"), transpile.Options{F16Table: true}},
-		{testfixture.Wasm(t, "cg_simd_loop.wasm"), transpile.Options{SIMDUnroll: 4}},
-	} {
-		bin := withDWARF(t, tc.module, 0)
-		translate := func(opts transpile.Options, lines bool) map[string][]byte {
-			opts.Package, opts.OutputImportPath, opts.PureOnly, opts.DWARFLines = "pkg", "example.com/pkg", true, lines
-			var out bytes.Buffer
-			res, err := transpile.Transpile(bytes.NewReader(bin), &out, opts)
-			if err != nil {
-				t.Fatal(err)
-			}
-			files := maps.Clone(res.Files)
-			files["pkg.go"] = out.Bytes()
-			return files
+	bin := withDWARF(t, testfixture.Wasm(t, "simd_m64_word_gather_high.wasm"), 0)
+	translate := func(table, lines bool) map[string][]byte {
+		var out bytes.Buffer
+		res, err := transpile.Transpile(bytes.NewReader(bin), &out, transpile.Options{
+			Package: "pkg", OutputImportPath: "example.com/pkg", PureOnly: true, F16Table: table, DWARFLines: lines,
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
-		same := func(lines bool) bool {
-			return maps.EqualFunc(translate(tc.opts, lines), translate(transpile.Options{}, lines), bytes.Equal)
-		}
-		if same(false) {
-			t.Errorf("%+v has no effect without lines either", tc.opts)
-		}
-		if !same(true) {
-			t.Errorf("%+v has an effect", tc.opts)
-		}
+		files := maps.Clone(res.Files)
+		files["pkg.go"] = out.Bytes()
+		return files
+	}
+	same := func(lines bool) bool {
+		return maps.EqualFunc(translate(true, lines), translate(false, lines), bytes.Equal)
+	}
+	if same(false) {
+		t.Error("F16Table has no effect without lines either")
+	}
+	if !same(true) {
+		t.Error("F16Table has an effect")
 	}
 }
 

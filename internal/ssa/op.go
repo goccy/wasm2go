@@ -127,7 +127,7 @@ const (
 	OpLocalSet // AuxInt = local index. args = [value]. Removed by SSA construction.
 
 	// --- Calls ---
-	// OpCallDirect: Aux = callee name (string). args = [m, params..., mem].
+	// OpCallDirect: AuxInt = the callee's function index. args = [params...].
 	// Result type is the callee's result (TypeTuple if >1 result).
 	OpCallDirect
 	// OpCallIndirect: args = [index of the element, params...]. AuxInt = the

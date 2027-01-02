@@ -113,20 +113,6 @@ func containsFunc(e ast.Expr) bool {
 	return found
 }
 
-// recordLines adds the source lines of the functions decls declares, which
-// the current function became, to t.lines.
-func (t *translator) recordLines(decls []ast.Decl) {
-	if t.lineTable == nil {
-		return
-	}
-	for _, d := range decls {
-		if fd, ok := d.(*ast.FuncDecl); ok && fd.Body != nil {
-			t.recordFuncLines(fd)
-		}
-	}
-	clear(t.stmtOffsets)
-}
-
 // recordFuncLines adds a source line for each of the PositionedStmts of fd,
 // the zero value for one without. A statement that is for no instruction has
 // the line of the last one before it that has always run when it does: none in

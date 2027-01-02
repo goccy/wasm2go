@@ -95,8 +95,6 @@ function that the assembly calls. These still get the compiler's output:
 - functions that call each other in a cycle of tail calls, and those that
   such a cycle may reach through a table;
 - functions that wait for another thread in a loop;
-- with `-outline`, the loops that get a function of their own, and the
-  functions they come from;
 - all functions with `-step-budget`, and those of a module with a 64-bit
   memory with `-memory64-instance-limit`.
 

@@ -73,11 +73,11 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 		t.currentChunk = chunkIdx
 		var bodies []ast.Decl
 		for _, fIdx := range chunk.FuncIdxs {
-			decls, err := t.emitOneDefinedFunction(fIdx)
+			fd, err := t.emitOneDefinedFunction(fIdx)
 			if err != nil {
 				return Result{}, err
 			}
-			bodies = append(bodies, decls...)
+			bodies = append(bodies, fd)
 		}
 		chunkBodies[chunkIdx] = bodies
 	}
@@ -377,7 +377,7 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 	if err := t.appendLinearMemoryFiles(files); err != nil {
 		return Result{}, err
 	}
-	res := Result{Files: files, Sidecars: sidecars, FusedSimd: t.FusedTrees(), Outlined: t.outlinedByChunk, OutlinedSigs: t.outlinedSigs, GoBodies: t.goBodies, VectorAsm: t.vectorAsm, Lines: t.lines}
+	res := Result{Files: files, Sidecars: sidecars, FusedSimd: t.FusedTrees(), GoBodies: t.goBodies, VectorAsm: t.vectorAsm, Lines: t.lines}
 	if err := t.warnUnverifiedF16Tables(); err != nil {
 		return Result{}, err
 	}

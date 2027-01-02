@@ -37,7 +37,7 @@ func macroBundleTree(t *testing.T, fixture, importPath string, chunkBytes int) m
 	for name, data := range res.Files {
 		tree[name] = data
 	}
-	files, _, err := Build(mod, buf.Bytes(), tree, importPath, res.FusedSimd, nil, nil, Config{})
+	files, _, err := Build(mod, buf.Bytes(), tree, importPath, res.FusedSimd, Config{})
 	if err != nil {
 		t.Fatal(err)
 	}

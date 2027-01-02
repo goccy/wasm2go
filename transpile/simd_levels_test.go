@@ -53,8 +53,8 @@ func TestGcasmSimdDotOfLocals(t *testing.T) {
 	t.Parallel()
 	bin := testfixture.Wasm(t, "cg_simd_dot8_locals.wasm")
 	for name, opts := range map[string]transpile.Options{
-		"default":      {},
-		"unroll+steps": {SIMDUnroll: 4, StepBudget: true},
+		"default": {},
+		"steps":   {StepBudget: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			requireSameAsPure(t, bin, opts, `package main

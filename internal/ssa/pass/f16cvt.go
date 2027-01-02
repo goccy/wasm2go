@@ -123,6 +123,10 @@ func matchF16IdiomBits(phi, signChain *ssa.Value) (fvOut, wOut *ssa.Value, ok bo
 	return fv, w, true
 }
 
+func isConst32(v *ssa.Value, want int64) bool {
+	return v != nil && v.Op == ssa.OpConst32 && v.AuxInt == want
+}
+
 func isConstF32(v *ssa.Value, bits int64) bool {
 	return v.Op == ssa.OpConstF32 && v.AuxInt == bits
 }
