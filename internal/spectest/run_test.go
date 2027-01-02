@@ -208,6 +208,7 @@ func instantiateSource(pkg string, m *wasm.Module) string {
 	var fields, methods, links, exports strings.Builder
 	args, constructor := "host", "New"
 	var globals []string // pointers to the imported globals
+	var tags []string    // the imported tags
 	for i, imp := range m.Imports {
 		from := fmt.Sprintf("link(%q, %q)", imp.Module, imp.Name)
 		var typ, result, value string
@@ -229,6 +230,13 @@ func instantiateSource(pkg string, m *wasm.Module) string {
 			}
 			fmt.Fprintf(&methods, "func (h imports) I%d(_ *Module, %s { %s }\n", i, signature[1:], call)
 			typ = "func" + signature
+		case wasm.ImportTag:
+			var operands []string
+			for _, p := range m.Types[imp.Tag.TypeIdx].Params {
+				operands = append(operands, goType(p))
+			}
+			typ = fmt.Sprintf("*func(%s)", strings.Join(operands, ", "))
+			tags = append(tags, fmt.Sprintf("host.i%d", i))
 		case wasm.ImportGlobal:
 			typ = "*" + goType(imp.Global.Type)
 			result, value = typ, fmt.Sprintf("h.i%d", i)
@@ -253,12 +261,16 @@ func instantiateSource(pkg string, m *wasm.Module) string {
 			fmt.Fprintf(&methods, "func (h imports) I%d(*Module) %s { return %s }\n", i, result, value)
 		}
 	}
+	linkTags := ""
+	if len(tags) > 0 {
+		linkTags = fmt.Sprintf("\tm.LinkTags(%s)\n", strings.Join(tags, ", "))
+	}
 	for i, e := range m.Exports {
 		var value string
 		switch e.Kind {
 		case wasm.ExportFunc:
 			value = fmt.Sprintf("m.E%d", i)
-		case wasm.ExportTable:
+		case wasm.ExportTable, wasm.ExportTag:
 			value = fmt.Sprintf("m.E%d()", i)
 		case wasm.ExportMemory:
 			value = "m.LinkedMemory()"
@@ -299,10 +311,10 @@ func Instantiate(link func(module, name string) any) map[string]func() any {
 	}
 	m, _ := constructor.Call(in)[0].Interface().(*Module)
 	_ = m
-	return map[string]func() any{
+%s	return map[string]func() any{
 %s	}
 }
-`, pkg, &fields, &methods, &links, args, constructor, &exports)
+`, pkg, &fields, &methods, &links, args, constructor, linkTags, &exports)
 }
 
 // knownFailures are the commands that do not have the expected outcome. None is
@@ -333,10 +345,8 @@ var knownFailures = outcomes{
 		lines:  map[string][]int{"core/linking": {440}},
 	},
 	{
-		reason: "an exception of another instance is not caught",
-		lines: map[string][]int{
-			"core/try_table": {411, 412, 455}, "legacy/no_standard_eh": {89, 105}, "legacy/try_catch": {214, 245},
-		},
+		reason: "a module that shares no tag does not catch an exception of another instance with its catch_all",
+		lines:  map[string][]int{"core/try_table": {455}, "legacy/try_catch": {245}},
 	},
 	{
 		reason: "a module that would have changed another one's memory or table has more than one memory (see knownModules)",

@@ -156,8 +156,8 @@ type Options struct {
 	// A non-nil list also limits the per-export wrappers to the named
 	// exports and the fork child export; bulk-dispatch exports are not
 	// affected. An exported global the list names gets an accessor that
-	// returns its value, and a table or an unshared memory one that returns
-	// what an instance that imports it takes.
+	// returns its value, and a table, a tag or an unshared memory one that
+	// returns what an instance that imports it takes.
 	EntryExports []string
 	// Memory64InstanceLimit gives every instance of a memory64 module a
 	// limit of its own, its maxMem: the generated code compares memory64
@@ -497,7 +497,7 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 			}
 			abs[idx] = out
 		}
-		ts, err := lower.ComputeThrowSet(m, abs)
+		ts, err := lower.ComputeThrowSet(m, abs, t.others())
 		if err != nil {
 			return Result{}, fmt.Errorf("throw analysis: %w", err)
 		}
@@ -680,7 +680,11 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	for _, aux := range []map[string][]byte{shared, platform, steps, linked} {
+	tags, err := t.linkedTagsRuntime(opts.Package)
+	if err != nil {
+		return Result{}, err
+	}
+	for _, aux := range []map[string][]byte{shared, platform, steps, linked, tags} {
 		for name, content := range aux {
 			if t.auxFiles == nil {
 				t.auxFiles = map[string][]byte{}
@@ -1829,6 +1833,11 @@ func (t *translator) emitImportInterfaces() []ast.Decl {
 	// wasip1_posix_extension's join wasi_snapshot_preview1's interface (see
 	// servingModule), for one.
 	methods := map[string][]*ast.Field{}
+	var taking []ast.Decl // the types and methods of emitTakingHost
+	taken := t.takenModules()
+	for _, mod := range taken {
+		taking = append(taking, t.emitTakingHost(mod))
+	}
 	seen := map[importKey]bool{}
 	for _, imp := range t.hostImports() {
 		key := t.importKey(imp)
@@ -1851,6 +1860,9 @@ func (t *translator) emitImportInterfaces() []ast.Decl {
 			Names: []*ast.Ident{newID(t.importMethodName(imp))},
 			Type:  sig,
 		})
+		if slices.Contains(taken, key.module) {
+			taking = append(taking, t.emitTakingMethod(imp, sig))
+		}
 	}
 	var decls []ast.Decl
 	for _, mod := range t.importedModules {
@@ -1862,7 +1874,7 @@ func (t *translator) emitImportInterfaces() []ast.Decl {
 			}},
 		})
 	}
-	return decls
+	return append(decls, taking...)
 }
 
 // funcSignature returns a *ast.FuncType for the given wasm signature. If
@@ -2103,6 +2115,19 @@ func (t *translator) emitModuleStruct() ast.Decl {
 			Type:  &ast.ArrayType{Elt: newID("byte")},
 		})
 	}
+	// excTags are the tags that excTag counts, and excOthers is whether the
+	// instance takes the exceptions of functions of others in tables (see
+	// linked_tags.go). No asm has their offsets, and they change that of no
+	// other field.
+	if t.mod.SharesTags() {
+		fields = append(fields, &ast.Field{
+			Names: []*ast.Ident{newID(t.fieldName("excTags"))},
+			Type:  &ast.ArrayType{Elt: t.helperRef("knownTag")},
+		})
+	}
+	if t.takesFromTables() {
+		fields = append(fields, &ast.Field{Names: []*ast.Ident{newID(t.fieldName("excOthers"))}, Type: newID("bool")})
+	}
 
 	// The step budget (see steps.go.txt): the count of the running code
 	// and the slice it was given are value fields, so that a wasi-threads
@@ -2280,6 +2305,13 @@ func (t *translator) emitForkModule() ast.Decl {
 	if stmts := t.copyTables("c", "m"); len(stmts) > 0 {
 		body = append(body, stmts...)
 		tables = "its tables and element segments, "
+	}
+	if t.mod.SharesTags() {
+		body = append(body, carry("excTags"))
+		tables += "its tags, "
+	}
+	if t.takesFromTables() {
+		body = append(body, carry("excOthers"))
 	}
 	body = append(body, &ast.ReturnStmt{Results: []ast.Expr{newID("c")}})
 	return &ast.FuncDecl{
@@ -2492,11 +2524,20 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 			Value: &ast.UnaryExpr{Op: token.AND, X: &ast.CompositeLit{Type: t.stepBudgetType()}},
 		})
 	}
+	if t.mod.SharesTags() {
+		composite.Elts = append(composite.Elts, &ast.KeyValueExpr{
+			Key:   newID(t.fieldName("excTags")),
+			Value: &ast.CallExpr{Fun: t.helperRef("newTags")},
+		})
+	}
 	body.List = append(body.List, &ast.AssignStmt{
 		Tok: token.DEFINE,
 		Lhs: []ast.Expr{newID("m")},
 		Rhs: []ast.Expr{&ast.UnaryExpr{Op: token.AND, X: composite}},
 	})
+	if t.mod.NumImportedTags == 0 { // else LinkTags does it
+		body.List = append(body.List, t.takeFromOthers()...)
+	}
 	// The start section runs guest code here.
 	body.List = append(body.List, t.propagatingEntryStmts()...)
 	body.List = append(body.List, t.initImportedGlobals()...)
@@ -4002,15 +4043,20 @@ func (t *translator) buildSafeInvokeBody(callExpr ast.Expr, trap []ast.Stmt) []a
 // with a call of the guest's function funcIdx, whose results it returns.
 func (t *translator) hostCall(funcIdx uint32, args []ast.Expr) []ast.Stmt {
 	call, ft := t.callFunc(funcIdx, args), t.mod.FuncTypeOf(funcIdx)
+	trap, leave := t.trapUncaught(funcIdx), t.leave
 	if funcIdx < t.mod.NumImportedFuncs && len(ft.Results) > 0 { // a funcref is one of others already
-		return []ast.Stmt{&ast.ReturnStmt{Results: []ast.Expr{call}}}
+		if trap == nil {
+			return []ast.Stmt{&ast.ReturnStmt{Results: []ast.Expr{call}}}
+		}
+		leave = func(e ast.Expr, _ wasm.ValType) ast.Expr { return e }
 	}
-	return returnCall(call, ft, t.trapUncaught(funcIdx), t.leave)
+	return returnCall(call, ft, trap, leave)
 }
 
 // trapUncaught returns the statement that follows a call of the function
 // funcIdx by the host, where an exception that leaves the function traps
-// (trapPending). Nil for a function that no exception leaves.
+// (trapPending). Nil for a function that no exception leaves. What an imported
+// one throws is a pending exception here too if the instance takes it.
 func (t *translator) trapUncaught(funcIdx uint32) []ast.Stmt {
 	if t.excSlots == 0 || !t.throwSet.MayThrow(funcIdx) {
 		return nil
@@ -4024,12 +4070,18 @@ func (t *translator) trapUncaught(funcIdx uint32) []ast.Stmt {
 //		m.excPending = 0
 //		panic("wasm: uncaught exception")
 //	}
+//
+// The panic has the exception if the module shares a tag with others.
 func (t *translator) trapPending() ast.Stmt {
+	var trap ast.Expr = stringLit("wasm: uncaught exception")
+	if t.mod.SharesTags() {
+		trap = &ast.CallExpr{Fun: t.helperRef("pendingException"), Args: []ast.Expr{newID("m")}}
+	}
 	return &ast.IfStmt{
 		Cond: &ast.BinaryExpr{X: t.fieldRef("excPending"), Op: token.NEQ, Y: intLit(0)},
 		Body: &ast.BlockStmt{List: []ast.Stmt{
 			&ast.AssignStmt{Tok: token.ASSIGN, Lhs: []ast.Expr{t.fieldRef("excPending")}, Rhs: []ast.Expr{intLit(0)}},
-			&ast.ExprStmt{X: &ast.CallExpr{Fun: newID("panic"), Args: []ast.Expr{stringLit("wasm: uncaught exception")}}},
+			&ast.ExprStmt{X: &ast.CallExpr{Fun: newID("panic"), Args: []ast.Expr{trap}}},
 		}},
 	}
 }
@@ -4185,7 +4237,7 @@ func (t *translator) emitExportWrappers() ([]exportFunc, []ast.Decl, error) {
 		}
 	}
 	for _, exp := range t.mod.Exports {
-		if (exp.Kind == wasm.ExportGlobal || exp.Kind == wasm.ExportTable) && entryExports[exp.Name] {
+		if (exp.Kind == wasm.ExportGlobal || exp.Kind == wasm.ExportTable || exp.Kind == wasm.ExportTag) && entryExports[exp.Name] {
 			decl, err := t.emitExportAccessor(exp)
 			if err != nil {
 				return nil, nil, err
@@ -4391,43 +4443,47 @@ func (t *translator) emitExportWrappers() ([]exportFunc, []ast.Decl, error) {
 		})
 	}
 
-	return exports, out, nil
+	return exports, append(out, t.emitLinkTags()...), nil
 }
 
-// emitExportAccessor builds the accessor of an exported global or table that
-// the entry-export list names: a function that nameExports names like an
-// export wrapper and that returns the global's current value, or the table
-// itself (see tableType). A linker exports a data symbol as a global holding
-// its address, which is how an embedder finds the words it shares with the
-// module. Without an entry-export list there are no accessors.
+// emitExportAccessor builds the accessor of an exported global, table or tag
+// that the entry-export list names: a function that nameExports names like an
+// export wrapper and that returns the global's current value, or the table or
+// the tag itself (see tableType and tagType). A linker exports a data symbol as
+// a global holding its address, which is how an embedder finds the words it
+// shares with the module. Without an entry-export list there are no accessors.
 func (t *translator) emitExportAccessor(exp wasm.Export) (*ast.FuncDecl, error) {
 	var typ, val ast.Expr
 	switch {
 	case exp.Kind == wasm.ExportTable:
 		typ, val = tableType(t.mod.TableSpace()[exp.Index]), t.fieldRef(tableField(exp.Index))
+	case exp.Kind == wasm.ExportTag:
+		typ = t.tagType(t.mod.TagSpace()[exp.Index])
+		val = &ast.TypeAssertExpr{X: t.tagRef(exp.Index), Type: typ}
 	case exp.Index < t.mod.NumImportedGlobals:
 		return nil, fmt.Errorf("wasm2go: entry export %q is an imported global, which is not supported", exp.Name)
 	default:
 		global := t.mod.Globals[exp.Index-t.mod.NumImportedGlobals].Type.Type
 		typ, val = goTypeOf(global), t.leave(t.fieldRef(fmt.Sprintf("g%d", exp.Index)), global)
 	}
-	params := &ast.FieldList{}
-	var recv *ast.FieldList
-	receiver := &ast.Field{Names: []*ast.Ident{newID("m")}, Type: t.moduleType()}
-	if t.multiPackage {
-		params.List = append(params.List, receiver)
-	} else {
-		recv = &ast.FieldList{List: []*ast.Field{receiver}}
+	return t.moduleFunc("_", nil, []*ast.Field{{Type: typ}}, &ast.ReturnStmt{Results: []ast.Expr{val}}), nil
+}
+
+// moduleFunc returns a method of the Module, or in the output of several
+// packages a function that has it as its first parameter, m in both.
+func (t *translator) moduleFunc(name string, params, results []*ast.Field, body ...ast.Stmt) *ast.FuncDecl {
+	fn := &ast.FuncDecl{
+		Name: newID(name),
+		Type: &ast.FuncType{Params: &ast.FieldList{List: params}, Results: &ast.FieldList{List: results}},
+		Body: &ast.BlockStmt{List: body},
 	}
-	return &ast.FuncDecl{
-		Recv: recv,
-		Name: newID("_"),
-		Type: &ast.FuncType{
-			Params:  params,
-			Results: &ast.FieldList{List: []*ast.Field{{Type: typ}}},
-		},
-		Body: &ast.BlockStmt{List: []ast.Stmt{&ast.ReturnStmt{Results: []ast.Expr{val}}}},
-	}, nil
+	receiver := []*ast.Field{{Names: []*ast.Ident{newID("m")}, Type: t.moduleType()}}
+	if t.multiPackage {
+		fn.Type.Params.List = append(receiver, params...)
+	} else {
+		fn.Recv = &ast.FieldList{List: receiver}
+	}
+	return fn
 }
 
 // memoryGrowHelper names the helper memory.grow lowers to for the module's
