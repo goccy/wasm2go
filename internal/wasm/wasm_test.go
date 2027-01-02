@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io"
 	"math"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -808,6 +809,31 @@ func TestParseCustomSection(t *testing.T) {
 	// Should parse without error; no types/funcs/exports.
 	if len(m.Types) != 0 {
 		t.Errorf("expected no types, got %d", len(m.Types))
+	}
+}
+
+// The section "dylink.0" gives the sizes, and a malformed one nothing: a module
+// stays valid whatever its custom sections have.
+func TestParseDylink(t *testing.T) {
+	sizes := &wasm.Dylink{MemorySize: 300, MemoryAlign: 8, TableSize: 2, TableAlign: 1}
+	for _, tc := range []struct {
+		contents []byte
+		want     *wasm.Dylink
+	}{
+		{[]byte{1, 5, 0xac, 2, 3, 2, 0}, sizes},
+		{[]byte{2, 3, 1, 1, 'x', 1, 5, 0xac, 2, 3, 2, 0, 9, 0}, sizes},
+		{[]byte{1, 4, 0, 31, 0, 31}, &wasm.Dylink{MemoryAlign: 1 << 31, TableAlign: 1 << 31}},
+		{[]byte{}, nil},
+		{[]byte{2, 3, 1, 1, 'x'}, nil},         // no sizes
+		{[]byte{1, 5, 0xac, 2, 3}, nil},        // the section ends too soon
+		{[]byte{1, 4, 0xac, 2, 3, 2, 0}, nil},  // the part does
+		{[]byte{1, 5, 0xac, 2, 32, 2, 0}, nil}, // no such alignment
+		{[]byte{1, 5, 0xac, 2, 3, 2, 32}, nil}, // nor one of the table
+	} {
+		m := mustParseBytes(t, buildModule(encodeSection(0, append([]byte("\x08dylink.0"), tc.contents...))))
+		if !reflect.DeepEqual(m.Dylink, tc.want) {
+			t.Errorf("% x: got %+v, want %+v", tc.contents, m.Dylink, tc.want)
+		}
 	}
 }
 

@@ -148,10 +148,13 @@ func readHeader(r io.Reader) error {
 func parseSection(m *Module, id byte, r *bytes.Reader, raw []byte) error {
 	switch id {
 	case 0:
-		// Custom sections other than those of DWARF are ignored, but have a name.
+		// Custom sections other than these are ignored, but have a name.
 		name, err := readName(r)
 		if m.DWARF != nil && strings.HasPrefix(name, ".debug_") && m.DWARF[name] == nil {
 			m.DWARF[name] = raw[len(raw)-r.Len():]
+		}
+		if name == "dylink.0" {
+			m.Dylink = readDylink(r)
 		}
 		return err
 	case 1:
@@ -189,6 +192,38 @@ func parseSection(m *Module, id byte, r *bytes.Reader, raw []byte) error {
 		return parseTagSection(m, r)
 	default:
 		return fmt.Errorf("unknown section id %d", id)
+	}
+}
+
+// readDylink reads the contents of the section "dylink.0", a list of parts of
+// which the first kind has the sizes:
+// https://github.com/WebAssembly/tool-conventions/blob/main/DynamicLinking.md.
+// It returns nil if they are missing or malformed: the contents of a custom
+// section cannot make a module invalid.
+func readDylink(r byteReader) *Dylink {
+	for {
+		kind, err := r.ReadByte()
+		if err != nil {
+			return nil
+		}
+		part, err := readByteVec(r)
+		if err != nil {
+			return nil
+		}
+		if kind != 1 {
+			continue
+		}
+		var sizes [4]uint32
+		pr := bytes.NewReader(part)
+		for i := range sizes {
+			if sizes[i], err = readU32(pr); err != nil {
+				return nil
+			}
+		}
+		if sizes[1] > 31 || sizes[3] > 31 { // exponents of 2
+			return nil
+		}
+		return &Dylink{sizes[0], 1 << sizes[1], sizes[2], 1 << sizes[3]}
 	}
 }
 

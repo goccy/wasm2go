@@ -32,7 +32,7 @@ func requireOfLinkedModules(t *testing.T, pkg, other []byte, src, want string, o
 	// The exports are methods in the single-package output.
 	single := strings.NewReplacer(
 		"\tpkgbase \"m64test/pkg/base\"\n", "", "pkgbase.", "pkg.", "pkg.New", "pkg.New", "pkg.Inv_", "pkg.Inv_", "pkg.", "(*pkg.Module).",
-		"\totherbase \"m64test/other/base\"\n", "", "otherbase.", "other.", "other.New", "other.New", "other.", "(*other.Module).",
+		"\totherbase \"m64test/other/base\"\n", "", "otherbase.", "other.", "other.New", "other.New", "other.Dylink", "other.Dylink", "other.", "(*other.Module).",
 	).Replace(src)
 	for _, l := range layouts {
 		for _, pure := range []bool{true, false} {
