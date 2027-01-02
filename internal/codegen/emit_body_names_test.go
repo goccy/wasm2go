@@ -31,9 +31,48 @@ func TestNameLocalsOfBodyPackage(t *testing.T) {
 				func Fn1(m *base.Module, l0 int32) int64 {
 					a := m.M
 					b := i(*B(p.Add(a, u(l0)+4)))
-					*D(p.Add(a, k[2])) = d(b)
+					*D(p.Add(a, k[2])) = Z(d(b))
 					var c *i
 					return j(b) + j(uint(l0)) + base.F(c)
+				}`,
+		},
+		{
+			name: "the byte order of the memory",
+			in: `
+				func Fn3(m *base.Module, l0 int32, l1 int64, l2 float32) {
+					v1 := *(*int32)(unsafe.Add(m.M, 4))
+					v2 := int64(*(*uint32)(unsafe.Add(m.M, uint32(*(*int32)(unsafe.Add(m.M, 8))))))
+					v3 := *(*int64)(unsafe.Add(m.M, 4))
+					v4 := int32(*(*uint16)(unsafe.Add(m.M, 4))) + int32(*(*int16)(unsafe.Add(m.M, 4)))
+					v5 := *(*float32)(unsafe.Add(m.M, 4))
+					v6 := *(*float64)(unsafe.Add(m.M, 4))
+					*(*int32)(unsafe.Add(m.M, uint32(*(*int32)(unsafe.Add(m.M, 8))))) = *(*int32)(unsafe.Add(m.M, 4))
+					*(*int32)(unsafe.Add(m.M, 4)) = 0
+					*(*int64)(unsafe.Add(m.M, 4)) = -1
+					*(*uint8)(unsafe.Add(m.M, 4)) = uint8(l0)
+					*(*uint16)(unsafe.Add(m.M, 4)) = uint16(l0)
+					*(*uint32)(unsafe.Add(m.M, 4)) = uint32(l1)
+					*(*float32)(unsafe.Add(m.M, 4)) = l2
+					atomic.StoreUint32((*uint32)(unsafe.Add(m.M, 4)), uint32(v1))
+					base.G(v1, v2, v3, v4, v5, v6)
+				}`,
+			want: `
+				func Fn3(m *base.Module, l0 int32, l1 int64, l2 float32) {
+					a := *L(p.Add(m.M, 4))
+					c := j(*K(p.Add(m.M, u(*L(p.Add(m.M, 8))))))
+					d := *N(p.Add(m.M, 4))
+					e := i(*G(p.Add(m.M, 4))) + i(*E(p.Add(m.M, 4)))
+					f := *P(p.Add(m.M, 4))
+					g := *R(p.Add(m.M, 4))
+					*I(p.Add(m.M, u(*L(p.Add(m.M, 8))))) = M(*L(p.Add(m.M, 4)))
+					*I(p.Add(m.M, 4)) = 0
+					*J(p.Add(m.M, 4)) = Y(-1)
+					*B(p.Add(m.M, 4)) = b(l0)
+					*H(p.Add(m.M, 4)) = W(l0)
+					*U(p.Add(m.M, 4)) = X(l1)
+					*F(p.Add(m.M, 4)) = Q(l2)
+					atomic.StoreUint32(U(p.Add(m.M, 4)), u(a))
+					base.G(a, c, d, e, f, g)
 				}`,
 		},
 		{
@@ -62,15 +101,18 @@ func TestNameLocalsOfBodyPackage(t *testing.T) {
 // those that save more than their declaration takes, so that the output never
 // grows, and nothing outside of the bodies.
 func TestNameInBodies(t *testing.T) {
-	const body = "\t*(*int32)(unsafe.Add(a, uint32(l0))) = int32(*(*uint8)(unsafe.Add(a, 1)))\n"
+	const (
+		body  = "\t*(*int32)(unsafe.Add(a, uint32(l0))) = int32(*(*uint8)(unsafe.Add(a, 1)))\n"
+		plain = "\t*(*int32)(unsafe.Add(a, uint32(l0))) = _M(int32(*(*uint8)(unsafe.Add(a, 1))))\n"
+	)
 	for _, tc := range []struct {
 		accesses int
 		line     string
 		declared []string
 	}{
-		{3, body, nil},
-		{4, "\t*_I(unsafe.Add(a, uint32(l0))) = int32(*_B(unsafe.Add(a, 1)))\n", []string{"_I = *int32", "_B = *uint8"}},
-		{8, "\t*_I(_p.Add(a, _u(l0))) = _i(*_B(_p.Add(a, 1)))\n", []string{"_I = *int32", "_i = int32", "_u = uint32", "_B = *uint8"}},
+		{3, plain, nil},
+		{4, "\t*_I(unsafe.Add(a, uint32(l0))) = _M(int32(*_B(unsafe.Add(a, 1))))\n", []string{"_I = *int32", "_B = *uint8"}},
+		{8, "\t*_I(_p.Add(a, _u(l0))) = _M(_i(*_B(_p.Add(a, 1))))\n", []string{"_I = *int32", "_i = int32", "_u = uint32", "_B = *uint8"}},
 	} {
 		source := func(line string) string {
 			return "package p\n\nfunc fn0(m *Module, l0 int32) {\n\ta := m.M\n" + strings.Repeat(line, tc.accesses) + "}\n"
@@ -103,8 +145,8 @@ func TestNameInBodies(t *testing.T) {
 		if types.String() != want {
 			t.Errorf("%d accesses: declared:\n%s\nwant:\n%s", tc.accesses, types.String(), want)
 		}
-		if n := got.Len() + types.Len(); n > len(source(body)) {
-			t.Errorf("%d accesses: the output grows from %d to %d bytes", tc.accesses, len(source(body)), n)
+		if n := got.Len() + types.Len(); n > len(source(plain)) {
+			t.Errorf("%d accesses: the output grows from %d to %d bytes", tc.accesses, len(source(plain)), n)
 		}
 	}
 }

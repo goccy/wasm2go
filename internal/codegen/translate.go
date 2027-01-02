@@ -684,6 +684,9 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	}
 	maps.Copy(res.Files, simd)
 	maps.Copy(res.Files, memory)
+	if err := appendByteOrderFiles(res.Files, "", opts.Package, "_", bodyDecls); err != nil {
+		return Result{}, err
+	}
 	res.FusedSimd = t.FusedTrees()
 	res.GoBodies = t.goBodies
 	res.VectorAsm = t.vectorAsm
