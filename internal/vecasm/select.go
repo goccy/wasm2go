@@ -410,7 +410,7 @@ func frameOf(sig ssa.FuncSig) (f frame) {
 	f.size = 8
 	place := func(t ssa.Type) int {
 		n := 8
-		switch t {
+		switch kindOf(t) {
 		case ssa.TypeI32, ssa.TypeF32:
 			n = 4
 		}
