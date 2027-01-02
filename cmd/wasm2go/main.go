@@ -43,7 +43,6 @@ func main() {
 	entryExports := flag.String("entry-exports", "", "comma-separated list of export names that are DCE roots; the literal value \"NONE\" means no export is a root; the fork child export __wasip1_posix_extension_fork_child is always a root")
 	promotionReport := flag.String("promotion-report", "", "write the SSA memory-promotion report (JSON: per-function frame/rodata/slab classification) to this path, and a summary to stderr")
 	memory64InstanceLimit := flag.Bool("memory64-instance-limit", false, "give each instance of a memory64 module a limit of its own (NewWithWASIReserve's reserveBytes, or the length of the memory handed in), with which its accesses are compared, and reserve only that much address space plus the guard")
-	memory64Max := flag.Uint64("memory64-max", 0, "the most bytes a memory64 linear memory that declares no maximum, or one above 2^47 bytes, may grow to (0: 4 GiB); its accesses are compared with this limit")
 	pureOnly := flag.Bool("pure", false, "emit the pure-Go backend only (no asm bundle, no arch build tags); the ABIInternal reference for benchmarking")
 	dwarfLines := flag.Bool("dwarf-lines", false, "place the generated code on the lines of the source the wasm was compiled from, which its DWARF has (implies -pure)")
 	outlineMin := flag.Int("outline", 0, "outline large loops into their own functions; the value is the minimum loop body size in SSA values (0 disables)")
@@ -104,7 +103,6 @@ func main() {
 		BulkExportPrefix:      *bulkExportPrefix,
 		KeepDeadFuncs:         *keepDeadFuncs,
 		EntryExports:          parseEntryExports(*entryExports),
-		Memory64Max:           *memory64Max,
 		Memory64InstanceLimit: *memory64InstanceLimit,
 		PromotionReportPath:   *promotionReport,
 		PureOnly:              *pureOnly,

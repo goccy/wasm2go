@@ -67,12 +67,12 @@ func main() {
 }
 `
 	for name, module := range map[string]string{
-		"active":  `(memory i64 65540) (data (i64.const 0x100000004) "hello") (data (i64.const 8) "low")`,
-		"passive": `(memory i64 65540) (data $d "hello") (data (i64.const 8) "low") (func $s (memory.init $d (i64.const 0x100000004) (i32.const 0) (i32.const 5))) (start $s)`,
+		"active":  `(memory i64 65540 65540) (data (i64.const 0x100000004) "hello") (data (i64.const 8) "low")`,
+		"passive": `(memory i64 65540 65540) (data $d "hello") (data (i64.const 8) "low") (func $s (memory.init $d (i64.const 0x100000004) (i32.const 0) (i32.const 5))) (start $s)`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			dir := buildMem64Bin(t, testfixture.WasmOf(t, "(module "+module+")"), src, transpile.Options{PureOnly: true, Memory64Max: 8 << 30})
+			dir := buildMem64Bin(t, testfixture.WasmOf(t, "(module "+module+")"), src, transpile.Options{PureOnly: true})
 			got := runMem64(t, dir)
 			if got == "unsupported" {
 				t.Skip("no shared images on this platform")

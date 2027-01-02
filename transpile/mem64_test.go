@@ -207,12 +207,10 @@ func TestMem64BeyondFourGiB(t *testing.T) {
 	// 2 initial pages; +65536 pages lands at 4 GiB + 128 KiB, so the
 	// address 1<<32 is in bounds — one byte past everything wasm32
 	// can ever express.
-	// The module declares no maximum: Memory64Max raises its limit past
-	// the 4 GiB default.
-	dir := buildMem64With(t, "cg_mem64big.wasm", `	m := pkg.New()
+	dir := buildMem64(t, "cg_mem64big.wasm", `	m := pkg.New()
 	fmt.Println(m.Grow(65536))
 	fmt.Println(m.Rw(1<<32, 424242))
-`, transpile.Options{Memory64Max: 8 << 30})
+`)
 	got := runMem64(t, dir)
 	lines := strings.Split(got, "\n")
 	if len(lines) != 2 {

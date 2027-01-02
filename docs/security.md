@@ -25,8 +25,9 @@ code instead, in three layers.
   the start of a reservation of its limit plus a 4 GiB + 64 KiB guard.
 - **wasm32**: the limit is 4 GiB. A base plus a u32 address plus a u32
   offset cannot leave the reservation, so accesses carry **no check**.
-- **memory64**: the limit is the declared maximum (up to 2^47 bytes), else
-  `-memory64-max`, else 4 GiB. Each access compares its address with that constant; the
+- **memory64**: the limit is the maximum the memory declares, or 4 GiB if it
+  declares none of at most 2^47 bytes; a module that needs more must declare
+  it (wasm-ld: `--max-memory`). Each access compares its address with that constant; the
   guard covers its offset and width. Redundant compares are removed,
   and a strided loop is compared once on entry. Measured cost on a
   memory-heavy memory64 workload (Perl): 1.3%.
