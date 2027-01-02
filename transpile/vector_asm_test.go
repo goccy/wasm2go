@@ -901,6 +901,16 @@ var controlWat = `(module
     (v128.store (i32.const 64) (call $callMixed (i32.const 1) (local.get $v) (local.get $f) (i64.const 78) (local.get $y) (local.get $x)))
     (i64.add (i64.load (i32.const 64)) (i64.load (i32.const 72))))
 
+  ;; Calls that need a larger stack now and then, which loses the registers.
+  (func $deep (export "deep") (param $n i32) (param $a i64) (param $b f32) (param $c f64) (param $v v128) (result i64)
+    (v128.store (i32.const 64) (i32x4.add (local.get $v) (i32x4.splat (local.get $n))))
+    (i64.add
+      (i64.mul (local.get $a) (i64.extend_i32_u (local.get $n)))
+      (if (result i64) (local.get $n)
+        (then (call $deep (i32.sub (local.get $n) (i32.const 1)) (i64.add (local.get $a) (i64.load (i32.const 72)))
+          (f32.add (local.get $b) (f32.const 1)) (f64.sub (local.get $c) (f64.const 0.5)) (v128.load (i32.const 64))))
+        (else (i64.add (i64.trunc_sat_f32_s (local.get $b)) (i64.trunc_sat_f64_s (local.get $c)))))))
+
   (func (export "globals") (param $x i32) (result i64)
     (global.set $i32 (i32.add (global.get $i32) (local.get $x)))
     (global.set $i64 (i64.add (global.get $i64) (i64.extend_i32_s (global.get $i32))))
@@ -1066,7 +1076,7 @@ func TestVectorAsmVet(t *testing.T) {
 			asmflags  string
 		}{
 			// As for a plugin, in which an access to what is global changes R15.
-			{"control", strings.TrimSuffix(controlWat, ")") + farVectors() + ")", 22, "-dynlink"},
+			{"control", strings.TrimSuffix(controlWat, ")") + farVectors() + ")", 23, "-dynlink"},
 			{"operations", operations, len(operationNames), ""},
 			{"scalars", scalars, len(scalarNames), ""},
 		} {
@@ -1377,6 +1387,7 @@ func main() {
 		v := $CALL{Mixed}(x, [2]uint64{1, 2}, 1.5, 3, 4.5, 6)
 		fmt.Println("calls", v, $CALL{Calls}(x-2, float64(x)+0.75), $CALL{Globals}(x), h.shared)
 	}
+	fmt.Println("deep", $CALL{Deep}(10000, 7, 1.5, 2.5, [2]uint64{3, 4}))
 	fmt.Println("bulk", $CALL{Bulk}(200, 190, 33), $CALL{Bulk}(190, 200, 33))
 	for x := range int32(5) {
 		for y := range int64(3) {
@@ -1406,10 +1417,10 @@ func printTrap() {
 }
 `)
 	// $several, difference, loops, $callMixed, $callNothing, $mixed, $nothing, calls,
-	// globals, bulk, conditions, trap, empty, sameTarget, choices, table, cases,
-	// wideTable and manyLocals, and $callSeveral, in which the body of $several
-	// replaces the call.
-	requireVectorAsm(t, 20, single, multi)
+	// $deep, globals, bulk, conditions, trap, empty, sameTarget, choices, table,
+	// cases, wideTable and manyLocals, and $callSeveral, in which the body of
+	// $several replaces the call.
+	requireVectorAsm(t, 21, single, multi)
 }
 
 // TestVectorAsmFarVectors runs functions whose vectors are far from what their
