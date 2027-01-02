@@ -11,6 +11,7 @@ import (
 // that use what such a body imports: unsafe for memory, math for a constant,
 // sync/atomic, and base; and an offset from the constant table.
 func TestKeptBodiesAccessMemory(t *testing.T) {
+	t.Parallel()
 	bin := testfixture.WasmOf(t, `(module
   (memory (export "memory") 1 1 shared)
   (data (i32.const 16) "\01\00\00\00\02\00\00\00\00\00\00\00\00\00\11\40")

@@ -128,6 +128,7 @@ trap trap trap ok trap
 // A thread has tables of its own, copies of those of the thread that starts
 // it, also of those that the host can have.
 func TestTablesOfAThread(t *testing.T) {
+	t.Parallel()
 	const wat = `(module
   (import "wasi" "thread-spawn" (func $spawn (param i32) (result i32)))
   (memory (export "memory") 1 2 shared)
@@ -173,6 +174,7 @@ func main() {
 // The child of a fork has the tables as its parent left them, and changes its
 // own.
 func TestTablesOfAForkChild(t *testing.T) {
+	t.Parallel()
 	const wat = `(module
   (import "wasip1_posix_extension" "proc_fork" (func $fork (param i32) (result i32)))
   (import "wasip1_posix_extension" "proc_wait" (func $wait (param i32 i32 i32) (result i32)))

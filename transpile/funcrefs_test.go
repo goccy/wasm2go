@@ -147,6 +147,7 @@ func main() {
 // and an access outside of the memory trap, and a tail call to a function of
 // others does not end a series of tail calls of the instance.
 func TestCallsByFuncrefsOfInstances(t *testing.T) {
+	t.Parallel()
 	const wat = `(module
   (type $step (func (param i32) (result i32)))
   (memory 1)
@@ -306,6 +307,7 @@ func TestModulesThatExchangeFuncrefs(t *testing.T) {
 // What is a function of an instance in its tables and in the variables it
 // imports is a function of the child in a fork of it.
 func TestFuncrefsOfAForkChild(t *testing.T) {
+	t.Parallel()
 	const wat = `(module
   (import "wasip1_posix_extension" "proc_fork" (func $fork (param i32) (result i32)))
   (import "wasip1_posix_extension" "proc_wait" (func $wait (param i32 i32 i32) (result i32)))

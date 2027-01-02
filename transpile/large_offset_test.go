@@ -15,6 +15,7 @@ import (
 // address where it is a constant, and also where a comparison says what a
 // parameter is.
 func TestNeighboursAtLargeOffsets(t *testing.T) {
+	t.Parallel()
 	accesses := []struct {
 		load, store, toF64, fromF64 string
 		size                        int

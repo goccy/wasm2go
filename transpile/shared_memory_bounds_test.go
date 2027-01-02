@@ -11,6 +11,7 @@ import (
 // as it is long, wherever it starts. CI runs this test with GOARCH=386, too,
 // where the memory is used as it is.
 func TestSharedHeapMemoryGrows(t *testing.T) {
+	t.Parallel()
 	for _, address := range []string{"i32", "i64"} {
 		t.Run(address, func(t *testing.T) {
 			wat := strings.ReplaceAll(`(module
@@ -40,6 +41,7 @@ func main() {
 // of any other memory does, also where the memory may still grow to, and reads
 // zeros once the memory has grown there.
 func TestSharedMemoryBounds(t *testing.T) {
+	t.Parallel()
 	for _, address := range []string{"i32", "i64"} {
 		t.Run(address, func(t *testing.T) {
 			wat := strings.ReplaceAll(`(module

@@ -12,6 +12,7 @@ import (
 // constant address and an offset past 4 GiB, and the place of a data segment
 // past 2 GiB. The output builds for such a host.
 func TestLargeConstantsBuildFor32BitHosts(t *testing.T) {
+	t.Parallel()
 	bin := testfixture.WasmOf(t, `(module
   (memory 32769)
   (data (i32.const 2147483648) "\2a")

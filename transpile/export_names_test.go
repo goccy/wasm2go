@@ -3,6 +3,7 @@ package transpile_test
 import (
 	"testing"
 
+	"github.com/goccy/wasm2go/internal/codegen"
 	"github.com/goccy/wasm2go/internal/testfixture"
 	"github.com/goccy/wasm2go/transpile"
 )
@@ -27,8 +28,9 @@ func TestExportsWithOneGoNameReachWhatTheyName(t *testing.T) {
 	}
 	for _, l := range layouts {
 		t.Run(l.name, func(t *testing.T) {
-			dir := buildWithPackageBytes(l.packageBytes, func() string {
-				return buildMem64Bin(t, testfixture.WasmOf(t, wat), `package main
+			t.Parallel()
+			opts := transpile.Options{EntryExports: []string{"f", "F", "_f", "f_2", "__f", "new", "fn0", "m", "memory"}}
+			dir := buildMem64Bin(t, testfixture.WasmOf(t, wat), `package main
 
 import (
 	"fmt"
@@ -40,9 +42,7 @@ func main() {
 	m := pkg.New()
 	fmt.Println(`+calls[l.name]+`)
 }
-`, transpile.Options{EntryExports: []string{"f", "F", "_f", "f_2", "__f", "new", "fn0", "m", "memory"}})
-			})
-			t.Parallel()
+`, codegen.WithMultiPackageThreshold(opts, l.packageBytes))
 			if got, want := runMem64(t, dir), "1 2 3 4 5 6 7 8 9"; got != want {
 				t.Errorf("got %s, want %s", got, want)
 			}

@@ -11,6 +11,7 @@ import (
 // Where active data segments overlap, the later one is what the memory holds,
 // wherever it starts.
 func TestOverlappingDataSegments(t *testing.T) {
+	t.Parallel()
 	const src = `package main
 
 import (
@@ -86,6 +87,7 @@ func main() {
 // An active data segment is dropped once it is in the memory: memory.init finds
 // nothing in it, and data.drop does nothing.
 func TestActiveDataSegmentIsDropped(t *testing.T) {
+	t.Parallel()
 	const wat = `(module (memory %[1]s) (data $d (%[2]s.const 0) "abcd")
   (func (export "init") (param %[2]s i32 i32) (memory.init $d (local.get 0) (local.get 1) (local.get 2)))
   (func (export "drop") (data.drop $d)))`
@@ -138,6 +140,7 @@ func main() { fmt.Println(pkg.Drop(pkg.New())) }
 // An active data segment that does not fit the memory traps, also if it is
 // empty. A memory that is larger than the declared minimum can hold it.
 func TestDataSegmentOutOfBounds(t *testing.T) {
+	t.Parallel()
 	const src = `package main
 
 import (

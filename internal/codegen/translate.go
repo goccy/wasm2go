@@ -42,12 +42,11 @@ const defaultMultiPackageThreshold = 1 << 20 // 1 MiB
 // measurements, where a single 200 KiB function took about 0.9 GB.
 const defaultPackageBytes = 64 << 10 // 64 KiB
 
-// packageBytes is the byte budget of one package: the in-process override
-// when it is positive (SetMultiPackageThreshold), defaultPackageBytes
-// otherwise.
-func packageBytes() int {
-	if multiPackageThresholdOverride > 0 {
-		return multiPackageThresholdOverride
+// packageBytes is the byte budget of one package: the override when it is
+// positive (SetMultiPackageThreshold), defaultPackageBytes otherwise.
+func (o *Options) packageBytes() int {
+	if b := o.thresholdOverride(); b > 0 {
+		return b
 	}
 	return defaultPackageBytes
 }
@@ -64,12 +63,29 @@ func packageBytes() int {
 var multiPackageThresholdOverride = -1
 
 // currentMultiPackageThreshold resolves the active byte budget: the
-// in-process override when set, the production default otherwise.
-func currentMultiPackageThreshold() int {
-	if multiPackageThresholdOverride >= 0 {
-		return multiPackageThresholdOverride
+// override when set, the production default otherwise.
+func (o *Options) currentMultiPackageThreshold() int {
+	if b := o.thresholdOverride(); b >= 0 {
+		return b
 	}
 	return defaultMultiPackageThreshold
+}
+
+// thresholdOverride is the override for a translation with the options o:
+// their own, or that of the process.
+func (o *Options) thresholdOverride() int {
+	if o.multiPackageThreshold != nil {
+		return *o.multiPackageThreshold
+	}
+	return multiPackageThresholdOverride
+}
+
+// WithMultiPackageThreshold returns opts for translations with the threshold b,
+// as SetMultiPackageThreshold sets it for those of the whole process: tests
+// that run at the same time translate with different ones.
+func WithMultiPackageThreshold(opts Options, b int) Options {
+	opts.multiPackageThreshold = &b
+	return opts
 }
 
 // SetMultiPackageThreshold overrides the auto-multi-package decision
@@ -250,6 +266,8 @@ type Options struct {
 	// window-trial refusals and loop-upgrade rejections, tagged by
 	// the refusing check. Diagnosis only; no effect on output.
 	FuseDebug bool
+	// multiPackageThreshold is set by WithMultiPackageThreshold.
+	multiPackageThreshold *int
 }
 
 // Result returns auxiliary outputs from Translate beyond the main Go source.
@@ -331,7 +349,7 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	for i := range m.Functions {
 		totalBodyBytes += len(m.Functions[i].Body)
 	}
-	threshold := currentMultiPackageThreshold()
+	threshold := opts.currentMultiPackageThreshold()
 	autoMultiPackage := totalBodyBytes > threshold
 	if opts.OutputImportPath == "" && (autoMultiPackage || opts.DWARFLines) {
 		return Result{}, fmt.Errorf("wasm2go: Options.OutputImportPath is required for an output of several packages and with DWARFLines")

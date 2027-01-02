@@ -48,6 +48,7 @@ const unalignedAtomics = `(module (memory %[2]s 1)
 // TestUnalignedAtomicsTrap calls each function with the addresses 8 to 15: an
 // access traps where its address is not a multiple of its width.
 func TestUnalignedAtomicsTrap(t *testing.T) {
+	t.Parallel()
 	const src = `package main
 
 import (

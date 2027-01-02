@@ -80,7 +80,7 @@ func main() {
 		}
 	}
 	// The body for CPUs without AVX is made from the Go body.
-	if !strings.Contains(multi["amd64.s"], "TEXT ·Fn6noavx(SB)") {
+	if runtime.GOARCH == "amd64" && !strings.Contains(multi["amd64.s"], "TEXT ·Fn6noavx(SB)") {
 		t.Error("no assembly of the function with vectors for CPUs without AVX")
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"unicode"
 
+	"github.com/goccy/wasm2go/internal/codegen"
 	"github.com/goccy/wasm2go/internal/testfixture"
 	"github.com/goccy/wasm2go/transpile"
 )
@@ -45,8 +46,8 @@ func TestUnknownWASIFunctionIsAnError(t *testing.T) {
 	}
 }
 
-// layouts are the sizes for buildWithPackageBytes that give each kind of
-// output, and the package that has the Module then.
+// layouts are the thresholds for codegen.WithMultiPackageThreshold that give
+// each kind of output, and the package that has the Module then.
 var layouts = []struct {
 	name         string
 	packageBytes int
@@ -112,10 +113,8 @@ func main() {
 				imports, calls = `"m64test/pkg/base"`, "pkg.Run(m), pkg.More(m)"
 			}
 			src := strings.ReplaceAll(fmt.Sprintf(mainSrc, imports, calls), "MODULE", l.module+".Module")
-			dir := buildWithPackageBytes(l.packageBytes, func() string {
-				return buildMem64Bin(t, testfixture.WasmOf(t, wat), src, transpile.Options{})
-			})
 			t.Parallel()
+			dir := buildMem64Bin(t, testfixture.WasmOf(t, wat), src, codegen.WithMultiPackageThreshold(transpile.Options{}, l.packageBytes))
 			if got, want := runMem64(t, dir), "1011101526374050 607080"; got != want {
 				t.Errorf("got %s, want %s", got, want)
 			}
@@ -166,13 +165,14 @@ func TestImportsAndExportsNamedLikeTheOutput(t *testing.T) {
 	opts := transpile.Options{Package: "pkg", OutputImportPath: "m64test/pkg", PureOnly: true, StepBudget: true, Memory64InstanceLimit: true}
 	for _, l := range layouts {
 		t.Run(l.name, func(t *testing.T) {
-			dir := buildWithPackageBytes(l.packageBytes, func() string {
-				var imports, exports strings.Builder
-				for _, name := range outputNames(t, testfixture.WasmOf(t, fmt.Sprintf(wat, "", `(func (export "run"))`)), opts) {
-					fmt.Fprintf(&imports, "  (import %q \"f\" (func))\n", name)
-					fmt.Fprintf(&exports, "  (func (export %q))\n", name)
-				}
-				return buildMem64Bin(t, testfixture.WasmOf(t, fmt.Sprintf(wat, &imports, &exports)), `package main
+			t.Parallel()
+			opts := codegen.WithMultiPackageThreshold(opts, l.packageBytes)
+			var imports, exports strings.Builder
+			for _, name := range outputNames(t, testfixture.WasmOf(t, fmt.Sprintf(wat, "", `(func (export "run"))`)), opts) {
+				fmt.Fprintf(&imports, "  (import %q \"f\" (func))\n", name)
+				fmt.Fprintf(&exports, "  (func (export %q))\n", name)
+			}
+			dir := buildMem64Bin(t, testfixture.WasmOf(t, fmt.Sprintf(wat, &imports, &exports)), `package main
 
 import (
 	"fmt"
@@ -182,8 +182,6 @@ import (
 
 func main() { fmt.Println("built") }
 `, opts)
-			})
-			t.Parallel()
 			if got := runMem64(t, dir); got != "built" {
 				t.Errorf("got %s", got)
 			}

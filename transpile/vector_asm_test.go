@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/goccy/wasm2go/internal/gcasm"
 	"github.com/goccy/wasm2go/internal/testfixture"
 	"github.com/goccy/wasm2go/transpile"
 )
@@ -989,8 +990,8 @@ var controlWat = `(module
   ` + manyLocals() + `)`
 
 // requireVectorAsm requires that the assembly has want functions that compute
-// with vectors and are not made from their Go bodies. An output in one package has
-// the assembly for the architecture of the test only.
+// with vectors and are not made from their Go bodies. An output has the assembly
+// for the architecture of the test only (TestMain).
 func requireVectorAsm(t *testing.T, want int, outputs ...map[string]string) {
 	t.Helper()
 	requireVectorAsmOf(t, map[string]int{"amd64": want, "arm64": want}, outputs...)
@@ -1019,41 +1020,74 @@ func requireVectorAsmOf(t *testing.T, wanted map[string]int, outputs ...map[stri
 	}
 }
 
-// TestVectorAsmVet requires that the names, offsets and sizes of the arguments
-// in the assembly are those of the Go declarations. go vet looks neither into
-// macros nor past the first instruction of a line, so the assembly is spelled out
-// for it.
+// TestVectorAsmVet builds the assembly for both architectures, whichever the
+// host has, and requires that the names, offsets and sizes of the arguments in it
+// are those of the Go declarations.
 func TestVectorAsmVet(t *testing.T) {
-	t.Parallel()
-	wat := strings.TrimSuffix(controlWat, ")") + farVectors() + ")"
-	dir, asm := writeProgram(t, testfixture.WasmOf(t, wat), transpile.Options{}, false, "package main\n\nfunc main() {}\n")
-	file := runtime.GOARCH + ".s"
-	if asm[file] == "" {
-		t.Skip("there is no assembly for this architecture")
+	type program struct {
+		name, dir string
+		asm       map[string]string
 	}
-	text := "//go:build " + runtime.GOARCH + "\n\n#include \"textflag.h\"\n#include \"funcdata.h\"\n#include \"go_asm.h\"\n" + strings.ReplaceAll(asm[file], ";", "\n")
-	if err := os.WriteFile(filepath.Join(dir, "pkg", file), []byte(text), 0o644); err != nil {
+	var programs []program
+	func() {
+		defer gcasm.SetArchs("amd64", "arm64")()
+		operations, operationNames := vectorModule()
+		scalars, scalarNames := scalarModule()
+		for _, module := range []struct {
+			name, wat string
+			vectorAsm int // functions
+		}{
+			{"control", strings.TrimSuffix(controlWat, ")") + farVectors() + ")", 20},
+			{"operations", operations, len(operationNames)},
+			{"scalars", scalars, len(scalarNames)},
+		} {
+			dir, asm := writeProgram(t, testfixture.WasmOf(t, module.wat), transpile.Options{}, false, "package main\n\nfunc main() {}\n")
+			if asm["amd64.s"] == "" || asm["arm64.s"] == "" {
+				t.Fatalf("%s: there is no assembly for one of the architectures", module.name)
+			}
+			requireVectorAsm(t, module.vectorAsm, asm)
+			programs = append(programs, program{module.name, dir, asm})
+		}
+	}()
+	t.Parallel()
+	for _, p := range programs {
+		t.Run(p.name, func(t *testing.T) {
+			t.Parallel()
+			for _, arch := range []string{"amd64", "arm64"} {
+				requireVettedAsm(t, filepath.Join(p.dir, "pkg"), arch, p.asm[arch+".s"])
+			}
+		})
+	}
+}
+
+// requireVettedAsm requires that the assembly asm of the package in dir builds,
+// and that go vet finds nothing in it. go vet looks neither into macros nor past
+// the first instruction of a line, so the assembly is spelled out for it.
+func requireVettedAsm(t *testing.T, dir, arch, asm string) {
+	t.Helper()
+	text := "//go:build " + arch + "\n\n#include \"textflag.h\"\n#include \"funcdata.h\"\n#include \"go_asm.h\"\n" + strings.ReplaceAll(asm, ";", "\n")
+	if err := os.WriteFile(filepath.Join(dir, arch+".s"), []byte(text), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	env := append(os.Environ(), "GOARCH="+runtime.GOARCH)
-	cmd := exec.Command("go", "vet", "-asmdecl", "./pkg")
+	env := append(os.Environ(), "GOARCH="+arch)
+	cmd := exec.Command("go", "vet", "-asmdecl", ".")
 	cmd.Dir, cmd.Env = dir, env
 	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Errorf("%v\n%s", err, out)
-	}
-	if runtime.GOARCH != "arm64" {
-		return // no other assembler makes pools
+		t.Errorf("%s: %v\n%s", arch, err, out)
 	}
 
-	// In a large function, the assembler could put a pool of constants between the
-	// jumps of a table. In others it is at the end: words after the last
-	// instruction.
-	cmd = exec.Command("go", "build", "-asmflags=-S", "./pkg")
+	cmd = exec.Command("go", "build", "-asmflags=-S", ".")
 	cmd.Dir, cmd.Env = dir, env
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("%v\n%s", err, out)
+		t.Fatalf("%s: %v\n%s", arch, err, out)
 	}
+	if arch != "arm64" {
+		return // no other assembler makes pools
+	}
+	// In a large function, the assembler could put a pool of constants between the
+	// jumps of a table. In others it is at the end: words after the last
+	// instruction.
 	name, last := "", map[string]string{}
 	for line := range strings.SplitSeq(string(out), "\n") {
 		if f, _, ok := strings.Cut(line, " STEXT "); ok {
@@ -1094,7 +1128,7 @@ func requireSameScalars(t *testing.T, wat string, names []string) {
 	for i, name := range names {
 		fmt.Fprintf(&calls, "\trun(%q, func(x, y int64) int64 { return $CALL{F%d}(x, y) })\n", name, i)
 	}
-	single, multi := requireSameAsPure(t, testfixture.WasmOf(t, wat), transpile.Options{}, `package main
+	asm := requireSameAsPureInOnePackage(t, testfixture.WasmOf(t, wat), transpile.Options{}, `package main
 
 import (
 	"fmt"
@@ -1137,7 +1171,7 @@ func addTrap(sum *int64) {
 	}
 }
 `)
-	requireVectorAsm(t, len(names), single, multi)
+	requireVectorAsm(t, len(names), asm)
 }
 
 // TestVectorAsmOperations runs each operation on vectors.
@@ -1147,7 +1181,7 @@ func TestVectorAsmOperations(t *testing.T) {
 	for i, name := range names {
 		fmt.Fprintf(&calls, "\trun(%q, func(x, y int32) int64 { return $CALL{F%d}(x, y) })\n", name, i)
 	}
-	single, multi := requireSameAsPure(t, testfixture.WasmOf(t, wat), transpile.Options{}, `package main
+	asm := requireSameAsPureInOnePackage(t, testfixture.WasmOf(t, wat), transpile.Options{}, `package main
 
 import (
 	"fmt"
@@ -1192,7 +1226,7 @@ func run(name string, f func(x, y int32) int64) {
 	}
 }
 `)
-	requireVectorAsm(t, len(names), single, multi)
+	requireVectorAsm(t, len(names), asm)
 	// A shuffle looks up its bytes in a table only if no instruction makes them.
 	arch, ok := map[string]struct{ symbol, direct string }{
 		"amd64": {"TEXT ·fn%davx(", "none zip extract"},
@@ -1206,7 +1240,7 @@ func run(name string, f func(x, y int32) int64) {
 		if !isShuffle || kind != "table" && !slices.Contains(strings.Fields(arch.direct), kind) {
 			continue
 		}
-		_, body, _ := strings.Cut(single[runtime.GOARCH+".s"], fmt.Sprintf(arch.symbol, i))
+		_, body, _ := strings.Cut(asm[runtime.GOARCH+".s"], fmt.Sprintf(arch.symbol, i))
 		body, _, ok := strings.Cut(body, "TEXT ")
 		if !ok {
 			t.Fatalf("no assembly for %s", name)
@@ -1246,7 +1280,7 @@ func requireMemoryModule(t *testing.T, address, goType, far string) {
 	for i := range n {
 		fmt.Fprintf(&calls, "\t\tfunc(from, to address) { $CALL{F%d}(from, to) },\n", i)
 	}
-	single, multi := requireSameAsPure(t, testfixture.WasmOf(t, wat), transpile.Options{}, `package main
+	asm := requireSameAsPureInOnePackage(t, testfixture.WasmOf(t, wat), transpile.Options{}, `package main
 
 import (
 	"fmt"
@@ -1277,7 +1311,7 @@ func trap(f func(from, to address), from, to address) (trapped bool) {
 
 func setTrap(trapped *bool) { *trapped = recover() != nil }
 `)
-	requireVectorAsm(t, n, single, multi)
+	requireVectorAsm(t, n, asm)
 }
 
 // TestVectorAsmControl runs functions with all kinds of control flow, calls and
@@ -1370,6 +1404,7 @@ func main() {
 // AVX is Go code, for which the compiler has wrappers with all the parameters in
 // their frames, and the linker limits what these take together.
 func TestVectorAsmManyParameters(t *testing.T) {
+	t.Parallel()
 	for n, want := range map[int]map[string]int{
 		37: {"amd64": 2, "arm64": 2},
 		80: {"amd64": 1, "arm64": 2}, // on amd64 the caller alone has assembly

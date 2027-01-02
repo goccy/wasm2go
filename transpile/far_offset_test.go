@@ -11,6 +11,7 @@ import (
 // Constant offsets and addresses of 2^31 and more reach the memory they name
 // or trap, in vector code as in scalar code.
 func TestFarOffsets(t *testing.T) {
+	t.Parallel()
 	runOOBPrograms(t, "cg_far_offset.wasm", farOffsetMain, []int{0, 1, 2, 3, 4, 5}, `1082130432 false
 1082130432 false
 1090519040 false
