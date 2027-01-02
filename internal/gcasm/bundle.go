@@ -131,8 +131,12 @@ func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importP
 		byPkg map[string][]*Fn
 	}
 	caps := map[string]*archCapture{}
+	var pkgPaths []string
+	for _, p := range pkgSet {
+		pkgPaths = append(pkgPaths, p.path)
+	}
 	for _, spec := range archSpecs {
-		afns, adatas, cerr := captureArch(dir, importPath+"/...", spec.name)
+		afns, adatas, cerr := captureArch(dir, importPath+"/...", spec.name, pkgPaths...)
 		if cerr != nil {
 			return nil, nil, fmt.Errorf("capture %s: %w", spec.name, cerr)
 		}
