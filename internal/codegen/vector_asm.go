@@ -17,7 +17,7 @@ import (
 // Their assembly comes from their Go bodies, as that of the others. Nothing else
 // can use f afterwards.
 func (t *translator) addVectorAsm(f *ssa.Func, funcIdx uint32) error {
-	if t.opts.PureOnly || t.opts.FuseLoops || t.opts.StepBudget || t.accessesHaveLines() || t.memInstanceLimit() ||
+	if t.opts.PureOnly || t.opts.StepBudget || t.accessesHaveLines() || t.memInstanceLimit() ||
 		t.tailReached(funcIdx) || lower.TailCallsOf(t.mod).Cycle[funcIdx-t.mod.NumImportedFuncs] != 0 ||
 		!vecasm.HasVectors(f) || len(spinGuardHeaders(f)) > 0 {
 		return nil

@@ -3022,6 +3022,21 @@ func (p *threadPool) wake(ea uint64, count int32) int32 {
 	return n
 }
 
+// endsThread reports whether r, which the thread m of the guest panicked with,
+// is the end of the instance, with which its threads end, and not a trap.
+func endsThread(m *Module, r any) bool {
+	// proc_exit, an end by a signal, or one of the step budget's.
+	if _, ok := r.(interface{ endsInstance() }); ok {
+		return true
+	}
+	m.threads.parkMu.Lock()
+	end := m.threads.end
+	m.threads.parkMu.Unlock()
+	// A wait panics with the very value that the host gave EndAgents. Compare
+	// the words of the interface: == panics for a type that is not comparable.
+	return end != nil && *(*[2]uintptr)(unsafe.Pointer(&r)) == *(*[2]uintptr)(unsafe.Pointer(&end))
+}
+
 // threadLaunch allocates a TID and runs body — the guest's thread entry
 // already bound to its start argument — on a fresh goroutine-agent.
 //
@@ -3050,9 +3065,7 @@ func threadLaunch(m *Module, body func(child *Module, tid int32)) int32 {
 		// process down instead of silently unwinding the goroutine.
 		defer func() {
 			if r := recover(); r != nil {
-				if _, ended := r.(interface{ endsInstance() }); ended {
-					// The instance ended (proc_exit, an end by a
-					// signal), and its other threads end with it.
+				if endsThread(child, r) {
 					return
 				}
 				r = memoryAccessTrap(child, r)
@@ -3097,8 +3110,12 @@ func threadSpawn_m64(m *Module, arg int64) int32 {
 	return threadLaunch(m, func(child *Module, tid int32) { start(child, tid, arg) })
 }
 
-// ThreadsWait blocks until every spawned agent has returned. Hosts call it
-// before tearing an instance down; the guest never sees it.
+// ThreadsWait blocks until every thread that the code of m's instance started
+// has returned. It ends none: a thread returns by itself, or, once the guest has
+// ended the instance (proc_exit), at a memory.atomic.wait or a WASI call such as
+// fd_read. One that only computes runs on, unless an Interrupt of the step budget
+// stops it. A host calls it before it gives the memory back, while no code of the
+// instance runs but that of its threads.
 //
 //go:noinline
 func ThreadsWait(m *Module) { m.threads.wg.Wait() }

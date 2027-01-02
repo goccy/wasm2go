@@ -7,15 +7,16 @@ import (
 	"github.com/goccy/wasm2go/transpile"
 )
 
-// TestSimdFusedLoopReadsTheTable runs simd_fused_loop_table.wat with and
-// without loop fusion, through the assembly the translation emits: the
-// loop reads the scale table's entries, whatever they are. Twenty blocks
-// (enough for the fused loop's unrolled body to run, and its remainder),
-// block k with u16 index k+1, table[k+1] = k+1, q = (1,2,3,4) and
-// f32(s) = 2: lane j is 2*(j+1)*(1+2+...+20) = 420*(j+1).
-func TestSimdFusedLoopReadsTheTable(t *testing.T) {
+// TestSimdScaleReadsTheTable runs simd_scale_table.wat with the
+// translator's own assembly and, with a step budget, with the fused region
+// that the compiler's listing gets: both read the scale table's entries,
+// whatever they are. Twenty blocks, block k with u16 index k+1,
+// table[k+1] = k+1, q = (1,2,3,4) and f32(s) = 2: lane j is
+// 2*(j+1)*(1+2+...+20) = 420*(j+1).
+func TestSimdScaleReadsTheTable(t *testing.T) {
 	t.Parallel()
-	bin := testfixture.Wasm(t, "simd_fused_loop_table.wasm")
+	requireFusedRegion(t, "simd_scale_table.wasm")
+	bin := testfixture.Wasm(t, "simd_scale_table.wasm")
 	const mainSrc = `package main
 
 import (
@@ -42,8 +43,8 @@ func main() {
 }
 `
 	for name, opts := range map[string]transpile.Options{
-		"plain":           {},
-		"unroll+loopfuse": {SIMDUnroll: 4, FuseLoops: true, FuseLoopUnroll: 4},
+		"default": {},
+		"steps":   {StepBudget: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir, _ := writeProgram(t, bin, opts, false, mainSrc)

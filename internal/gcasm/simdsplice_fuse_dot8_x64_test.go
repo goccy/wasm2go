@@ -160,14 +160,14 @@ func TestX64SpineChainEmitsTwoBlockDots(t *testing.T) {
 	}
 }
 
-// accSpineTree mirrors the fused-LOOP kernel shape: the loop-carried
+// accSpineTree mirrors the accumulating kernel shape: the running
 // accumulator (a pair input) sits at the bottom of the add spine, so
 // every add on the spine carries it —
 //
 //	n2  = dot(extlow P1, extlow P2)
 //	n3  = add(ACC, n2)          <- ACC = ArgPairIn 0
 //	n6  = dot(exthigh P1, exthigh P2)
-//	n7  = add(n3, n6)           <- root (the carried value)
+//	n7  = add(n3, n6)           <- root (the new accumulator)
 //
 // The chunk must still collapse: the ACC rides the rebuilt chain.
 func accSpineTree() *simdfuse.Tree {
@@ -301,14 +301,14 @@ func TestX64BlockDotPortableIsLiteral(t *testing.T) {
 	}
 }
 
-// TestX64LoopHoistsMemBase: a fused loop with several member loads
+// TestX64FusedHoistsMemBase: a fused region with several member loads
 // pins m.M and the memSize value once in the prologue and never
-// reloads them per access inside the loop body.
-func TestX64LoopHoistsMemBase(t *testing.T) {
+// reloads them per access.
+func TestX64FusedHoistsMemBase(t *testing.T) {
 	pin := func(i int) simdfuse.Arg { return simdfuse.Arg{Kind: simdfuse.ArgPairIn, Index: i} }
 	nd := func(i int) simdfuse.Arg { return simdfuse.Arg{Kind: simdfuse.ArgNode, Index: i} }
 	tr := &simdfuse.Tree{
-		Name:       "simd_p_fxlhoist",
+		Name:       "simd_p_fxhoist",
 		NumScalars: 1,
 		NeedsMem:   true,
 		NumPairs:   1,
@@ -320,15 +320,8 @@ func TestX64LoopHoistsMemBase(t *testing.T) {
 		},
 		Roots: []int{3},
 	}
-	loop := &simdfuse.Loop{
-		Tree:          tr,
-		CarriedPairs:  [][2]int{{0, 3}},
-		Bumps:         []simdfuse.LoopBump{{Scalar: 0, Delta: 32, DeltaScalar: -1}},
-		CounterScalar: 0,
-		Dec:           1,
-	}
 	var b strings.Builder
-	spliced, _, err := x64SpliceLoop(&b, loop, &ConstPool{}, fuseTestOffs, "7", false, 0)
+	spliced, _, err := x64SpliceFused(&b, tr, &ConstPool{}, fuseTestOffs, false, 0)
 	if err != nil {
 		t.Fatalf("splice: %v", err)
 	}
@@ -336,160 +329,9 @@ func TestX64LoopHoistsMemBase(t *testing.T) {
 		t.Fatal("not spliced")
 	}
 	asm := b.String()
-	loopStart := strings.Index(asm, "gcasmfxl7:")
-	if loopStart < 0 {
-		t.Fatalf("no loop label:\n%s", asm)
-	}
-	pre, body := asm[:loopStart], asm[loopStart:]
-	// The prologue pins both values...
-	if !strings.Contains(pre, fmt.Sprintf("MOVQ %d(R13),", fuseTestOffs.M)) {
-		t.Errorf("prologue does not hoist m.M:\n%s", asm)
-	}
-	if !strings.Contains(pre, fmt.Sprintf("MOVQ %d(R13),", fuseTestOffs.MemSize)) {
-		t.Errorf("prologue does not hoist memSize:\n%s", asm)
-	}
-	// ...and the loop body never touches the Module struct again.
-	if strings.Contains(body, "(R13)") {
-		t.Errorf("loop body reloads Module fields:\n%s", asm)
-	}
-}
-
-// TestX64LoopHoistsRangeChecks: a memory64 pretest loop's strided
-// window loads check once at the loop head and become single indexed
-// loads inside the body.
-func TestX64LoopHoistsRangeChecks(t *testing.T) {
-	tr := &simdfuse.Tree{
-		Name:       "simd_p_fxlrng",
-		NumScalars: 1,
-		NeedsMem:   true,
-		NumPairs:   1,
-		Addr64:     true,
-		Nodes: []simdfuse.Node{
-			{Op: "v128_load_rng", Args: []simdfuse.Arg{
-				{Kind: simdfuse.ArgScalar, Index: 0},
-				{Kind: simdfuse.ArgConst, Const: 2},
-				{Kind: simdfuse.ArgConst, Const: 0},
-				{Kind: simdfuse.ArgConst, Const: 134},
-			}},
-			{Op: "i16x8_add", Args: []simdfuse.Arg{
-				{Kind: simdfuse.ArgNode, Index: 0},
-				{Kind: simdfuse.ArgPairIn, Index: 0},
-			}},
-		},
-		Roots: []int{1},
-	}
-	loop := &simdfuse.Loop{
-		Tree:          tr,
-		CarriedPairs:  [][2]int{{0, 1}},
-		Bumps:         []simdfuse.LoopBump{{Scalar: 0, Delta: 34, DeltaScalar: -1}},
-		CounterScalar: 0,
-		Dec:           4,
-		PreTest:       true,
-	}
-	var b strings.Builder
-	spliced, needsTrap, err := x64SpliceLoop(&b, loop, &ConstPool{}, fuseTestOffs, "9", false, 0)
-	if err != nil || !spliced {
-		t.Fatalf("spliced=%v err=%v", spliced, err)
-	}
-	if !needsTrap {
-		t.Error("hoisted check must still request the trap label")
-	}
-	asm := b.String()
-	loopStart := strings.Index(asm, "gcasmfxl9:")
-	if loopStart < 0 {
-		t.Fatalf("no loop label:\n%s", asm)
-	}
-	pre, body := asm[:loopStart], asm[loopStart:]
-	// The prologue computes iters-1, scales by the stride, and checks
-	// once (guarded against the zero-iteration entry).
-	for _, want := range []string{"JCS gcasmfxh9", "SHRQ $2, AX", "SUBQ $1, AX", "IMUL3Q $34, AX, AX", "gcasmfxh9:"} {
-		if !strings.Contains(pre, want) {
-			t.Errorf("prologue missing %q:\n%s", want, pre)
-		}
-	}
-	// Inside the loop: no span dance, a single folded indexed load.
-	if strings.Contains(body, "$134") {
-		t.Errorf("loop body still carries the window span:\n%s", body)
-	}
-	if !strings.Contains(body, "VMOVDQU 2(") {
-		t.Errorf("loop body lost the folded indexed load:\n%s", body)
-	}
-}
-
-// TestX64LoopHoistsChecksFloorForm: a memory64 do-while floor loop
-// (unit step) with loads addressed through a scalar-chain sum also
-// hoists its window checks — iters-1 = counter - thresh - 1, clamped
-// at zero — and every narrow load inside the body drops its check.
-func TestX64LoopHoistsChecksFloorForm(t *testing.T) {
-	tr := &simdfuse.Tree{
-		Name:       "simd_p_fxlfloor",
-		NumScalars: 3,
-		NeedsMem:   true,
-		NumPairs:   1,
-		Addr64:     true,
-		Nodes: []simdfuse.Node{
-			{Op: "scalar_i32_add", Args: []simdfuse.Arg{
-				{Kind: simdfuse.ArgScalar, Index: 0},
-				{Kind: simdfuse.ArgScalar, Index: 1},
-			}},
-			{Op: "v128_load", Args: []simdfuse.Arg{
-				{Kind: simdfuse.ArgNode, Index: 0},
-				{Kind: simdfuse.ArgConst, Const: 8},
-			}},
-			{Op: "v128_load32_splat", Args: []simdfuse.Arg{
-				{Kind: simdfuse.ArgNode, Index: 0},
-				{Kind: simdfuse.ArgConst, Const: 4},
-			}},
-			{Op: "i32x4_add", Args: []simdfuse.Arg{
-				{Kind: simdfuse.ArgNode, Index: 1},
-				{Kind: simdfuse.ArgNode, Index: 2},
-			}},
-			{Op: "i32x4_add", Args: []simdfuse.Arg{
-				{Kind: simdfuse.ArgNode, Index: 3},
-				{Kind: simdfuse.ArgPairIn, Index: 0},
-			}},
-		},
-		Roots: []int{4},
-	}
-	loop := &simdfuse.Loop{
-		Tree:          tr,
-		CarriedPairs:  [][2]int{{0, 4}},
-		Bumps:         []simdfuse.LoopBump{{Scalar: 0, Delta: 136, DeltaScalar: -1}},
-		CounterScalar: 2,
-		Dec:           1,
-		PreTest:       false,
-		ExitGT:        true,
-		ExitThresh:    1,
-	}
-	var b strings.Builder
-	spliced, needsTrap, err := x64SpliceLoop(&b, loop, &ConstPool{}, fuseTestOffs, "7", false, 0)
-	if err != nil || !spliced {
-		t.Fatalf("spliced=%v err=%v", spliced, err)
-	}
-	if !needsTrap {
-		t.Error("hoisted check must still request the trap label")
-	}
-	asm := b.String()
-	loopStart := strings.Index(asm, "gcasmfxl7:")
-	if loopStart < 0 {
-		t.Fatalf("no loop label:\n%s", asm)
-	}
-	pre, body := asm[:loopStart], asm[loopStart:]
-	// iters-1 = (counter-1) - thresh, scaled by the bump and left out if
-	// negative, plus both chain terms and the widest end offset (8+16).
-	for _, want := range []string{"LEAL -1(DI), AX", "SUBL $1, AX", "JLT gcasmfxh7_0", "IMUL3Q $136, AX, AX", "ADDQ $24, R12"} {
-		if !strings.Contains(pre, want) {
-			t.Errorf("prologue missing %q:\n%s", want, pre)
-		}
-	}
-	// The body keeps no per-load bounds checks and uses folded
-	// indexed forms for both the vector load and the splat.
-	if strings.Contains(body, "JCS gcasmsimdoob") {
-		t.Errorf("loop body still bounds-checks:\n%s", body)
-	}
-	for _, want := range []string{"VMOVDQU 8(", "VMOVSS 4(", "VPSHUFD $0x00"} {
-		if !strings.Contains(body, want) {
-			t.Errorf("loop body missing %q:\n%s", want, body)
+	for _, off := range []int{fuseTestOffs.M, fuseTestOffs.MemSize} {
+		if got := strings.Count(asm, fmt.Sprintf("MOVQ %d(R13),", off)); got != 1 {
+			t.Errorf("the Module field at %d is loaded %d times, want once:\n%s", off, got, asm)
 		}
 	}
 }

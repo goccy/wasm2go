@@ -18,11 +18,9 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
-	"sync/atomic"
 
 	"github.com/goccy/wasm2go/internal/simdfuse"
 )
@@ -57,9 +55,9 @@ const (
 	// seventeenth argument would be passed on the stack by gc while
 	// the splice reads a register, yielding silent garbage. amd64
 	// reads slots past its nine registers from the ABIInternal stack
-	// sequence. Scalars (addresses the body indexes with, loop
-	// counters, stride deltas) must stay register-resident on both
-	// arches — only PAIR arguments may overflow.
+	// sequence. Scalars (addresses the body indexes with) must stay
+	// register-resident on both arches — only PAIR arguments may
+	// overflow.
 	fusedMaxIntSlots = 16
 )
 
@@ -149,53 +147,6 @@ type fusedShapeState struct {
 	order []*simdfuse.Tree
 }
 
-// fusedLoopState interns fused-loop descriptors; every distinct
-// (tree, carry/bump/counter shape) becomes one synthetic loop helper.
-type fusedLoopState struct {
-	byKey map[string]*simdfuse.Loop
-	order []*simdfuse.Loop
-	names []string
-}
-
-// FusedLoops returns the interned loops keyed by helper name.
-func (t *translator) FusedLoops() map[string]*simdfuse.Loop {
-	if t.fusedLoops == nil || len(t.fusedLoops.order) == 0 {
-		return nil
-	}
-	out := make(map[string]*simdfuse.Loop, len(t.fusedLoops.order))
-	for i, l := range t.fusedLoops.order {
-		out[t.fusedLoops.names[i]] = l
-	}
-	return out
-}
-
-func (t *translator) internFusedLoop(l *simdfuse.Loop) (string, bool) {
-	if t.fusedLoops == nil {
-		t.fusedLoops = &fusedLoopState{byKey: map[string]*simdfuse.Loop{}}
-	}
-	key := fmt.Sprintf("%s|D%d|P%v|C%d|B%v|N%d|X%v|T%v|W%v|G%v|H%d", l.Tree.Name, l.Dec, l.CarriedPairs, l.CounterScalar, l.Bumps, l.NumDeltas, l.ExitScalars, l.PreTest, l.CounterWide, l.ExitGT, l.ExitThresh)
-	if _, ok := t.fusedLoops.byKey[key]; ok {
-		for i, k := range t.fusedLoops.names {
-			_ = i
-			_ = k
-		}
-		// Find the name for the existing entry.
-		for i := range t.fusedLoops.order {
-			if t.fusedLoops.order[i] == t.fusedLoops.byKey[key] {
-				return t.fusedLoops.names[i], true
-			}
-		}
-	}
-	if len(t.fusedLoops.order) >= fusedMaxShapes {
-		return "", false
-	}
-	name := fmt.Sprintf("simd_p_fxl%d", len(t.fusedLoops.order))
-	t.fusedLoops.byKey[key] = l
-	t.fusedLoops.order = append(t.fusedLoops.order, l)
-	t.fusedLoops.names = append(t.fusedLoops.names, name)
-	return name, true
-}
-
 // FusedTrees returns the interned shapes keyed by helper name, for the
 // transpiler to hand to the gcasm backend.
 func (t *translator) FusedTrees() map[string]*simdfuse.Tree {
@@ -217,8 +168,7 @@ func (t *translator) internFusedTree(key string, tree *simdfuse.Tree) (*simdfuse
 	// late-growing tree can push the pair block upward. Arguments are
 	// confined to R0..R15 — the arm64 ABIInternal integer-argument
 	// registers; gc passes a seventeenth argument on the stack, which
-	// the register-only arm64 splice cannot see. Fused loops re-check
-	// with their extra counter and delta slots at upgrade time.
+	// the register-only arm64 splice cannot see.
 	if 1+tree.NumScalars+2*tree.NumPairs > fusedMaxIntSlots {
 		return nil, false
 	}
@@ -257,15 +207,13 @@ type fusedTreeBuilder struct {
 	// single-assignment definitions (defBind) — enabled only inside
 	// the f16 gather normalization, which recomputes pure chains
 	// without intervener bookkeeping. Off for ordinary fusion so
-	// existing tree shapes stay byte-identical.
+	// existing tree shapes stay byte-identical. It also suspends the
+	// per-append integer-register cap: the rewrite retires more
+	// parameters than it adds, but the retired ones only leave at
+	// compaction. The intern-time signature check still enforces the
+	// hard bound on the FINAL shape.
 	wideChase bool
-	// capRelax suspends the per-append integer-register cap while the
-	// f16 gather rewrite runs: the rewrite retires more parameters
-	// than it adds, but the retired ones only leave at compaction.
-	// The intern-time signature check still enforces the hard bound
-	// on the FINAL shape.
-	capRelax bool
-	key      strings.Builder
+	key       strings.Builder
 	// varNode maps window-internal variable names to the node index
 	// holding their value, so a multi-root window's later statements
 	// consume earlier results as internal edges instead of pair
@@ -311,8 +259,6 @@ type fusedTreeBuilder struct {
 	// chaseable, it stays an intervener. Purely re-entrancy state — no
 	// snapshot needed, entries are removed on unwind.
 	chaseVisiting map[string]bool
-	// failWhy records the walk's first refusal (diagnosis only).
-	failWhy string
 	// owner attributes each scalar/pair parameter to the window
 	// candidate whose walk added it (positional interference checks);
 	// single-tree fusion leaves them at the zero candidate.
@@ -831,22 +777,7 @@ func (fb *fusedTreeBuilder) noteRead(e ast.Expr) {
 // node index, or false if any part is unfusable or over the caps.
 func (fb *fusedTreeBuilder) walk(call *ast.CallExpr) (int, bool) {
 	m := fb.sc.em.simdCalls[call]
-	// Loop-mode trials (capRelax) take the doubled bound: a fully
-	// absorbed multi-accumulator block body legitimately runs past
-	// 320 nodes, and the vector-pool budget (peakLive) is the real
-	// resource limit there.
-	maxNodes := fusedMaxNodes
-	if fb.capRelax {
-		maxNodes = 2 * fusedMaxNodes
-	}
-	if !fusableOp(m) || len(fb.nodes) >= maxNodes {
-		if fb.failWhy == "" {
-			if len(fb.nodes) >= maxNodes {
-				fb.failWhy = "node cap"
-			} else {
-				fb.failWhy = "unfusable op " + m.name
-			}
-		}
+	if !fusableOp(m) || len(fb.nodes) >= fusedMaxNodes {
 		return 0, false
 	}
 	lookupName, m64 := fuseLookupName(m.name)
@@ -886,18 +817,10 @@ func (fb *fusedTreeBuilder) walk(call *ast.CallExpr) (int, bool) {
 			}
 		}
 		if lookupName == "simd_v128_load32_lane" && !resolvable(args[2]) {
-			if fb.failWhy == "" {
-				fb.failWhy = "non-const lane"
-			}
 			return 0, false
 		}
-		if lookupName == "simd_v128_load_rng" {
-			if !resolvable(args[2]) || !resolvable(args[3]) {
-				if fb.failWhy == "" {
-					fb.failWhy = "non-const rng window"
-				}
-				return 0, false
-			}
+		if lookupName == "simd_v128_load_rng" && (!resolvable(args[2]) || !resolvable(args[3])) {
+			return 0, false
 		}
 	}
 	var nodeArgs []simdfuse.Arg
@@ -905,10 +828,10 @@ func (fb *fusedTreeBuilder) walk(call *ast.CallExpr) (int, bool) {
 	// A shuffle whose control vector is a compile-time constant keeps
 	// the pattern OUT of the pair signature: the four u32 halves ride
 	// the descriptor as ArgConst (no ABI slot — two const pairs cost
-	// four integer registers otherwise, which alone can push a
-	// multi-accumulator loop body past the signature cap). The op
-	// renames to i8x16_shuffle_const so the splicers and the fallback
-	// body know the trailing four args are the pattern.
+	// four integer registers otherwise, which alone can push a region
+	// past the signature cap). The op renames to i8x16_shuffle_const so
+	// the splicers and the fallback body know the trailing four args are
+	// the pattern.
 	shuffleConst := false
 	var shufflePat [4]uint32
 	if lookupName == "simd_i8x16_shuffle" && len(args) == 3 {
@@ -936,9 +859,6 @@ func (fb *fusedTreeBuilder) walk(call *ast.CallExpr) (int, bool) {
 				continue
 			}
 			if len(fb.floats) >= fusedMaxFloats {
-				if fb.failWhy == "" {
-					fb.failWhy = "float cap"
-				}
 				return 0, false
 			}
 			nodeArgs = append(nodeArgs, simdfuse.Arg{Kind: simdfuse.ArgFloat, Index: len(fb.floats)})
@@ -987,10 +907,7 @@ func (fb *fusedTreeBuilder) walk(call *ast.CallExpr) (int, bool) {
 					continue
 				}
 			}
-			if !fb.capRelax && fb.intRegsUsed()+2 > fusedMaxIntSlots {
-				if fb.failWhy == "" {
-					fb.failWhy = fmt.Sprintf("int cap (pair #%d: %s; prior=%s)", len(fb.pairs), exprDebugString(a), fb.pairDebug())
-				}
+			if fb.intRegsUsed()+2 > fusedMaxIntSlots {
 				return 0, false
 			}
 			nodeArgs = append(nodeArgs, simdfuse.Arg{Kind: simdfuse.ArgPairIn, Index: len(fb.pairs)})
@@ -1099,58 +1016,22 @@ func (fb *fusedTreeBuilder) walk(call *ast.CallExpr) (int, bool) {
 				// The chase is transactional, and the leg is gated on
 				// addr64 to keep the wasm32 output byte-identical
 				// (same policy as chaseAddr's SUB leg).
-				if fb.addr64 {
-					// An INLINE variable side (`idx<<2 + table`) must
-					// chase too under the wide chase: left opaque it
-					// freezes at the call as a plain scalar — a per-
-					// iteration LUT index inside a fused LOOP then reads
-					// the entry-time slot on every trip. The chase
-					// rebuilds it as scalar nodes off the live scalars,
-					// exactly the shape the single-lane LUT loads already
-					// use.
-					chaseableBase := false
-					if baseID, ok := base.(*ast.Ident); ok && fb.interDef != nil &&
-						!fb.sc.pairs[baseID.Name] && !fb.sc.arrays[baseID.Name] {
-						_, chaseableBase = fb.interDef[baseID.Name]
-					} else if fb.wideChase {
-						_, chaseableBase = base.(*ast.BinaryExpr)
-					}
-					if chaseableBase {
-						{
-							snap := fb.snapshotChase()
-							if l, lok := fb.chaseI32(base); lok {
-								var arg simdfuse.Arg
-								ok := true
-								switch l.Kind {
-								case simdfuse.ArgNode:
-									idx, nok := fb.addScalarNode("scalar_i32_add", []simdfuse.Arg{l, {Kind: simdfuse.ArgConst, Const: c}})
-									if !nok {
-										ok = false
-									} else {
-										arg = simdfuse.Arg{Kind: simdfuse.ArgNode, Index: idx}
-										fmt.Fprintf(&fb.key, "n%d,", idx)
-									}
-								default:
-									// Bisect: only the node-producing
-									// chase for now.
-									ok = false
-								}
-								if ok {
-									nodeArgs = append(nodeArgs, arg)
-									continue
-								}
-							}
-							fb.restoreChase(snap)
+				if baseID, ok := base.(*ast.Ident); ok && fb.addr64 && fb.interDef[baseID.Name] != nil &&
+					!fb.sc.pairs[baseID.Name] && !fb.sc.arrays[baseID.Name] {
+					snap := fb.snapshotChase()
+					if l, lok := fb.chaseI32(base); lok && l.Kind == simdfuse.ArgNode {
+						if idx, nok := fb.addScalarNode("scalar_i32_add", []simdfuse.Arg{l, {Kind: simdfuse.ArgConst, Const: c}}); nok {
+							fmt.Fprintf(&fb.key, "n%d,", idx)
+							nodeArgs = append(nodeArgs, simdfuse.Arg{Kind: simdfuse.ArgNode, Index: idx})
+							continue
 						}
 					}
+					fb.restoreChase(snap)
 				}
 				if baseID, ok := base.(*ast.Ident); ok && !fb.sc.pairs[baseID.Name] && !fb.sc.arrays[baseID.Name] {
 					idx, iok := fb.scalarDedup[baseID.Name]
 					if !iok {
 						if 1+len(fb.scalars)+1 > fusedMaxIntRegs {
-							if fb.failWhy == "" {
-								fb.failWhy = "int cap (sum base)"
-							}
 							return 0, false
 						}
 						idx = len(fb.scalars)
@@ -1201,22 +1082,6 @@ func (fb *fusedTreeBuilder) walk(call *ast.CallExpr) (int, bool) {
 				fb.restoreChase(snap)
 			}
 		}
-		if bin, ok := aAddr.(*ast.BinaryExpr); ok && bin.Op != token.ADD && isMem && i == 0 &&
-			fb.addr64 && fb.wideChase {
-			// A computed address that is not a base+const sum (`idx<<2`
-			// with the table constant riding the memarg offset): left
-			// opaque it freezes at the call as a plain scalar — inside a
-			// fused loop a per-iteration LUT index would then read the
-			// entry-time value on every trip. Chase it into scalar
-			// nodes like the variable-stride sums; transactional.
-			snap := fb.snapshotChase()
-			if arg, aok := fb.chaseI32(aAddr); aok && arg.Kind == simdfuse.ArgNode {
-				nodeArgs = append(nodeArgs, arg)
-				fmt.Fprintf(&fb.key, "n%d,", arg.Index)
-				continue
-			}
-			fb.restoreChase(snap)
-		}
 		// Opaque scalar arguments deduplicate by structural key:
 		// identical expressions across candidates share one slot,
 		// exactly like identical identifiers do. Sound because every
@@ -1238,15 +1103,7 @@ func (fb *fusedTreeBuilder) walk(call *ast.CallExpr) (int, bool) {
 				continue
 			}
 		}
-		if !fb.capRelax && 1+len(fb.scalars)+1 > fusedMaxIntRegs {
-			// capRelax (the f16 gather normalization, and loop-mode
-			// trials whose gather pass runs AFTER the walk) defers
-			// this bound to the final-shape check: the rewrite retires
-			// more scalars than it keeps, so refusing mid-walk starves
-			// exactly the trees the rewrite exists for.
-			if fb.failWhy == "" {
-				fb.failWhy = "int cap (scalar)"
-			}
+		if 1+len(fb.scalars)+1 > fusedMaxIntRegs {
 			return 0, false
 		}
 		nodeArgs = append(nodeArgs, simdfuse.Arg{Kind: simdfuse.ArgScalar, Index: len(fb.scalars)})
@@ -1276,29 +1133,6 @@ func (fb *fusedTreeBuilder) walk(call *ast.CallExpr) (int, bool) {
 	return len(fb.nodes) - 1, true
 }
 
-// exprDebugString renders an expression compactly for diagnostics.
-func exprDebugString(e ast.Expr) string {
-	switch x := e.(type) {
-	case *ast.Ident:
-		return x.Name
-	case *ast.CallExpr:
-		if id, ok := x.Fun.(*ast.Ident); ok {
-			return id.Name + "(...)"
-		}
-		if sel, ok := x.Fun.(*ast.SelectorExpr); ok {
-			return sel.Sel.Name + "(...)"
-		}
-		return "call(...)"
-	case *ast.BinaryExpr:
-		return exprDebugString(x.X) + x.Op.String() + exprDebugString(x.Y)
-	case *ast.CompositeLit:
-		return "{...}"
-	case *ast.IndexExpr:
-		return exprDebugString(x.X) + "[i]"
-	}
-	return fmt.Sprintf("%T", e)
-}
-
 // constPairValue reports the compile-time value of a v128-constant
 // pair source: the scalarizer spells those as marked composite
 // literals `{lo, hi}` of untyped integer constants.
@@ -1324,34 +1158,6 @@ func (fb *fusedTreeBuilder) constPairValue(e ast.Expr) (lo, hi uint64, ok bool) 
 		return 0, 0, false
 	}
 	return l, h, true
-}
-
-// pairDebug lists the pair parameters collected so far.
-func (fb *fusedTreeBuilder) pairDebug() string {
-	out := ""
-	for i, p := range fb.pairs {
-		if i > 0 {
-			out += ","
-		}
-		out += exprDebugString(p)
-	}
-	return out
-}
-
-// fuseDebugEnabled gates the window-trial diagnostics: with
-// Options.FuseDebug set, every failed fusion trial of at least four
-// candidates prints its width and first refusal to stderr. This is
-// the histogram workflow that localized both the K=4 unlock and the
-// memory64 window-starvation regressions. Set from Translate: a flag of
-// the package keeps fuseDebugf callable without threading a receiver
-// through every walk helper. If several translations run at the same
-// time, the last one to start decides what fuseDebugf prints for all.
-var fuseDebugEnabled atomic.Bool
-
-func fuseDebugf(format string, args ...interface{}) {
-	if fuseDebugEnabled.Load() {
-		fmt.Fprintf(os.Stderr, "wasm2go: fuse-debug: "+format+"\n", args...)
-	}
 }
 
 // constResolvable reports whether e will become an ArgConst: a
@@ -1395,8 +1201,7 @@ func (fb *fusedTreeBuilder) constValueOf(e ast.Expr) (int32, bool) {
 // the emitter's Const32 shape `int32(<lit>)` (goConstI32), a bare
 // literal, or either negated (intLitSigned). 64-bit conversions are
 // deliberately NOT accepted here — the window classifier must not
-// swallow int64 constants as int32 arguments; only the fused-loop
-// COUNTER analysis unwraps them (see loopConstValue).
+// swallow int64 constants as int32 arguments.
 func intConstValue(e ast.Expr) (int32, bool) {
 	if c, ok := e.(*ast.CallExpr); ok && len(c.Args) == 1 {
 		if id, ok := c.Fun.(*ast.Ident); ok && (id.Name == "int32" || id.Name == "uint32") {
@@ -1503,22 +1308,9 @@ func (sc *simdScalarizer) tryFuse(call *ast.CallExpr, prelude *[]ast.Stmt) (*ast
 // only when at least one cross-statement edge exists (otherwise the
 // per-statement fusion is just as good and creates fewer shapes).
 func (sc *simdScalarizer) tryFuseWindow(list []ast.Stmt, start int, prelude *[]ast.Stmt) (ast.Stmt, int, bool) {
-	return sc.tryFuseWindowEx(list, start, prelude, false)
-}
-
-// tryFuseWindowEx is tryFuseWindow with loop-mode extras: leading
-// interveners (statements before the first candidate) may join the
-// window, which the loop upgrade needs because an iteration's scale
-// chains precede its first load.
-func (sc *simdScalarizer) tryFuseWindowEx(list []ast.Stmt, start int, prelude *[]ast.Stmt, allowLeading bool) (ast.Stmt, int, bool) {
 	if sc.em.t.accessesHaveLines() {
 		return nil, 0, false
 	}
-	// allowLeading is set only by the loop fuser: the whole-body trial
-	// may treat clone-duplicated values as internal (see cloneInternal
-	// below) because the loop context guarantees each duplicate reads
-	// its own same-iteration definition.
-	loopMode := allowLeading
 	// Collect the candidate run. Quantized kernels interleave the fusable
 	// statements with pure scalar work (scale loads, float math), so a
 	// bounded number of provably safe statements may sit BETWEEN
@@ -1575,7 +1367,7 @@ func (sc *simdScalarizer) tryFuseWindowEx(list []ast.Stmt, start int, prelude *[
 				}
 			}
 		}
-		if (len(cands) == 0 && !allowLeading) || nInter >= maxInterveners {
+		if len(cands) == 0 || nInter >= maxInterveners {
 			break
 		}
 		st := list[i]
@@ -1591,17 +1383,6 @@ func (sc *simdScalarizer) tryFuseWindowEx(list []ast.Stmt, start int, prelude *[
 		fb := &fusedTreeBuilder{
 			sc: sc, varNode: map[string]int{}, varNodeHits: map[string]int{},
 			interDef: map[string]*ast.AssignStmt{},
-			// Loop upgrades need maximal scalar absorption: the wide
-			// chase resolves u16-deref/shift/mask chains (LUT indexes)
-			// into scalar nodes instead of opaque per-expression slots
-			// — a multi-accumulator body carries several such chains
-			// and blows the scalar cap otherwise. The per-append cap
-			// relaxes with it: the gather normalization retires those
-			// scalars after the walk, and the loop upgrade's own
-			// final-shape budget still enforces the hard bound.
-			// Window-only trials keep the historical shapes.
-			wideChase: loopMode,
-			capRelax:  loopMode,
 		}
 		var nodeOf []int
 		var inter []ast.Stmt
@@ -1649,18 +1430,7 @@ func (sc *simdScalarizer) tryFuseWindowEx(list []ast.Stmt, start int, prelude *[
 			fb.varNode[c.lhs.Name] = idx
 			nodeOf = append(nodeOf, idx)
 		}
-		// The authoritative slot bound lives at the intern point (see
-		// internFusedTree); reject early here only for the diagnosis
-		// message. Under capRelax the gather normalization has not run
-		// yet — it retires whole scalar chains — so the early bound
-		// waits for the post-rewrite shape.
-		if ok && !fb.capRelax && fb.intRegsUsed() > fusedMaxIntSlots {
-			ok = false
-			if fb.failWhy == "" {
-				fb.failWhy = fmt.Sprintf("int cap (final: %d slots)", fb.intRegsUsed())
-			}
-		}
-		if !ok || fb.varEdges == 0 || fb.readsCandVar {
+		if !ok || fb.varEdges == 0 || fb.readsCandVar || fb.intRegsUsed() > fusedMaxIntSlots {
 			continue
 		}
 		// A window variable is INTERNAL when the region consumes every
@@ -1693,18 +1463,8 @@ func (sc *simdScalarizer) tryFuseWindowEx(list []ast.Stmt, start int, prelude *[
 			if lastCand[name] != ci {
 				continue // superseded by a later reassignment
 			}
-			cloneInternal := loopMode &&
-				fb.varNodeHits[name] > 0 && sc.readCount[name] == sc.carryLoopReads[name]
-			if _, pairArg := fb.pairDedup[name]; sc.identCount[name] == 1+fb.varNodeHits[name] ||
-				(cloneInternal && !pairArg) {
-				// Internal: fully consumed by this window — either
-				// every semantic use sits here, or (loop-mode
-				// clone-tolerant form) every read function-wide lives
-				// inside a for body that redefines the name before
-				// reading it, i.e. the emitter's duplicated copies of
-				// this very loop, each satisfied by its own
-				// same-iteration definition.
-				continue
+			if sc.identCount[name] == 1+fb.varNodeHits[name] {
+				continue // internal: fully consumed by this window
 			}
 			if len(roots) == fusedMaxRoots {
 				rootsOverCap = true
@@ -1715,24 +1475,11 @@ func (sc *simdScalarizer) tryFuseWindowEx(list []ast.Stmt, start int, prelude *[
 			rootVars = append(rootVars, name)
 		}
 		if rootsOverCap || (len(roots) == 0 && !hasStore) {
-			if w >= 4 {
-				fuseDebugf("w=%d roots=%d overCap=%v", w, len(roots), rootsOverCap)
-			}
 			continue // over the root cap, or a window with no live output
 		}
 		roots = fb.fuseF16Gather(roots)
-		// The relaxed walk deferred the slot bound to here: the gather
-		// pass has now retired what it can, and an over-budget shape
-		// must not COMMIT (an interned tree past the register file
-		// fails to splice and falls back to a pure call per iteration).
-		if fb.capRelax && fb.intRegsUsed() > fusedMaxIntSlots {
-			continue
-		}
 		roots = fb.scheduleNodes(roots)
-		if pl := fb.peakLive(roots); pl > fusedPoolBudget-floatPoolCost(len(fb.floats)) {
-			if w >= 4 {
-				fuseDebugf("w=%d peakLive=%d budget=%d floats=%d roots=%d", w, pl, fusedPoolBudget-floatPoolCost(len(fb.floats)), len(fb.floats), len(roots))
-			}
+		if fb.peakLive(roots) > fusedPoolBudget-floatPoolCost(len(fb.floats)) {
 			continue // would exhaust the splice synthesizers' vector pool
 		}
 		if hasStore {
@@ -2062,11 +1809,6 @@ func (t *translator) fusedHelperDecls() []ast.Decl {
 	for _, tree := range t.fusedShapes.order {
 		out = append(out, fusedHelperDecl(tree, t.multiPackage))
 	}
-	if t.fusedLoops != nil {
-		for i, l := range t.fusedLoops.order {
-			out = append(out, fusedLoopDecl(t.fusedLoops.names[i], l, t.multiPackage))
-		}
-	}
 	return out
 }
 
@@ -2251,13 +1993,4 @@ func fusedHelperDecl(tree *simdfuse.Tree, multiPackage bool) *ast.FuncDecl {
 		},
 		Body: &ast.BlockStmt{List: body},
 	}
-}
-
-// fnNameForDebug names the function being scalarized for fusion
-// diagnostics; empty when unknown.
-func (sc *simdScalarizer) fnNameForDebug() string {
-	if sc == nil || sc.em == nil || sc.em.curFn == nil {
-		return ""
-	}
-	return sc.em.curFn.Name
 }

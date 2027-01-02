@@ -1,12 +1,11 @@
-;; cg_far_loops.wat — loops that load twice from each address, the shape whose
-;; address a fused loop keeps as a pointer. The memory has 2 GiB and a page,
-;; so that an address of 2^31 is inside it.
+;; cg_far_loops.wat — loops that load twice from each address. The memory has
+;; 2 GiB and a page, so that an address of 2^31 is inside it.
 (module
   (memory 32769)
   (func (export "poke") (param $p i32) (param $v i32)
     (i32.store (local.get $p) (local.get $v)))
 
-  ;; sum — no store, so that its range check can be made before the loop.
+  ;; sum — no store.
   (func (export "sum") (param $p i32) (param $n i32) (result i32)
     (local $acc v128)
     (loop $l
@@ -16,7 +15,7 @@
       (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
     (i32x4.extract_lane 0 (local.get $acc)))
 
-  ;; store — a store in the loop, so that each load has its range check.
+  ;; store — a store in the loop.
   (func (export "store") (param $p i32) (param $q i32) (param $n i32) (result i32)
     (local $acc v128)
     (loop $l

@@ -58,11 +58,11 @@ type ssaEmitter struct {
 	spinGuardEmitted bool
 
 	// The step budget (per function, see steps.go): the blocks where the
-	// function takes a step, whether it calls, and whether it keeps a
-	// count at all.
-	stepBlocks map[ssa.BlockID]bool
-	stepsCalls bool
-	stepsOn    bool
+	// function takes a step, whether it tests its count at its entry, and
+	// whether it keeps a count at all.
+	stepBlocks   map[ssa.BlockID]bool
+	stepsAtEntry bool
+	stepsOn      bool
 
 	// catchExcVar is the Go variable holding the *wasmExc currently being
 	// handled, set while the structured emitter renders an EH catch handler
@@ -84,8 +84,7 @@ type ssaEmitter struct {
 	// Reset per function.
 	simdCalls  map[*ast.CallExpr]simdCallMark
 	simdConsts map[*ast.CompositeLit]bool
-	// curFn is the function whose body is being emitted; the fusion
-	// pass names it in its diagnostics.
+	// curFn is the function whose body is being emitted.
 	curFn *ssa.Func
 
 	// untypedInts (per function) lets the emitter write integer
@@ -203,7 +202,7 @@ func (em *ssaEmitter) emitFuncBody(f *ssa.Func) (*ast.BlockStmt, error) {
 			Rhs: []ast.Expr{&ast.SelectorExpr{X: newID("m"), Sel: newID("M")}},
 		}
 		// The scalarizer's chases may consume EVERY inline access (a
-		// fused loop internalizes whole scale chains), leaving the
+		// fused region internalizes whole scale chains), leaving the
 		// hoisted base otherwise unused.
 		keep := &ast.AssignStmt{
 			Tok: token.ASSIGN,
@@ -736,6 +735,9 @@ func (em *ssaEmitter) blockValueStmts(f *ssa.Func, blk *ssa.Block, hoist map[ssa
 		}
 		out = em.maybeMemBaseRefresh(out, v)
 		out = em.stepsAfterCall(out, v)
+		if out, err = em.stepsAfterBulk(out, v, emit); err != nil {
+			return nil, err
+		}
 		em.markStmts(v, out[begin:]...)
 	}
 	return out, nil

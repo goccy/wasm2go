@@ -1,6 +1,7 @@
 package helpers
 
 import (
+	"errors"
 	"testing"
 )
 
@@ -61,6 +62,36 @@ func TestOnAgentEndTellsOfEachAgent(t *testing.T) {
 		}
 	}
 	ThreadsWait(m)
+}
+
+// A thread ends quietly with an end of the instance that says so, and with what
+// its waits panic with, whatever value the host gave EndAgents. Anything else is
+// a trap.
+func TestEndsThread(t *testing.T) {
+	type slice []string
+	end, uncomparable := errors.New("end"), any(slice{"end"})
+	for _, c := range []struct {
+		name   string
+		end, r any
+		want   bool
+	}{
+		{"an end that says so", nil, &instanceEnd{}, true},
+		{"the value of the host", "end", "end", true},
+		{"a value that is not comparable", uncomparable, uncomparable, true},
+		{"another one of its type", uncomparable, slice{"trap"}, false},
+		{"the error of the host", end, end, true},
+		{"a trap before the end", nil, "trap", false},
+		{"a trap after the end", "end", "trap", false},
+		{"an error after the end", end, errors.New("trap"), false},
+	} {
+		m := newMemModuleM(64)
+		if c.end != nil {
+			EndAgents(m, c.end)
+		}
+		if got := endsThread(m, c.r); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
+	}
 }
 
 // instanceEnd is a panic value that ends the instance, as the WASI host's

@@ -60,7 +60,9 @@ See [WASI runtime](wasi.md) for the full reference.
 ## CPU limits
 
 Translate with `-step-budget` (`Options.StepBudget`) and the module
-counts its steps: one per pass through a loop header, one per call.
+counts its steps: one per pass through a loop header, one per call, and one
+per 64 bytes or table entries that a bulk instruction such as `memory.fill`
+writes.
 
 | API | Effect |
 |---|---|
@@ -70,8 +72,9 @@ counts its steps: one per pass through a loop header, one per call.
 
 - **Deterministic**: the same calls with the same inputs take the same
   number of steps, unlike a timer.
-- **Cheap**: the count lives in a local variable and is tested only
-  where a step is taken; the budget is drawn in slices of 65536 steps.
+- **Cheap**: the count lives in a local variable and is tested only in
+  loops and where functions start; the budget is drawn in slices of 65536
+  steps.
 - **Preemptible**: taking a slice is also a point where the Go runtime
   can preempt the goroutine.
 
@@ -97,10 +100,11 @@ defer func() {
 m.Run() // panics with ErrInterrupted after ctx is done
 ```
 
-- **Steps, not time**: the stop comes within about 65536 more steps of
-  the code. A host function, `memory.atomic.wait` and a bulk memory
-  instruction such as `memory.fill` take no steps of their own, however
-  long they run.
+- **Steps, not time**: the code stops at the first test after its steps are
+  spent; an interrupt leaves it at most 65536 more. All bulk instructions
+  up to that test still run to their ends, however many steps they take. A
+  host function and `memory.atomic.wait` take no steps of their own,
+  however long they run.
 - **It stays until it stops a call**: the steps count across calls, so an
   interrupt that comes too late for one call stops a later one, not
   always the next.
@@ -113,5 +117,5 @@ m.Run() // panics with ErrInterrupted after ctx is done
   many steps, or at once in a `memory.atomic.wait`, possibly after the call
   of the host has ended, and so do later calls.
 
-Not available together with `-fuse-loops`; a function replaced by an
-[assembly override](asm-overrides.md) takes no steps.
+A function replaced by an [assembly override](asm-overrides.md) takes no
+steps.

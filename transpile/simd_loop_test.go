@@ -3,9 +3,8 @@ package transpile_test
 // End-to-end coverage for SIMD loop unrolling: the cg_simd_loop
 // fixture runs its counted loops at every trip count around the
 // unroll factor (remainder loop, exact multiples, below-factor trips)
-// and under every pass configuration — unrolling on and off, fusion
-// on and off — and all configurations must agree with the Go-side
-// reference sums.
+// and under every pass configuration, and all configurations must
+// agree with the Go-side reference sums.
 
 import (
 	"bytes"
@@ -283,16 +282,16 @@ func main() {
 		opts      transpile.Options
 		wantChase bool
 	}{
-		{"unroll+fuse", transpile.Options{SIMDUnroll: 4}, true},
-		{"loopfuse", transpile.Options{FuseLoops: true}, false},
-		{"unroll+loopfuse", transpile.Options{SIMDUnroll: 4, FuseLoops: true}, true},
-		{"unroll+loopfuse2", transpile.Options{SIMDUnroll: 4, FuseLoops: true, FuseLoopUnroll: 2}, true},
+		{"unroll", transpile.Options{SIMDUnroll: 4}, true},
 		{"nounroll", transpile.Options{}, false},
+		// With a step budget, the assembly comes from the compiler's
+		// listing, with fused regions.
+		{"steps", transpile.Options{StepBudget: true}, false},
+		{"unroll+steps", transpile.Options{SIMDUnroll: 4, StepBudget: true}, true},
 		// Loop outlining (threshold 2 = outline every eligible loop),
-		// alone and combined with unroll + loop fusion the way the
-		// production pipeline stacks them.
+		// alone and combined with unrolling.
 		{"outline", transpile.Options{OutlineMinValues: 2}, false},
-		{"outline+unroll+loopfuse", transpile.Options{OutlineMinValues: 2, SIMDUnroll: 4, FuseLoops: true}, false},
+		{"outline+unroll", transpile.Options{OutlineMinValues: 2, SIMDUnroll: 4}, false},
 	}
 	for _, cfg := range configs {
 		t.Run(cfg.name, func(t *testing.T) {

@@ -50,7 +50,7 @@ func TestA64Dot8Rewrite(t *testing.T) {
 	// The portable twin keeps the smull/sadalp form (no SDOT upgrade),
 	// which is the shape this test pins.
 	tree := fuseDot8Tree(false)
-	rt := a64Dot8Rewrite(tree, true, false)
+	rt := a64Dot8Rewrite(tree, true)
 	if rt == tree {
 		t.Fatal("eligible tree not rewritten")
 	}
@@ -85,7 +85,7 @@ func TestA64Dot8Rewrite(t *testing.T) {
 	if tree.Nodes[2].Op != "i16x8_extend_low_i8x16_s" {
 		t.Error("rewrite mutated the shared tree")
 	}
-	if same := a64Dot8Rewrite(fuseDot8Tree(true), false, false); same != nil && same.Nodes[2].Op != "i16x8_extend_low_i8x16_s" {
+	if same := a64Dot8Rewrite(fuseDot8Tree(true), false); same != nil && same.Nodes[2].Op != "i16x8_extend_low_i8x16_s" {
 		t.Error("root extend rewritten away")
 	}
 }
@@ -94,7 +94,7 @@ func TestA64Dot8Rewrite(t *testing.T) {
 // into one full 16-byte SDOT at the chain tail.
 func TestA64SdotRewrite(t *testing.T) {
 	tree := fuseDot8Tree(false)
-	rt := a64Dot8Rewrite(tree, false, false)
+	rt := a64Dot8Rewrite(tree, false)
 	if rt == tree {
 		t.Fatal("eligible tree not rewritten")
 	}
@@ -109,12 +109,6 @@ func TestA64SdotRewrite(t *testing.T) {
 	if args := rt.Nodes[8].Args; len(args) != 2 || args[0].Index != 0 || args[1].Index != 1 ||
 		args[0].Kind != simdfuse.ArgNode || args[1].Kind != simdfuse.ArgNode {
 		t.Errorf("node 8 args: %+v, want the byte loads", rt.Nodes[8].Args)
-	}
-	if a64TreeHasSdot(fuseDot8Tree(false), false, false) != true {
-		t.Error("a64TreeHasSdot disagrees with the rewrite")
-	}
-	if a64TreeHasSdot(fuseDot8Tree(true), false, false) {
-		t.Error("a64TreeHasSdot true for the unrewritable root-extend shape")
 	}
 }
 
@@ -172,7 +166,7 @@ func fuseDot8ChainTree() *simdfuse.Tree {
 
 func TestA64SdotRewriteChain(t *testing.T) {
 	tree := fuseDot8ChainTree()
-	rt := a64Dot8Rewrite(tree, false, false)
+	rt := a64Dot8Rewrite(tree, false)
 	if rt == tree {
 		t.Fatal("eligible tree not rewritten")
 	}
@@ -260,82 +254,5 @@ func TestA64SpliceFusedDot8RootExtend(t *testing.T) {
 	}
 	if body := b.String(); !strings.Contains(body, "sshll") {
 		t.Errorf("literal lowering expected when an extend is a root:\n%s", body)
-	}
-}
-
-// Fast-math mode: SDOT feeds on raw byte sources (no TBL) and the
-// mul-by-lane + add pair fuses into FMLA.
-func TestA64SpliceFusedFastMath(t *testing.T) {
-	var b strings.Builder
-	spliced, _, err := a64SpliceFused(&b, fuseDot8ChainTree(), nil, fastTestOffs, false)
-	if err != nil || !spliced {
-		t.Fatalf("spliced=%v err=%v", spliced, err)
-	}
-	body := b.String()
-	if strings.Contains(body, "// tbl v") {
-		t.Errorf("TBL emitted in fast mode:\n%s", body)
-	}
-	if got := strings.Count(body, "// sdot v"); got != 2 {
-		t.Errorf("want 2 sdot, got %d:\n%s", got, body)
-	}
-}
-
-func TestA64FmlaRewriteFast(t *testing.T) {
-	// mul_lane feeding an add: splat(f) * v + acc
-	tree := &simdfuse.Tree{
-		Name:      "simd_p_fxfma",
-		NumFloats: 1,
-		NumPairs:  2,
-		Nodes: []simdfuse.Node{
-			{Op: "f32x4_splat", Args: []simdfuse.Arg{{Kind: simdfuse.ArgFloat, Index: 0}}},
-			{Op: "f32x4_mul", Args: []simdfuse.Arg{
-				{Kind: simdfuse.ArgNode, Index: 0},
-				{Kind: simdfuse.ArgPairIn, Index: 0}}},
-			{Op: "f32x4_add", Args: []simdfuse.Arg{
-				{Kind: simdfuse.ArgPairIn, Index: 1},
-				{Kind: simdfuse.ArgNode, Index: 1}}},
-		},
-		Roots: []int{2},
-	}
-	var b strings.Builder
-	spliced, _, err := a64SpliceFused(&b, tree, nil, fastTestOffs, false)
-	if err != nil || !spliced {
-		t.Fatalf("spliced=%v err=%v", spliced, err)
-	}
-	// The fast accumulate is SCOPED to dot-kernel trees; a tree with
-	// no 8-bit dot keeps its IEEE mul + add.
-	body := b.String()
-	if strings.Contains(body, "// fmla v") {
-		t.Errorf("fmla leaked outside dot trees:\n%s", body)
-	}
-}
-
-// A dot tree with the scale tail: the mul-by-lane + add pair fuses
-// into FMLA under fast math.
-func TestA64FmlaRewriteDotTree(t *testing.T) {
-	base := fuseDot8ChainTree()
-	n := len(base.Nodes)
-	base.NumFloats = 1
-	base.NumPairs = 1
-	base.Nodes = append(base.Nodes,
-		simdfuse.Node{Op: "f32x4_convert_i32x4_s", Args: []simdfuse.Arg{{Kind: simdfuse.ArgNode, Index: n - 1}}}, // n
-		simdfuse.Node{Op: "f32x4_splat", Args: []simdfuse.Arg{{Kind: simdfuse.ArgFloat, Index: 0}}},              // n+1
-		simdfuse.Node{Op: "f32x4_mul", Args: []simdfuse.Arg{
-			{Kind: simdfuse.ArgNode, Index: n}, {Kind: simdfuse.ArgNode, Index: n + 1}}}, // n+2
-		simdfuse.Node{Op: "f32x4_add", Args: []simdfuse.Arg{
-			{Kind: simdfuse.ArgPairIn, Index: 0}, {Kind: simdfuse.ArgNode, Index: n + 2}}}, // n+3
-	)
-	base.Roots = []int{n + 3}
-	var b strings.Builder
-	spliced, _, err := a64SpliceFused(&b, base, nil, fastTestOffs, false)
-	if err != nil || !spliced {
-		t.Fatalf("spliced=%v err=%v", spliced, err)
-	}
-	body := b.String()
-	if !strings.Contains(body, "// fmla v") {
-		t.Errorf("no fmla in fast dot tree:\n%s", body)
-	}
-	if strings.Contains(body, "// fadd v") {
-		t.Errorf("unfused fadd survived:\n%s", body)
 	}
 }
