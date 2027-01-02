@@ -383,10 +383,12 @@ func a64SpliceFusedCore(b *strings.Builder, tree *simdfuse.Tree, pool *ConstPool
 					va = loc[a.Index].pool
 				}
 			case simdfuse.ArgPairIn:
+				// Not in v1..v3, where the scalar source may be. v0 is free: a
+				// value chained in it would be this operand.
 				lo, hi := pairRegs(a)
-				fmt.Fprintf(b, "\tFMOVD %s, F1\n", lo)
-				fmt.Fprintf(b, "\tVMOV %s, V1.D[1]\n", hi)
-				va = 1
+				fmt.Fprintf(b, "\tFMOVD %s, F0\n", lo)
+				fmt.Fprintf(b, "\tVMOV %s, V0.D[1]\n", hi)
+				va = 0
 			default:
 				return nil, false, fmt.Errorf("fused splice %s: malformed %s args", tree.Name, n.Op)
 			}
