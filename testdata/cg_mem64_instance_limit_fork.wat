@@ -5,7 +5,7 @@
 (module
   (import "wasip1_posix_extension" "proc_fork" (func $fork (param i64) (result i32)))
   (import "wasip1_posix_extension" "proc_wait" (func $wait (param i32 i32 i64) (result i32)))
-  (memory (export "memory") i64 1)
+  (memory (export "memory") i64 1 16)
   (func (export "run") (result i32)
     (local $rc i32)
     (local.set $rc (call $fork (i64.const 8)))
