@@ -18,7 +18,16 @@ import (
 //go:embed testdata/kernels.wasm
 var module []byte
 
-var names = []string{"scale_rows", "scale_columns", "colors", "transform", "quantize", "search", "hadamard", "predict", "blend"}
+var names = []string{
+	// With vectors, of kernels.c.
+	"scale_rows", "scale_columns", "colors", "transform", "quantize", "search", "hadamard", "predict", "blend",
+	// Without vectors, of scalar.c.
+	"calls", "sha256", "nbody", "matmul", "sieve", "sort", "hashtable", "interpreter", "strings", "mix64",
+}
+
+// rounds is how often a kernel repeats its work in a call. Some do not do the
+// same each time, so the test has the rounds of the benchmark.
+const rounds = 5
 
 // instance is the module in an engine, after its function setup.
 type instance struct {
@@ -102,6 +111,8 @@ func translated(testing.TB) instance {
 		"scale_rows": m.ScaleRows, "scale_columns": m.ScaleColumns, "colors": m.Colors,
 		"transform": m.Transform, "quantize": m.Quantize, "search": m.Search,
 		"hadamard": m.Hadamard, "predict": m.Predict, "blend": m.Blend,
+		"calls": m.Calls, "sha256": m.Sha256, "nbody": m.Nbody, "matmul": m.Matmul, "sieve": m.Sieve,
+		"sort": m.Sort, "hashtable": m.Hashtable, "interpreter": m.Interpreter, "strings": m.Strings, "mix64": m.Mix64,
 	}, m.Sum}
 }
 
@@ -112,7 +123,7 @@ func TestKernels(t *testing.T) {
 		in := engine.load(t)
 		for _, name := range names {
 			before := in.sum()
-			in.kernels[name](1)
+			in.kernels[name](rounds)
 			got := in.sum()
 			if got == before {
 				t.Errorf("%s of %s writes nothing", name, engine.name)
@@ -133,7 +144,7 @@ func BenchmarkKernels(b *testing.B) {
 			for _, name := range names {
 				b.Run("kernel="+name, func(b *testing.B) {
 					for b.Loop() {
-						in.kernels[name](5)
+						in.kernels[name](rounds)
 					}
 				})
 			}

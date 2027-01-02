@@ -77,9 +77,9 @@ test-spec-big-endian:
 	WASM2GO_SPEC_SUITE=$(BIN)/spec-suite go test -count=1 -exec 'env GOOS=linux GOARCH=s390x' \
 		-run '^(TestCommands|TestMemoryIsLittleEndian)$$' ./internal/spectest ./transpile
 
-# benchmark compares the speed of a translated module that computes with
-# vectors with that of wazero and wasmtime. Each engine has processes of its
-# own, which take turns: what else a process did before changes its times.
+# benchmark compares the speed of a translated module that computes with and
+# without vectors with that of wazero and wasmtime. Each engine has processes of
+# its own, which take turns: what else a process did before changes its times.
 benchmark:
 	rm -rf benchmark/kernels
 	mkdir benchmark/kernels

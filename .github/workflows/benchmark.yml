@@ -1,8 +1,11 @@
 name: Benchmark
 
-# The speed of translated vector code on real amd64 and arm64 machines, next to
-# that of other engines. The table is in the summary of the run. Nothing fails
-# because of a time: those of shared machines differ from run to run.
+# The speed of translated code, with and without vectors, on real amd64 and arm64
+# machines, next to that of other engines. The table is in the summary of the
+# run. Nothing fails because of a time: those of shared machines differ from run
+# to run. It runs for changes of the benchmark and of the assembly that the
+# translator writes itself; for other changes that matter to the speed, start it
+# by hand.
 on:
   workflow_dispatch:
   pull_request:
