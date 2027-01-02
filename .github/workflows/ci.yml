@@ -1,9 +1,22 @@
 name: CI
 
+# Only for a change of Go code, or of what it is built and tested with.
 on:
   push:
     branches: [main]
+    paths: &code
+      - "**.go"
+      - "**.go.txt" # embedded, as are the .s files
+      - "**.s"
+      - "**/go.mod"
+      - "**/go.sum"
+      - testdata/**
+      - Makefile
+      - .golangci.yml
+      - .github/workflows/ci.yml
+      - "!benchmark/**" # a module of its own, with a workflow of its own
   pull_request:
+    paths: *code
 
 # CI only reads the repository; grant the minimum token scope.
 permissions:

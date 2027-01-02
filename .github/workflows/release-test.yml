@@ -1,14 +1,27 @@
 name: Release test
 
-# Exercises the release pipeline on every pull request and main push
-# without publishing: it validates the GoReleaser configuration and
-# runs a publish-free dry-run build, so a broken release is caught on
-# the pull request rather than at tag time.
+# Exercises the release pipeline on the pull requests and main pushes
+# that change the code it builds or the pipeline, without publishing: it
+# validates the GoReleaser configuration and runs a publish-free dry-run
+# build, so a broken release is caught on the pull request rather than at
+# tag time.
 on:
   push:
     branches:
       - main
+    paths: &release
+      - "**.go"
+      - "**.go.txt" # embedded, as are the .s files
+      - "**.s"
+      - "**/go.mod"
+      - "**/go.sum"
+      - Makefile
+      - .goreleaser.yml
+      - .github/workflows/release-test.yml
+      - "!**_test.go"
+      - "!benchmark/**" # a module of its own
   pull_request:
+    paths: *release
 
 permissions:
   contents: read
