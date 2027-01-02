@@ -1053,7 +1053,7 @@ func buildPkg(
 		// what a splice can hold (transparent to callers), rather than
 		// aborting the whole bundle.
 		fallsBack := func(err error) bool {
-			return errors.Is(err, errUnsupportedDuff) || errors.Is(err, errUnsupportedJumpTable) || errors.Is(err, errSimdPairUnspliced)
+			return errors.Is(err, errUnsupportedDuff) || errors.Is(err, errUnsupportedJumpTable) || errors.Is(err, errFusedCapacity)
 		}
 		// emit writes the function: a body of its name alone, or a dispatch stub and
 		// one body per CPU level, most specific first, of which the last one tests

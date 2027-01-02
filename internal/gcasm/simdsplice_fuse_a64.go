@@ -52,13 +52,6 @@ func a64VecCopy(b *strings.Builder, dst, src int) error {
 	return nil
 }
 
-// errFusedCapacity marks a fused splice that exceeded this
-// architecture's register capacity: the transform keeps the helper
-// CALL instead of failing the build (the pure body is always
-// correct). Planned capacity normally prevents this; the arm64-pool
-// budget opt-in makes it expected on amd64.
-var errFusedCapacity = fmt.Errorf("fused splice capacity")
-
 // fusedLoc says where a node's result currently lives.
 type fusedLoc struct {
 	chained bool // still in v0, immediately consumed by the next node
@@ -211,8 +204,8 @@ func a64SpliceFusedCore(b *strings.Builder, tree *simdfuse.Tree, pool *ConstPool
 	// the stack, which this register-only splice cannot see (R16/R17
 	// are the linker temporaries, R18 the platform register). The
 	// producer enforces this at the intern point; re-check here so a
-	// miscounted signature degrades to the helper call instead of
-	// emitting a garbage-reading body.
+	// miscounted signature leaves the function to its Go body instead of
+	// emitting a garbage-reading one.
 	regErr := error(nil)
 	pairRegs := func(a simdfuse.Arg) (string, string) {
 		base := 1 + tree.NumScalars + 2*a.Index

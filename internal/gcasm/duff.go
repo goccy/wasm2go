@@ -26,12 +26,11 @@ var errUnsupportedDuff = errors.New("gcasm: DUFFZERO/DUFFCOPY pseudo-op unsuppor
 // whole bundle.
 var errUnsupportedJumpTable = errors.New("gcasm: jump table not reproducible in hand-written asm")
 
-// errSimdPairUnspliced routes a function containing a pair-form SIMD
-// call to the pure fallback on an architecture whose pair splice is not
-// implemented yet (amd64). The two-result pair signature has no
-// marshalling, so the call cannot be kept — but the pure Go body runs
-// the wrapper directly and stays correct.
-var errSimdPairUnspliced = errors.New("gcasm: pair-form SIMD call without a pair splice on this arch")
+// errFusedCapacity signals that a fused region needs more registers than its
+// splice has on this architecture. Like the duff case, Build routes the function
+// to its pure fallback: the call of the region cannot be kept, as its two-result
+// signature has no marshalling.
+var errFusedCapacity = errors.New("fused splice capacity")
 
 // hasDuffPseudo reports whether any instruction is a DUFFZERO/DUFFCOPY.
 func hasDuffPseudo(insns []Insn) bool {

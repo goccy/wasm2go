@@ -422,8 +422,8 @@ func TestSpliceFusedErrors(t *testing.T) {
 	}
 }
 
-// A signature whose pair block reaches past R15 must degrade to the
-// capacity error (helper call kept).
+// A signature whose pair block reaches past R15 must give the capacity
+// error.
 func TestA64SpliceFusedPairPastR15(t *testing.T) {
 	add := func(a, b simdfuse.Arg) simdfuse.Node {
 		return simdfuse.Node{Op: "i16x8_add", Args: []simdfuse.Arg{a, b}}
