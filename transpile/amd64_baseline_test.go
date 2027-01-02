@@ -45,8 +45,8 @@ func gcFeatureTest(op string) string {
 func requireAmd64Baseline(t *testing.T, files map[string][]byte) {
 	t.Helper()
 	for file, data := range files {
-		// The body of amd64.s is in the file it includes, with the
-		// instructions it repeats behind macros.
+		// The body of amd64.s is in the file it includes, with what its
+		// instructions repeat behind macros.
 		if filepath.Base(file) != "amd64.h" {
 			continue
 		}

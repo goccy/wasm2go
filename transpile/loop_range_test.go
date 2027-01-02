@@ -109,7 +109,8 @@ func TestFusedLoopOfFullMemory(t *testing.T) {
 		for _, files := range []map[string][]byte{res.Files, res.Sidecars, res.AuxFiles} {
 			for name, text := range files {
 				if strings.Contains(name, runtime.GOARCH) {
-					n += len(fusedLoopLabel.FindAll(text, -1))
+					asm, _ := testfixture.ExpandAsmMacros(string(text))
+					n += len(fusedLoopLabel.FindAllString(asm, -1))
 				}
 			}
 		}

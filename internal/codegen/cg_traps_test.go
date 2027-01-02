@@ -114,7 +114,8 @@ func TestMemGrowDropEmitsOnceNotTwice(t *testing.T) {
 		case strings.HasSuffix(name, ".s"):
 			// The file's text is in the .h file it includes.
 		case strings.HasSuffix(name, ".h"):
-			asmCallsPerArch[name] = strings.Count(string(data), "CALL ·memoryGrow(SB)")
+			asm, _ := testfixture.ExpandAsmMacros(string(data))
+			asmCallsPerArch[name] = strings.Count(asm, "CALL ·memoryGrow(SB)")
 		default:
 			pureGoCalls += strings.Count(string(data), "memoryGrow(m,")
 		}

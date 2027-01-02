@@ -99,14 +99,15 @@ func TestAsmMacrosAssembleSame(t *testing.T) {
 			if len(macros) == 0 {
 				continue
 			}
-			for k, body := range macros {
-				if isSymbolMacroBody(body) {
+			for k := range macros {
+				// The names that asmText gives in files this small are
+				// shorter.
+				if len(k) > 2 {
 					used[k[:2]] = true
-					continue
+				} else {
+					used["text"] = true
 				}
-				used["instruction"] = true
 			}
-			assertInstructionMacrosStandAlone(t, tc.fixture+"/"+name, string(data), macros)
 			pkgPath := importPath
 			if d := filepath.Dir(name); d != "." {
 				pkgPath += "/" + d
@@ -137,93 +138,22 @@ func TestAsmMacrosAssembleSame(t *testing.T) {
 			}
 		}
 	}
-	for _, stem := range []string{"Fn", "Hp", "To", "Tb", "Ts", "Ty", "Ls", "Po", "instruction"} {
+	for _, stem := range []string{"Fn", "Hp", "To", "Tb", "Ts", "Ty", "Ls", "Po", "text"} {
 		if !used[stem] {
-			t.Errorf("no file names a symbol by a %s macro; the fixtures no longer exercise it", stem)
+			t.Errorf("no file has a %s macro; the fixtures no longer exercise it", stem)
 		}
 	}
 }
 
-// isSymbolMacroBody reports whether a macro's body is a symbol (·gcasmH0,
-// runtime·arm64HasATOMICS, github·com∕user∕mod∕p3·Fn12) and not an
-// instruction: a symbol is one identifier that holds a "·", and no
-// instruction is (a mnemonic holds none, and an operand follows a
-// space or a tab).
-func isSymbolMacroBody(body string) bool {
-	return strings.Contains(body, "·") && !strings.ContainsAny(body, " \t")
-}
-
-// lexerIdentifiers returns every identifier the assembler's lexer could
-// read in text, found without asmIdentifiers, which the generator uses:
-// from each character that can start an identifier, the longest run of
-// identifier characters. (An identifier that starts inside a longer run
-// is one the lexer reads only after a number; taking those too costs
-// nothing here.)
-func lexerIdentifiers(text string) map[string]bool {
-	set := map[string]bool{}
-	rs := []rune(text)
-	for j := range rs {
-		if !testfixture.IsAsmIdentRune(rs[j], 0) {
-			continue
-		}
-		k := j + 1
-		for k < len(rs) && testfixture.IsAsmIdentRune(rs[k], k-j) {
-			k++
-		}
-		set[string(rs[j:k])] = true
-	}
-	return set
-}
-
-// assertInstructionMacrosStandAlone fails if the name of an instruction
-// macro of the file src stands anywhere but where compactAsm writes it:
-// as a whole instruction of a body (a line, or a part of one between
-// semicolons). A name inside an instruction, in a label, on a TEXT or
-// DATA line or in another macro's body would be an identifier of the file
-// that the preprocessor replaces by the macro's instruction. This is what
-// comparing the objects cannot show: ExpandAsmMacros replaces such an
-// identifier as the preprocessor does.
-func assertInstructionMacrosStandAlone(t *testing.T, file, src string, macros map[string]string) {
-	t.Helper()
-	instr := map[string]bool{}
-	for k, body := range macros {
-		if !isSymbolMacroBody(body) {
-			instr[k] = true
-		}
-	}
-	for k, body := range macros {
-		for id := range lexerIdentifiers(body) {
-			if instr[id] {
-				t.Errorf("%s: the body of macro %s holds the instruction macro %s", file, k, id)
-			}
-		}
-	}
-	for _, line := range strings.Split(src, "\n") {
-		if strings.HasPrefix(line, "#define ") {
-			continue
-		}
-		for _, part := range strings.Split(line, ";") {
-			if instr[part] {
-				continue
-			}
-			for id := range lexerIdentifiers(part) {
-				if instr[id] {
-					t.Errorf("%s: %q holds the instruction macro %s", file, part, id)
-				}
-			}
-		}
-	}
-}
-
-// TestInstructionMacrosExpandToSpelled: the instruction macros compactAsm
-// defines stand for the instructions they replace. The assembly of each
+// TestTextMacrosExpandToSpelled: the macros compactAsm defines stand for
+// what they replace, and replace nothing else. The assembly of each
 // fixture's bundle, with its macros expanded and one instruction to a
-// line again, is compacted with and without instruction macros; with its
-// macros expanded, the first text is the second. (Comparing a file's
-// object with the object of its own expansion, as
-// TestAsmMacrosAssembleSame does, cannot show a macro that is defined as
-// another instruction.)
-func TestInstructionMacrosExpandToSpelled(t *testing.T) {
+// line again, is compacted with and without macros; with its macros
+// expanded, the first text is the second. (Comparing a file's object with
+// the object of its own expansion, as TestAsmMacrosAssembleSame does,
+// cannot show a macro that is defined as something else, or that replaces
+// an identifier of the file.)
+func TestTextMacrosExpandToSpelled(t *testing.T) {
 	const importPath = "github.com/gentest/pkg"
 	named := 0
 	for _, fixture := range []string{"cg_indirect", "cg_memops", "cg_numerics", "cg_mem64"} {
@@ -249,12 +179,15 @@ func TestInstructionMacrosExpandToSpelled(t *testing.T) {
 			named += len(macros)
 			got, _ := testfixture.ExpandAsmMacros(macros.defines() + compacted)
 			if got = strings.TrimLeft(got, "\n"); got != spelled {
-				t.Errorf("%s/%s: the text with its instruction macros expanded is not the text without them", fixture, name)
+				t.Errorf("%s/%s: the text with its macros expanded is not the text without them", fixture, name)
+			}
+			if size := len(macros.defines() + compacted); size > len(spelled) {
+				t.Errorf("%s/%s: %d bytes with macros, %d without them", fixture, name, size, len(spelled))
 			}
 		}
 	}
 	if named == 0 {
-		t.Error("no instruction macro is defined; the fixtures no longer exercise them")
+		t.Error("no macro is defined; the fixtures no longer exercise them")
 	}
 }
 

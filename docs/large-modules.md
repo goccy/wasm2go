@@ -17,6 +17,7 @@ stay fast. All of it is automatic; there is no option to tune.
 | Structured Go needs a copy of a block that several paths join at | writes such a function in `goto` form, each block once |
 | A memory64 bounds check at every access multiplies the code | writes each check as one condition, leaves out those an earlier one implies, and keeps one trap stub per function in the assembly |
 | An assembly line per instruction costs two bytes of the binary's line table | joins a function's instructions on lines |
+| Assembly repeats the same instructions and operands over and over | names them by macros with short names, where that is shorter; the machine code is the same |
 | Data segments bloat the source | stores them in an embedded `data.bin` |
 
 ## Package chain
