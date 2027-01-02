@@ -90,8 +90,28 @@ func parse(r io.Reader, m *Module) (*Module, error) {
 	if err := m.validate(); err != nil {
 		return nil, err
 	}
+	m.forgetNonNull()
 	m.markLateSegments()
 	return m, nil
+}
+
+// forgetNonNull gives every reference the type that can be null: the
+// translation of the other one is the same. Go then has one type for functions
+// whose types differ only in that (see typesOfFunctions).
+func (m *Module) forgetNonNull() {
+	for _, ft := range m.Types {
+		for _, types := range [][]ValType{ft.Params, ft.Results} {
+			for i := range types {
+				types[i] &^= nonNull
+			}
+		}
+	}
+	for i := range m.Imports {
+		m.Imports[i].Global.Type &^= nonNull
+	}
+	for i := range m.Globals {
+		m.Globals[i].Type.Type &^= nonNull
+	}
 }
 
 // markLateSegments makes a segment passive whose place depends on an imported
@@ -255,28 +275,42 @@ func (m *Module) readValType(r io.ByteReader) (ValType, error) {
 	}
 	t := ValType(b)
 	if t.IsTypedRef() {
-		_, err = m.readHeapType(r)
-	} else if !t.isNumber() && !t.isAbstractRef() {
+		return m.readRefType(r, t)
+	}
+	if !t.isNumber() && !t.isAbstractRef() {
 		err = fmt.Errorf("unknown type %v", t)
 	}
 	return t, err
 }
 
+// readRefType reads the heap type after t, valRef or valRefNull, and returns
+// the type of both, which is t for a typed reference.
+func (m *Module) readRefType(r io.ByteReader, t ValType) (ValType, error) {
+	refs, typed, err := m.readHeapType(r)
+	if typed {
+		return t, err
+	}
+	if t == valRef {
+		refs |= nonNull
+	}
+	return refs, err
+}
+
 // readHeapType reads what a reference refers to, and returns the type of all
-// references to things of that kind.
-func (m *Module) readHeapType(r io.ByteReader) (ValType, error) {
+// references to things of that kind, and whether it is a type of the module.
+func (m *Module) readHeapType(r io.ByteReader) (refs ValType, typed bool, err error) {
 	heap, err := readSigned(r, 33)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if heap >= 0 { // the index of a type, which is one of functions
-		return ValFuncref, has("type", uint32(heap), len(m.Types))
+		return ValFuncref, true, has("type", uint32(heap), len(m.Types))
 	}
 	t := ValType(heap & 0x7f)
 	if heap < -0x40 || !t.isAbstractRef() {
-		return 0, fmt.Errorf("unknown heap type %d", heap)
+		return 0, false, fmt.Errorf("unknown heap type %d", heap)
 	}
-	return t, nil
+	return t, false, nil
 }
 
 func readLimits(r byteReader) (Limits, error) {
@@ -483,12 +517,6 @@ func parseGlobalSection(m *Module, r byteReader) error {
 		if err != nil {
 			return fmt.Errorf("global[%d] init: %w", i, err)
 		}
-		switch typ.Type { // nothing can read a global of another type of reference
-		case ValFuncref, ValExternref, ValExnref:
-			if expr[0] == OpGlobalGet {
-				return fmt.Errorf("global[%d] init: a reference of an imported global is not supported", i)
-			}
-		}
 		m.Globals = append(m.Globals, Global{Type: typ, Init: expr})
 	}
 	return nil
@@ -602,8 +630,8 @@ func readElementSegment(m *Module, r byteReader) (ElementSegment, error) {
 }
 
 // readElement reads an element of the type t, a constant expression if isExpr
-// and the index of a function if not. It returns the index of the function that
-// the element refers to, or NullElem.
+// and the index of a function if not. It returns what ElementSegment.FuncIdxs
+// has for it.
 func readElement(m *Module, r byteReader, t ValType, isExpr bool) (uint32, error) {
 	if !isExpr {
 		fn, err := readU32(r)
@@ -616,17 +644,23 @@ func readElement(m *Module, r byteReader, t ValType, isExpr bool) (uint32, error
 	if err != nil {
 		return 0, err
 	}
-	if ReadsGlobal(expr) {
-		return 0, fmt.Errorf("a reference of an imported global is not supported")
-	}
 	got, elem := ValFuncref, uint32(NullElem)
-	switch expr[0] {
-	case OpRefFunc:
+	global, isGlobal := constGlobal(expr)
+	switch {
+	case isGlobal:
+		g := m.globalType(global)
+		if g.Mutable {
+			return 0, fmt.Errorf("the global %d is mutable", global)
+		}
+		got, elem = g.Type, firstGlobalElem+global
+	case ReadsGlobal(expr):
+		return 0, errors.New("the result of an operator is no reference")
+	case expr[0] == OpRefFunc:
 		elem, _ = constFunc(expr)
 		if err := has("function", elem, int(m.NumImportedFuncs)+len(m.Functions)); err != nil {
 			return 0, err
 		}
-	case OpRefNull:
+	case expr[0] == OpRefNull:
 		got = ValType(expr[1])
 	default:
 		return 0, fmt.Errorf("opcode 0x%02x does not give a reference", expr[0])
@@ -808,7 +842,7 @@ func readConstExpr(m *Module, r byteReader) ([]byte, error) {
 			unknown = at
 			writeULEB(&buf, uint64(v))
 		case 0xd0: // ref.null t
-			t, err := m.readHeapType(r)
+			t, _, err := m.readHeapType(r)
 			if err != nil {
 				return nil, fmt.Errorf("const expr: %w", err)
 			}

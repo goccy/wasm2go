@@ -88,8 +88,7 @@ type inlineAnalysis struct {
 	fns   map[uint32]*fnInlineInfo
 	tails TailCalls
 	// refs has the functions that code and globals refer to. A table may
-	// hold them if changesTables, that is if code changes tables, or others
-	// than the instance have one.
+	// hold them if changesTables (see ChangesTables).
 	refs          []uint32
 	changesTables bool
 }
@@ -123,8 +122,9 @@ func analyzeModuleForInline(mod *wasm.Module) *inlineAnalysis {
 		return a.(*inlineAnalysis)
 	}
 	a := &inlineAnalysis{
-		fns:           make(map[uint32]*fnInlineInfo, len(mod.Functions)),
-		changesTables: slices.ContainsFunc(mod.TableSpace(), func(tab wasm.TableType) bool { return tab.Shared }),
+		fns: make(map[uint32]*fnInlineInfo, len(mod.Functions)),
+		changesTables: slices.ContainsFunc(mod.TableSpace(), func(tab wasm.TableType) bool { return tab.Shared }) ||
+			slices.ContainsFunc(mod.Elements, wasm.ElementSegment.ReadsGlobals),
 	}
 	for i := range mod.Functions {
 		idx := mod.NumImportedFuncs + uint32(i)
@@ -343,13 +343,13 @@ func (ls *lowerState) lowerInlineCall(funcIdx uint32, ft wasm.FuncType) error {
 		if err != nil {
 			return err
 		}
-		tb, err := r.ReadByte()
+		typ, err := r.ReadValType()
 		if err != nil {
 			return err
 		}
-		st := toSSAType(wasm.ValType(tb))
+		st := toSSAType(typ)
 		if st == ssa.TypeInvalid {
-			return fmt.Errorf("%w: inline fn%d: local type 0x%02x", ErrSSAUnsupported, funcIdx, tb)
+			return fmt.Errorf("%w: inline fn%d: local type %v", ErrSSAUnsupported, funcIdx, typ)
 		}
 		for j := uint32(0); j < count; j++ {
 			locals = append(locals, zeroValueOf(ls.b, st))

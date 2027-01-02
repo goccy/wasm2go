@@ -72,6 +72,9 @@ func (t *translator) elemExpr(fn uint32) ast.Expr {
 	if fn == wasm.NullElem {
 		return newID("nil")
 	}
+	if global, ok := wasm.ElemGlobal(fn); ok {
+		return t.globalRef(global)
+	}
 	return t.funcRef(fn)
 }
 
@@ -98,25 +101,25 @@ func (t *translator) passiveElementsRef(seg uint32) ast.Expr {
 
 // initPassiveElements returns the constructors' statements that set the fields
 // of the passive element segments. All instances share the elements, in
-// variables that it declares if emitDefs is set.
+// variables that it declares if emitDefs is set, unless one is the value of a
+// global.
 func (t *translator) initPassiveElements(emitDefs bool) []ast.Stmt {
 	var out []ast.Stmt
 	for i, elems := range t.passiveElements() {
-		name := fmt.Sprintf("elements%d", i)
-		if emitDefs {
-			list := &ast.CompositeLit{Type: &ast.ArrayType{Elt: newID("any")}}
-			for _, fn := range elems {
-				list.Elts = append(list.Elts, t.elemExpr(fn))
-			}
+		name := newID(fmt.Sprintf("elements%d", i))
+		list := &ast.CompositeLit{Type: &ast.ArrayType{Elt: newID("any")}}
+		for _, fn := range elems {
+			list.Elts = append(list.Elts, t.elemExpr(fn))
+		}
+		set := &ast.AssignStmt{Tok: token.ASSIGN, Lhs: []ast.Expr{t.passiveElementsRef(uint32(i))}, Rhs: []ast.Expr{name}}
+		if t.mod.Elements[i].ReadsGlobals() {
+			set.Rhs[0] = list
+		} else if emitDefs {
 			t.elemInitChunks = append(t.elemInitChunks, &ast.GenDecl{Tok: token.VAR, Specs: []ast.Spec{
-				&ast.ValueSpec{Names: []*ast.Ident{newID(name)}, Values: []ast.Expr{list}},
+				&ast.ValueSpec{Names: []*ast.Ident{name}, Values: []ast.Expr{list}},
 			}})
 		}
-		out = append(out, &ast.AssignStmt{
-			Tok: token.ASSIGN,
-			Lhs: []ast.Expr{t.passiveElementsRef(uint32(i))},
-			Rhs: []ast.Expr{newID(name)},
-		})
+		out = append(out, set)
 	}
 	return out
 }

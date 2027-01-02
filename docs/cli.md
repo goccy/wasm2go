@@ -73,8 +73,7 @@ as in position-independent modules. Every constructor copies such a data segment
 and the active ones after it, into the memory, also `NewWithMemory`;
 `NewFromSnapshot` has them in its memory. `InstallDataSegments` leaves them out.
 
-A module that starts threads cannot import a variable. The initial value of a
-global or of an element cannot be a reference of an imported global.
+A module that starts threads cannot import a variable.
 
 ## Function references
 
@@ -98,6 +97,15 @@ one that wasm2go translated, or a Go func of its own of that form, which it
 gets back as it is. A call through a table calls either. Where a table can hold
 them, the functions with such a call are Go code on every architecture, not
 assembly.
+
+A reference that cannot be null, such as `(ref func)` or `(ref extern)`, is an
+`any` as well. Nothing tells the host that it gives nil for one: the module then
+has a null reference there.
+
+A call through a table does not trap if the function's type differs from the
+type of the call only in the kind of a reference, such as `externref` for
+`funcref`, or in whether it can be null. Where the latter is so for a function
+that the module defines or imports, the module is refused.
 
 A typed reference, such as `(ref null $type)`, cannot be a parameter or a
 result of an import or an export, nor the value of an imported global.

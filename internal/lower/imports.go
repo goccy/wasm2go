@@ -29,6 +29,11 @@ func UsedImports(mod *wasm.Module, live func(funcIdx uint32) bool) (globals map[
 		if seg.Late() { // else it is in a table of the module, or empty
 			useTable(seg.TableIdx)
 		}
+		for _, elem := range seg.FuncIdxs {
+			if idx, ok := wasm.ElemGlobal(elem); ok {
+				useGlobal(idx)
+			}
+		}
 	}
 	for _, seg := range mod.Datas {
 		code = append(code, wasm.NewInstrReader(seg.Offset))

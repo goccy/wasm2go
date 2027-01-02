@@ -55,21 +55,29 @@ func (r *InstrReader) ReadS32() (int32, error) { return readS32(r) }
 func (r *InstrReader) ReadS33() (int64, error) { return readSigned(r, 33) }
 
 // ReadBlockType consumes a block type: -0x40 for none, the index of a function
-// type, or a value type, of a typed reference only the kind.
+// type, or a value type as ReadValType returns it.
 func (r *InstrReader) ReadBlockType() (int64, error) {
 	t, err := r.ReadS33()
-	if err == nil && t < 0 && ValType(t&0x7f).IsTypedRef() {
-		_, err = r.ReadS33() // the heap type
+	if err != nil || t >= 0 || !ValType(t&0x7f).IsTypedRef() {
+		return t, err
+	}
+	heap, err := r.ReadS33()
+	if heap < 0 {
+		t = heap
 	}
 	return t, err
 }
 
-// ReadValType consumes a value type, and returns of a typed reference only the
-// kind.
+// ReadValType consumes a value type. It returns of a typed reference only the
+// kind, and of another one that cannot be null the type of those that can.
 func (r *InstrReader) ReadValType() (ValType, error) {
 	b, err := r.ReadByte()
-	if err == nil && ValType(b).IsTypedRef() {
-		_, err = r.ReadS33() // the heap type
+	if err != nil || !ValType(b).IsTypedRef() {
+		return ValType(b), err
+	}
+	heap, err := r.ReadS33()
+	if heap < 0 {
+		b = byte(heap & 0x7f)
 	}
 	return ValType(b), err
 }

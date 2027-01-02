@@ -149,10 +149,10 @@ func TestParseInvalidBodies(t *testing.T) {
 		{"i64.trunc_sat_f64_s", "of the type f32, not f64", []byte{0x20, 2, 0xfc, 6, 0xa7, 0x0b}},
 		{"shuffle", "of the type i32, not v128", slices.Concat([]byte{0x20, 0, 0x20, 0, 0xfd, 0x0d}, make([]byte, 16), []byte{0xfd, 0x53, 0x0b})},
 		{"table.set", "of the type externref, not funcref", []byte{0x20, 0, 0xd0, externref, 0x26, 0, 0x20, 0, 0x0b}},
-		{"throw_ref", "of the type funcref, not exnref", []byte{0xd2, 1, 0x0a, 0x0b}},
+		{"throw_ref", "of the type non-null funcref, not exnref", []byte{0xd2, 1, 0x0a, 0x0b}},
 		{"ref.is_null", "of the type i32, not a reference", []byte{0x20, 0, 0xd1, 0x0b}},
 		{"select of two types", "a selection from i32 and i64", []byte{0x20, 0, 0x20, 1, 0x20, 0, 0x1b, 0x0b}},
-		{"select of references", "a selection from funcref and funcref", []byte{0xd2, 1, 0xd2, 1, 0x20, 0, 0x1b, 0xd1, 0x0b}},
+		{"select of references", "a selection from funcref and funcref", []byte{0xd0, funcref, 0xd0, funcref, 0x20, 0, 0x1b, 0xd1, 0x0b}},
 		{"select of two values", "a selection of 2 values", []byte{0x20, 0, 0x20, 0, 0x20, 0, 0x1c, 2, i32, i32, 0x0b}},
 		{"call_indirect through externref", "a call through a table of externref", []byte{0x20, 0, 0x20, 0, 0x11, 0, 1, 0x0b}},
 		{"tail call with other results", "a tail call with the results", []byte{0x12, 0, 0x0b}},
@@ -164,7 +164,7 @@ func TestParseInvalidBodies(t *testing.T) {
 		{"delegate in a block", "not in a try", []byte{0x02, empty, 0x18, 0, 0x20, 0, 0x0b}},
 		{"rethrow in a block", "the label is not of a catch", []byte{0x02, empty, 0x09, 0, 0x0b, 0x20, 0, 0x0b}},
 		{"catch clause of a label with other types", "a catch clause gives [i64]", []byte{0x02, i32, 0x1f, empty, 1, 0, 0, 0, 0x0b, 0x41, 0, 0x0b, 0x0b}},
-		{"catch clause with a reference", "a catch clause gives [i64 exnref]", []byte{0x02, i64, 0x1f, empty, 1, 1, 0, 0, 0x0b, 0x42, 0, 0x0b, 0xa7, 0x0b}},
+		{"catch clause with a reference", "a catch clause gives [i64 non-null exnref]", []byte{0x02, i64, 0x1f, empty, 1, 1, 0, 0, 0x0b, 0x42, 0, 0x0b, 0xa7, 0x0b}},
 		{"labels with different numbers of operands", "its labels take 0 and 1 operands", []byte{0x02, empty, 0x20, 0, 0x20, 0, 0x0e, 1, 0, 1, 0x0b, 0x20, 0, 0x0b}},
 		{"global that is not mutable", "not mutable", []byte{0x20, 0, 0x24, 0, 0x20, 0, 0x0b}},
 		{"elements in a table of another type", "elements of the type funcref in a table of externref", []byte{0x20, 0, 0x20, 0, 0x20, 0, 0xfc, 12, 0, 1, 0x20, 0, 0x0b}},
@@ -214,6 +214,80 @@ func TestParseInvalidBodies(t *testing.T) {
 		if err := parseBody(nil, code...); err == nil || !strings.Contains(err.Error(), "no memory") {
 			t.Errorf("without a memory: % x: %v", code, err)
 		}
+	}
+}
+
+// A reference that cannot be null is one that can, but not the other way round.
+// A local for one has no value before it is set, and after the block that sets
+// it.
+func TestParseNonNullReferences(t *testing.T) {
+	const ref, null, missing = 0x64, 0x63, "is not set"
+	// A module with the function [(ref extern) externref i32] -> [], which has the
+	// given code and the locals 3, 4 (ref extern), 5 (ref func) and 6 (ref 0), and
+	// a second one with a local 0 (ref extern). Both can call the function 2:
+	// [(ref extern)] -> [(ref func)].
+	parse := func(code, second []byte) (*wasm.Module, error) {
+		body := slices.Concat([]byte{3, 2, ref, externref, 1, ref, funcref, 1, ref, 0}, code, []byte{0x0b})
+		other := slices.Concat([]byte{1, 1, ref, externref}, second, []byte{0x0b})
+		return parseBytes(buildModule(
+			encodeSection(1, []byte{3, 0x60, 3, ref, externref, externref, i32, 0, 0x60, 0, 0, 0x60, 1, ref, externref, 1, ref, funcref}),
+			encodeSection(3, []byte{3, 0, 1, 2}),
+			encodeSection(4, []byte{1, funcref, 0, 0}),
+			encodeSection(13, []byte{1, 0, 1}),
+			encodeSection(10, slices.Concat([]byte{3, byte(len(body))}, body, []byte{byte(len(other))}, other,
+				[]byte{4, 0, 0xd2, 0, 0x0b})),
+		))
+	}
+	for _, tc := range []struct {
+		name string
+		want string // in the error, if there is one
+		code []byte
+	}{
+		{"parameter", "", []byte{0x20, 0, 0x1a}},
+		{"set", "", []byte{0x20, 0, 0x21, 3, 0x20, 3, 0x1a}},
+		{"tee", "", []byte{0x20, 0, 0x22, 3, 0x21, 4, 0x20, 3, 0x1a}},
+		{"set before a block", "", []byte{0x20, 0, 0x21, 3, 0x02, empty, 0x20, 3, 0x21, 3, 0x0b, 0x20, 3, 0x1a}},
+		{"set in both branches", "", []byte{0x20, 2, 0x04, empty, 0x20, 0, 0x22, 3, 0x1a, 0x05, 0x20, 0, 0x21, 3, 0x20, 3, 0x1a, 0x0b}},
+		{"reference to a type", "", []byte{0xd2, 0, 0x21, 6, 0x20, 6, 0x1a}},
+		{"function", "", []byte{0xd2, 0, 0x21, 5, 0x20, 5, 0xd1, 0x1a}},
+		{"result of a call", "", []byte{0x20, 0, 0x10, 2, 0x21, 5}},
+		{"result of a block", "", []byte{0x02, ref, externref, 0x20, 0, 0x0b, 0x21, 3}},
+		{"select", "", []byte{0x20, 0, 0x20, 0, 0x20, 2, 0x1c, 1, ref, externref, 0x21, 3}},
+		{"select with one that can be null", "", []byte{0x20, 0, 0x20, 1, 0x20, 2, 0x1c, 1, null, externref, 0x21, 1}},
+		{"where null is allowed", "", []byte{0x20, 0, 0x21, 1}},
+		{"reference to an exception", "", []byte{0x02, ref, exnref, 0x1f, empty, 1, 3, 0, 0x0b, 0x00, 0x0b, 0x1a}},
+		{"indirect call", "", []byte{0x20, 0, 0x20, 1, 0x20, 2, 0x20, 2, 0x11, 0, 0}},
+
+		{"not set", "the local 3, which cannot be null, " + missing, []byte{0x20, 3, 0x1a}},
+		{"other local set", "the local 4, which cannot be null, " + missing, []byte{0x20, 0, 0x21, 3, 0x20, 4, 0x1a}},
+		{"reference to a type not set", missing, []byte{0x20, 6, 0x1a}},
+		{"set in a block", missing, []byte{0x02, empty, 0x20, 0, 0x21, 3, 0x0b, 0x20, 3, 0x1a}},
+		{"set in an inner block", missing, []byte{0x02, empty, 0x02, empty, 0x20, 0, 0x21, 3, 0x0b, 0x20, 3, 0x1a, 0x0b}},
+		{"set in the other branch", missing, []byte{0x20, 2, 0x04, empty, 0x20, 0, 0x21, 3, 0x05, 0x20, 3, 0x1a, 0x0b}},
+		{"set in both branches before", missing, []byte{0x20, 2, 0x04, empty, 0x20, 0, 0x21, 3, 0x05, 0x20, 0, 0x21, 3, 0x0b, 0x20, 3, 0x1a}},
+		{"set in a try", missing, []byte{0x06, empty, 0x20, 0, 0x21, 3, 0x19, 0x20, 3, 0x1a, 0x0b}},
+		{"after a branch", missing, []byte{0x0f, 0x20, 3, 0x1a}},
+		{"local.set", "of the type externref, not non-null externref", []byte{0x20, 1, 0x21, 3}},
+		{"local.tee", "of the type externref, not non-null externref", []byte{0xd0, externref, 0x22, 0, 0x1a}},
+		{"call", "of the type externref, not non-null externref", []byte{0x20, 1, 0x10, 2, 0x1a}},
+		{"end of a block", "of the type externref, not non-null externref", []byte{0x02, ref, externref, 0x20, 1, 0x0b, 0x1a}},
+		{"operand of a select", "of the type externref, not non-null externref", []byte{0x20, 0, 0x20, 1, 0x20, 2, 0x1c, 1, ref, externref, 0x1a}},
+		{"result of a select", "of the type externref, not non-null externref", []byte{0x20, 0, 0x20, 0, 0x20, 2, 0x1c, 1, null, externref, 0x21, 0}},
+		{"function for a value of the host", "of the type non-null funcref, not non-null externref", []byte{0xd2, 0, 0x21, 3}},
+		{"select without a type", "a selection from non-null externref", []byte{0x20, 0, 0x20, 0, 0x20, 2, 0x1b, 0x1a}},
+	} {
+		m, err := parse(tc.code, nil)
+		if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+			t.Errorf("%s: % x: %v, want %q", tc.name, tc.code, err, tc.want)
+		}
+		if err == nil && !slices.Equal(m.Types[0].Params, []wasm.ValType{wasm.ValExternref, wasm.ValExternref, wasm.ValI32}) {
+			t.Errorf("%s: the parameters are %v", tc.name, m.Types[0].Params)
+		}
+	}
+	// What a function sets is not set in the next one.
+	_, err := parse([]byte{0x20, 0, 0x22, 3, 0x1a}, []byte{0x20, 0, 0x1a})
+	if err == nil || !strings.Contains(err.Error(), "function 1: opcode 0x20") {
+		t.Errorf("local of the second function: %v", err)
 	}
 }
 

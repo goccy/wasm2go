@@ -96,6 +96,11 @@ func TestParseInvalidDeclarations(t *testing.T) {
 	if err := parse(map[byte][]byte{9: {1, 4, 0x41, 0, 0x0b, 2, 0xd0, nullfuncref, 0x0b, 0xd2, 0, 0x0b}}); err != nil {
 		t.Errorf("a null of the type nullfuncref in a segment: %v", err)
 	}
+	// Other ways to write funcref, (ref null func), and a global of the type
+	// (ref func).
+	if err := parse(map[byte][]byte{4: {2, 0x63, funcref, 1, 1, 2, externref, 4, 1}, 6: {2, i32, 0, 0x23, 0, 0x0b, 0x64, funcref, 0, 0xd2, 1, 0x0b}}); err != nil {
+		t.Errorf("references to functions: %v", err)
+	}
 	for _, tc := range []struct {
 		want     string // in the error
 		sections map[byte][]byte
@@ -132,7 +137,9 @@ func TestParseInvalidDeclarations(t *testing.T) {
 		{"unknown type 0x78", map[byte][]byte{2: importing(3, 0x78, 0)}},
 		{"unknown type 0x00", map[byte][]byte{4: {2, funcref, 0, 1, 0, 0, 1}}},
 		{"global[0]: a typed reference", map[byte][]byte{6: {1, 0x64, 0, 0, 0xd2, 0, 0x0b}}},
-		{"elements of the type 0x63", map[byte][]byte{2: importing(1, 0x63, funcref, 0, 1)}},
+		{"elements of the type 0x63", map[byte][]byte{2: importing(1, 0x63, 0, 0, 1)}},
+		{"elements of the type non-null funcref", map[byte][]byte{4: {2, funcref, 0, 1, 0x64, funcref, 0, 1}}},
+		{"externref, not non-null externref", map[byte][]byte{6: {1, 0x64, externref, 0, 0xd0, externref, 0x0b}, 7: nil}},
 		{"elements of the type 0x64", map[byte][]byte{4: {2, funcref, 0, 1, 0x64, 0, 0, 1}}},
 		{"LEB128 integer overflow", map[byte][]byte{4: {2, funcref, 0, 1, 0x63, 0xf0, 0xff, 0xff, 0xff, 0xff, 0x7f, 0, 1}}}, // func, in a byte too many
 		{"EOF", map[byte][]byte{2: importing(3, i32)}},

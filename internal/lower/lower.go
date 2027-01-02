@@ -2385,13 +2385,13 @@ func setupLocals(b *ssa.FuncBuilder, fn wasm.Function, ft wasm.FuncType) ([]*ssa
 		if err != nil {
 			return nil, nil, err
 		}
-		t, err := r.ReadByte()
+		t, err := r.ReadValType()
 		if err != nil {
 			return nil, nil, err
 		}
-		st := toSSAType(wasm.ValType(t))
+		st := toSSAType(t)
 		if st == ssa.TypeInvalid {
-			return nil, nil, fmt.Errorf("%w: local block %d has unsupported type 0x%02x", ErrSSAUnsupported, i, t)
+			return nil, nil, fmt.Errorf("%w: local block %d has unsupported type %v", ErrSSAUnsupported, i, t)
 		}
 		for j := uint32(0); j < count; j++ {
 			locals = append(locals, zeroValueOf(b, st))

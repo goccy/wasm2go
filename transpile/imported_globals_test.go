@@ -251,6 +251,161 @@ wasm: table access out of bounds`
 	}
 }
 
+// The reference in an imported global can be an element of a table, in a segment
+// of any kind, and the initial value of another global. Each instance has the
+// reference that its host gives, whichever constructor makes it.
+func TestReferencesInImportedGlobals(t *testing.T) {
+	t.Parallel()
+	const wat = `(module
+  (import "env" "given" (global funcref)) ;; 0: wat2wasm takes no name of a global in an element
+  (import "env" "value" (global externref)) ;; 1
+  (import "env" "at" (global $at i32))
+  (import "env" "shared" (table $shared 2 funcref))
+  (memory 1)
+  (global funcref (global.get 0)) ;; 3
+  (global $own (mut externref) (global.get 1))
+  (table $funcs 4 funcref)
+  (table $values 2 externref)
+  (elem (table $funcs) (i32.const 0) funcref (global.get 0) (ref.func $one) (global.get 0))
+  (elem (table $values) (i32.const 1) externref (global.get 1))
+  (elem $passive funcref (ref.func $one) (global.get 0) (ref.null func))
+  (elem (table $shared) (global.get $at) funcref (global.get 0))
+  (global $id (mut i32) (i32.const 1))
+  (func $one (result i32) (global.get $id))
+  (func (export "call") (param i32) (result i32) (call_indirect $funcs (result i32) (local.get 0)))
+  (func (export "values") (result externref externref externref)
+    (table.get $values (i32.const 0)) (table.get $values (i32.const 1)) (global.get $own))
+  (func (export "set") (param externref i32)
+    (global.set $own (local.get 0)) (table.set $values (i32.const 0) (local.get 0)) (global.set $id (local.get 1)))
+  (func (export "init") (table.init $funcs $passive (i32.const 0) (i32.const 0) (i32.const 3)))
+  (func (export "get") (param i32) (result funcref) (table.get $funcs (local.get 0))))`
+	const src = `package main
+
+import (
+	"fmt"
+
+	"m64test/pkg"
+	"m64test/pkg/base"
+)
+
+type table = struct {
+	Elems []any
+	Max   uint32
+}
+
+type env struct {
+	given  any
+	value  string
+	at     int32
+	shared *table
+}
+
+func (e env) Given(*base.Module) any     { return e.given }
+func (e env) Value(*base.Module) any     { return e.value }
+func (e env) At(*base.Module) int32      { return e.at }
+func (e env) Shared(*base.Module) *table { return e.shared }
+
+func call(m *base.Module) {
+	for i := range int32(4) {
+		func() {
+			defer func() {
+				if recover() != nil {
+					fmt.Print("trap ")
+				}
+			}()
+			fmt.Print(pkg.Call(m, i), " ")
+		}()
+	}
+}
+
+func main() {
+	e := env{given: func() int32 { return 5 }, value: "a", shared: &table{make([]any, 2), 2}}
+	a := pkg.New(e)
+	// A function of a in another instance.
+	b := pkg.New(env{given: pkg.Get(a, 1), value: "b", at: 1, shared: e.shared})
+	c := pkg.NewWithMemory(e, make([]byte, pkg.InitialMemoryBytes), pkg.InitialMemoryBytes)
+	d := pkg.NewFromSnapshot(e, make([]byte, pkg.InitialMemoryBytes), pkg.InitialMemoryBytes, []uint64{1})
+	for i, m := range []*base.Module{a, b, c, d} {
+		call(m)
+		pkg.Init(m)
+		call(m)
+		fmt.Println(pkg.Values(m))
+		pkg.Set(m, i, int32(i)+10)
+		fmt.Println(pkg.Values(m))
+	}
+	fmt.Println(e.shared.Elems[0].(func() int32)(), e.shared.Elems[1].(interface{ Func() any }).Func().(func() int32)())
+}
+`
+	const want = `5 1 5 trap 1 5 trap trap <nil> a a
+0 a 0
+10 1 10 trap 1 10 trap trap <nil> b b
+1 b 1
+5 1 5 trap 1 5 trap trap <nil> a a
+2 a 2
+5 1 5 trap 1 5 trap trap <nil> a a
+3 a 3
+5 10`
+	// The last element of $funcs gets the value of the global 3: wat2wasm lets an
+	// element read no defined global.
+	bin := testfixture.WasmOf(t, wat)
+	active := []byte{0x23, 0, 0x0b, 0xd2, 0, 0x0b, 0x23, 0, 0x0b}
+	at := bytes.Index(bin, active)
+	if at < 0 {
+		t.Fatal("the module has no such segment")
+	}
+	bin[at+7] = 3
+	requireOfEachLayout(t, bin, src, want)
+}
+
+// The child of a fork has the references that the host gave its parent, also in
+// a module that changes no table.
+func TestForkWithReferencesInImportedGlobals(t *testing.T) {
+	t.Parallel()
+	const wat = `(module
+  (import "env" "given" (global funcref)) ;; 0
+  (import "wasip1_posix_extension" "proc_fork" (func $fork (param i32) (result i32)))
+  (import "wasip1_posix_extension" "proc_wait" (func $wait (param i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (table 1 funcref)
+  (elem (i32.const 0) funcref (global.get 0))
+  (func $call (result i32) (call_indirect (result i32) (i32.const 0)))
+  ;; what the function returns, and the exit code of the child
+  (func (export "run") (result i32 i32)
+    (call $call)
+    (drop (call $fork (i32.const 8)))
+    (drop (call $wait (i32.load (i32.const 8)) (i32.const 0) (i32.const 16)))
+    (i32.shr_u (i32.load (i32.const 16)) (i32.const 8)))
+  (func (export "__wasip1_posix_extension_fork_child") (result i32) (call $call)))`
+	const src = `package main
+
+import (
+	"fmt"
+
+	"m64test/pkg"
+)
+
+type env struct{ asked int32 }
+
+func (e *env) Given(*pkg.Module) any {
+	e.asked++
+	n := e.asked
+	return func() int32 { return n }
+}
+
+func main() {
+	cfg := pkg.HostWASIConfig()
+	cfg.Fork = pkg.CopyForker
+	e := &env{}
+	fmt.Println(pkg.NewWithWASI(pkg.NewWASI(cfg), e).Run())
+	fmt.Println(e.asked)
+}
+`
+	got := runMem64(t, buildMem64Bin(t, testfixture.WasmOf(t, wat), src, transpile.Options{}))
+	if want := "1 1\n2"; got != want {
+		t.Errorf("got %s, want %s", got, want)
+	}
+}
+
 // A host can give the child of a fork another global, at which its constructor
 // must not place elements: the fork fails with ENOSYS.
 func TestForkWithElementsAtImportedGlobal(t *testing.T) {
