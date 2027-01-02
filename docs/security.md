@@ -28,8 +28,9 @@ code instead, in three layers.
 - **memory64**: the limit is the declared maximum (up to 2^47 bytes), else
   `-memory64-max`, else 4 GiB. Each access compares its address with that constant; the
   guard covers its offset and width. Redundant compares are removed,
-  and a strided loop is compared once on entry. Measured cost on a
-  memory-heavy memory64 workload (Perl): 1.3%.
+  and a loop that stores at a stride is compared once on entry.
+  Measured cost on a memory-heavy memory64 workload (Perl), before
+  strided loads were compared in every iteration: 1.3%.
 - **Faults become traps**: an access outside the instance's own pages
   faults, and the export entry points turn the fault into one error,
   `wasm: memory access out of bounds`.

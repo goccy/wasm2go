@@ -12,9 +12,9 @@ import (
 )
 
 // TestMem64LoopEntryBounds pins the bounds of memory64 accesses in loops,
-// those whose loop's entry edges check their first address and leave the
-// later ones to the reservation's guard pages, and those that keep a
-// check of their own (see "Loop entry checks" in
+// stores whose loop's entry edges check their first address and leave the
+// later ones to the reservation's guard pages, and accesses, every load
+// among them, that keep a check of their own (see "Loop entry checks" in
 // internal/codegen/emit_memloop.go): a loop traps at the first access
 // that leaves memory, past memory.size and past the reservation's limit
 // alike; a first address far outside the reservation (2^40, 2^63, one
@@ -198,18 +198,20 @@ func TestMem64LoopEntryBoundsPlacement(t *testing.T) {
 		entry bool // the loop's entry edges check the accesses
 	}{
 		{"fill", true},
-		{"sum8", true},
-		{"sum64", true},
-		{"pages", true},
+		// Loads keep their checks: gc need not make a load it finds no
+		// use for (TestMem64LoopDeadLoad).
+		{"sum8", false},
+		{"sum64", false},
+		{"pages", false},
 		{"storefirst", false},
-		{"loadfirst", true},
+		{"loadfirst", false},
 		{"sum8while", false},
 		{"farstride", false},
 		{"down", false},
 		{"sometimes", false},
-		{"growing", true},
-		{"branchy", true},
-		{"rows", true},
+		{"growing", false},
+		{"branchy", false},
+		{"rows", false},
 	} {
 		head := fmt.Sprintf("\nfunc fn%d(", i)
 		start := strings.Index(src, head)
