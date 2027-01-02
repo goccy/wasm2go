@@ -347,11 +347,11 @@ func mergeF16StoreGroup(g *[4]lane16, bits *ssa.Value) bool {
 //
 //	simd_v128_f16x4_cvt_store(addr, off, W)
 //
-// so the conversion AND the store ride inside a fused region (and a
-// fused loop) instead of round-tripping the vector through a GPR
-// pair at the region boundary. Runs after MergeF16Stores; requires
-// the packed word to have no other use. wide selects the memory64
-// spelling: an i64 offset constant and the simd_m64_* helper.
+// so the conversion AND the store ride inside a fused region instead
+// of round-tripping the vector through a GPR pair at the region
+// boundary. Runs after MergeF16Stores; requires the packed word to
+// have no other use. wide selects the memory64 spelling: an i64 offset
+// constant and the simd_m64_* helper.
 func FuseF16CvtStores(f *ssa.Func, wide bool) bool {
 	uses := map[*ssa.Value]int{}
 	for _, b := range f.Blocks {

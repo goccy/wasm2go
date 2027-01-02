@@ -1,8 +1,7 @@
-;; simd_fused_loop_table.wat — a countdown loop the loop fusion turns into
-;; one assembly splice, whose scale is an f32 table entry the block's u16
-;; names: table[u16(p)] * f32(s) splats onto a v128 product. The table (at
-;; 65536) holds whatever the module stores into it; it is no f16
-;; conversion table.
+;; simd_scale_table.wat — a loop over blocks whose scale is an f32 table
+;; entry the block's u16 names: table[u16(p)] * f32(s) splats onto a v128
+;; product. The table (at 65536) holds whatever the module stores into it;
+;; it is no f16 conversion table.
 (module
   (memory (export "mem") 8)
   (func (export "settable") (param $i i32) (param $x f32)

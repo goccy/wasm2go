@@ -3,9 +3,6 @@ package transpile_test
 import (
 	"math/bits"
 	"testing"
-
-	"github.com/goccy/wasm2go/internal/testfixture"
-	"github.com/goccy/wasm2go/transpile"
 )
 
 // Constant offsets and addresses of 2^31 and more reach the memory they name
@@ -38,12 +35,13 @@ func main() {
 }
 `
 
-// A fused loop reads what the same loop in Go reads, at addresses past 2^31
+// A vector loop reads what the same loop in Go reads, at addresses past 2^31
 // too.
-func TestFarAddressesInFusedLoops(t *testing.T) {
+func TestFarAddressesInVectorLoops(t *testing.T) {
 	if bits.UintSize == 32 {
 		t.Skip("a memory of 2 GiB is more than a 32-bit CPU has room for")
 	}
+	t.Parallel()
 	for _, tc := range []struct{ fixture, calls string }{
 		{"cg_far_loops.wasm", `
 	for i := range int32(8) {
@@ -68,17 +66,12 @@ func TestFarAddressesInFusedLoops(t *testing.T) {
 `},
 	} {
 		t.Run(tc.fixture, func(t *testing.T) {
-			single, multi := requireSameAsPure(t, testfixture.Wasm(t, tc.fixture), transpile.Options{FuseLoops: true}, resultMain(tc.calls))
-			for _, asm := range []map[string]string{single, multi} {
-				if fused := fusedLoops(asm); fused != 2 {
-					t.Errorf("%d of the 2 loops are fused", fused)
-				}
-			}
+			requireVectorLoopOutput(t, tc.fixture, tc.calls)
 		})
 	}
 }
 
-// resultMain returns a program for requireSameAsPure that makes the calls on
+// resultMain returns a program for writeProgram that makes the calls on
 // a module m. Its function result prints what a call returns, or its trap.
 func resultMain(calls string) string {
 	return `package main

@@ -1,5 +1,5 @@
-;; cg_loop_range.wat — loops that are fused as whole, whose addresses may wrap
-;; at 2^32 to small ones. The memory is the largest one whose loops are fused,
+;; cg_vector_loop_range.wat — vector loops whose addresses may wrap at 2^32 to
+;; small ones. The memory is the largest one whose loads share a range test,
 ;; 2^32 - 2^17 bytes.
 (module
   (memory (export "memory") 65534 65534)
@@ -16,7 +16,7 @@
       (local.set $p (i32.add (local.get $p) (i32.const 48)))
       (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
     (i32x4.extract_lane 0 (local.get $acc)))
-  ;; ahead_store — the same with a store, so that each load has its range test.
+  ;; ahead_store — the same with a store.
   (func (export "ahead_store") (param $p i32) (param $q i32) (param $n i32) (result i32)
     (local $acc v128)
     (loop $l

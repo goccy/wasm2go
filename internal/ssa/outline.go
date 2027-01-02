@@ -9,8 +9,8 @@ import (
 //
 // gc's register allocator and the structured emitter both degrade on
 // giant translated functions: allocation quality collapses into spill
-// storms, and CFGs past the duplication budget fall to goto form where
-// loop fusion never fires. Outlining moves a whole natural loop into
+// storms, and CFGs past the duplication budget fall to goto form.
+// Outlining moves a whole natural loop into
 // its own function — the parent shrinks and the extracted body becomes
 // a small, structurable unit — without changing any observable
 // behaviour: the loop's boundary values become plain parameters and

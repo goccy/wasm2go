@@ -50,7 +50,7 @@ func countOps(nodes []simdfuse.Node) map[string]int {
 
 func TestA64CrossSdotRewrite(t *testing.T) {
 	tree := crossChainTree(a64EvenSel, a64OddSel, simdfuse.Arg{Kind: simdfuse.ArgPairIn, Index: 2})
-	rt := a64Dot8Rewrite(tree, false, false)
+	rt := a64Dot8Rewrite(tree, false)
 	ops := countOps(rt.Nodes)
 	if ops[a64OpSdotRaw] != 1 || ops[a64OpSdotRawAcc] != 1 {
 		t.Fatalf("raw sdot chain not built: %v", ops)
@@ -137,7 +137,7 @@ func TestA64CrossSdotRewriteRejectsWrongPattern(t *testing.T) {
 	// A non-even/odd control constant must leave the combine intact.
 	tree := crossChainTree([2]uint64{0x0706050403020100, 0x0f0e0d0c0b0a0908},
 		a64OddSel, simdfuse.Arg{Kind: simdfuse.ArgPairIn, Index: 2})
-	rt := a64Dot8Rewrite(tree, false, false)
+	rt := a64Dot8Rewrite(tree, false)
 	ops := countOps(rt.Nodes)
 	if ops[a64OpSdotRaw] != 0 || ops[a64OpSdotRawAcc] != 0 {
 		t.Fatalf("rewrite fired on wrong pattern: %v", ops)
@@ -151,7 +151,7 @@ func TestA64CrossSdotRewriteRejectsUnpairedSources(t *testing.T) {
 	// High chain's second leaf reads a DIFFERENT byte source: the
 	// chains are not pairwise-identical and must stay literal.
 	tree := crossChainTree(a64EvenSel, a64OddSel, simdfuse.Arg{Kind: simdfuse.ArgPairIn, Index: 1})
-	rt := a64Dot8Rewrite(tree, false, false)
+	rt := a64Dot8Rewrite(tree, false)
 	ops := countOps(rt.Nodes)
 	if ops[a64OpSdotRaw] != 0 || ops[a64OpSdotRawAcc] != 0 {
 		t.Fatalf("rewrite fired on unpaired chains: %v", ops)

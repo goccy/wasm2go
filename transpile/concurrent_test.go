@@ -30,7 +30,7 @@ func TestConcurrentTranslations(t *testing.T) {
 		"cg_indirect":         {},
 		"cg_mem64":            {Memory64InstanceLimit: true},
 		"cg_memops":           {},
-		"cg_simd_loop":        {SIMDUnroll: 4, FuseLoops: true},
+		"cg_simd_loop":        {SIMDUnroll: 4},
 		"cg_step_budget_eh":   {StepBudget: true},
 		"cg_wasi_proc_fork":   {PureOnly: true},
 	} {
