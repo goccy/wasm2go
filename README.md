@@ -178,6 +178,7 @@ func main() {
 | [Performance](docs/performance.md) | benchmarks and their conditions |
 | [Command-line reference](docs/cli.md) | every flag |
 | [Assembly overrides](docs/asm-overrides.md) | supplying hand-written assembly for an export |
+| [Rules for assembly](docs/assembly.md) | when wasm2go itself may write assembly |
 
 ## Development
 
