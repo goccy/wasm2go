@@ -3097,8 +3097,12 @@ func threadSpawn_m64(m *Module, arg int64) int32 {
 	return threadLaunch(m, func(child *Module, tid int32) { start(child, tid, arg) })
 }
 
-// ThreadsWait blocks until every spawned agent has returned. Hosts call it
-// before tearing an instance down; the guest never sees it.
+// ThreadsWait blocks until every thread that the code of m's instance started
+// has returned. It ends none: a thread returns by itself, or, once the guest has
+// ended the instance (proc_exit), at a memory.atomic.wait or a WASI call such as
+// fd_read. One that only computes runs on, unless an Interrupt of the step budget
+// stops it. A host calls it before it gives the memory back, while no code of the
+// instance runs but that of its threads.
 //
 //go:noinline
 func ThreadsWait(m *Module) { m.threads.wg.Wait() }
