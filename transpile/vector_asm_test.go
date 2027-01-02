@@ -1076,7 +1076,7 @@ func TestVectorAsmVet(t *testing.T) {
 			asmflags  string
 		}{
 			// As for a plugin, in which an access to what is global changes R15.
-			{"control", strings.TrimSuffix(controlWat, ")") + farVectors() + ")", 22, "-dynlink"},
+			{"control", strings.TrimSuffix(controlWat, ")") + farVectors() + ")", 23, "-dynlink"},
 			{"operations", operations, len(operationNames), ""},
 			{"scalars", scalars, len(scalarNames), ""},
 		} {
