@@ -531,7 +531,9 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 		// auto-derived mode — it is what lets the partitioner bin-pack
 		// on byte budget alone without paying for the call-graph DAG
 		// constraint.
-		return t.translateLinknameMulti()
+		res, err := t.translateLinknameMulti()
+		res.Notes = t.notes
+		return res, err
 	}
 
 	out := &ast.File{Name: newID(opts.Package)}
@@ -700,12 +702,14 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	if err := appendByteOrderFiles(res.Files, "", opts.Package, "_", bodyDecls); err != nil {
 		return Result{}, err
 	}
+	res.Notes = t.notes
 	res.FusedSimd = t.FusedTrees()
 	res.GoBodies = t.goBodies
 	res.VectorAsm = t.vectorAsm
 	res.Lines = t.lines
-	t.noteUnverifiedF16Tables()
-	res.Notes = t.notes
+	if err := t.warnUnverifiedF16Tables(); err != nil {
+		return Result{}, err
+	}
 	return res, nil
 }
 
@@ -987,12 +991,14 @@ type translator struct {
 	// (nil until the first f16TableOK query triggers the scan); a
 	// gather base covered by one verifies without any assertion.
 	runtimeTables []initStoreRegion
-	// notes collects Result.Notes.
-	notes []string
+	// f16Announced dedups the auto-detection log line per base.
+	f16Announced map[uint32]bool
 
 	// goBodies collects Result.GoBodies, and vectorAsm Result.VectorAsm.
 	goBodies  map[uint32]bool
 	vectorAsm map[string]map[uint32]*vecasm.Func
+	// notes collects Result.Notes.
+	notes []string
 	// operations has the functions for single operations, and operationOrder their
 	// keys as they were made (see operations.go).
 	operations     map[operationKey]*ssa.Func

@@ -23,6 +23,9 @@ package codegen
 // vectorized the conversion arithmetic inside the loop.
 
 import (
+	"fmt"
+	"os"
+
 	"github.com/goccy/wasm2go/internal/lower"
 	"github.com/goccy/wasm2go/internal/ssa"
 )
@@ -323,4 +326,17 @@ func simdStoreWidth(helper string) int64 {
 		return 1
 	}
 	return 0
+}
+
+// noteF16TableDetection logs the auto-detected verification once per
+// base, so pipelines see which address the rewrites keyed on.
+func (t *translator) noteF16TableDetection(base uint32) {
+	if t.f16Announced == nil {
+		t.f16Announced = map[uint32]bool{}
+	}
+	if t.f16Announced[base] {
+		return
+	}
+	t.f16Announced[base] = true
+	fmt.Fprintf(os.Stderr, "wasm2go: f16 table auto-detected at %d (runtime init-loop coverage)\n", base)
 }

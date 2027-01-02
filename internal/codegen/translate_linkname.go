@@ -382,8 +382,11 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 	if err := t.appendLinearMemoryFiles(files); err != nil {
 		return Result{}, err
 	}
-	t.noteUnverifiedF16Tables()
-	return Result{Files: files, Sidecars: sidecars, FusedSimd: t.FusedTrees(), GoBodies: t.goBodies, VectorAsm: t.vectorAsm, Lines: t.lines, Notes: t.notes}, nil
+	res := Result{Files: files, Sidecars: sidecars, FusedSimd: t.FusedTrees(), GoBodies: t.goBodies, VectorAsm: t.vectorAsm, Lines: t.lines}
+	if err := t.warnUnverifiedF16Tables(); err != nil {
+		return Result{}, err
+	}
+	return res, nil
 }
 
 // mainFileName returns the name of the main file of the package pkg: pkg.go, or
