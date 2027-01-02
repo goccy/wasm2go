@@ -14,9 +14,8 @@ import (
 // declare. The wasm spec permits sizes up to 4 GiB minus one, but
 // every section we actually accept (types, code, data, ...) fits
 // well below 256 MiB in practice; refusing larger payloads up front
-// blocks a maliciously-crafted u32 LEB128 from making the parser
-// allocate or read multi-gigabyte buffers before failing on a
-// downstream invariant.
+// keeps the parser from reading gigabytes of a crafted module before it
+// fails on a downstream invariant.
 const maxSectionPayload = 1 << 28 // 256 MiB
 
 // maxFuncTypeLen caps the number of the parameters of a function type, and of
@@ -25,11 +24,14 @@ const maxSectionPayload = 1 << 28 // 256 MiB
 // instruction can take and give as many operands.
 const maxFuncTypeLen = 1000
 
+// maxLocals caps the number of the locals of a function, its parameters among
+// them, as the WebAssembly JavaScript Interface does. A few bytes can declare
+// any number of them, and the translation takes memory for each.
+const maxLocals = 50_000
+
 // maxFunctionBody caps the byte size of a single function body in the
 // code section. The largest real-world wasm function (LLVM IR bundles,
-// generated SQL parsers) is far under 32 MiB; this guard blocks a
-// crafted LEB128 size field from forcing a multi-gigabyte allocation
-// before io.ReadFull would have truncated.
+// generated SQL parsers) is far under 32 MiB.
 const maxFunctionBody = 1 << 25 // 32 MiB
 
 // sectionOrder holds the ids of the sections in the order in which a module
@@ -50,6 +52,7 @@ func parse(r io.Reader, m *Module) (*Module, error) {
 	if err := readHeader(br); err != nil {
 		return nil, err
 	}
+	m.declaredFuncs = map[uint32]bool{}
 	order := sectionOrder
 	for {
 		id, err := br.ReadByte()
@@ -71,8 +74,8 @@ func parse(r io.Reader, m *Module) (*Module, error) {
 		if size > maxSectionPayload {
 			return nil, fmt.Errorf("section %d: payload size %d exceeds %d-byte safety cap", id, size, maxSectionPayload)
 		}
-		raw := make([]byte, size)
-		if _, err := io.ReadFull(br, raw); err != nil {
+		raw, err := readPayload(br, int(size))
+		if err != nil {
 			return nil, fmt.Errorf("section %d: read payload: %w", id, err)
 		}
 		sr := bytes.NewReader(raw)
@@ -92,6 +95,23 @@ func parse(r io.Reader, m *Module) (*Module, error) {
 	}
 	m.markLateSegments()
 	return m, nil
+}
+
+// readPayload reads the size bytes of a section. What it takes memory for grows
+// with the bytes that are there: a few bytes can state any size.
+func readPayload(r io.Reader, size int) ([]byte, error) {
+	raw := make([]byte, 0, min(size, 64<<10))
+	for {
+		n, err := io.ReadFull(r, raw[len(raw):cap(raw)])
+		raw = raw[:len(raw)+n]
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
+		if err != nil || len(raw) == size {
+			return raw, err
+		}
+		raw = append(make([]byte, 0, min(size, 16*len(raw))), raw...)
+	}
 }
 
 // markLateSegments makes a segment passive whose place depends on an imported
@@ -526,6 +546,9 @@ func parseExportSection(m *Module, r byteReader) error {
 			return err
 		}
 		m.Exports[i] = Export{Name: name, Kind: ExportKind(kind), Index: idx}
+		if ExportKind(kind) == ExportFunc {
+			m.declaredFuncs[idx] = true
+		}
 	}
 	return nil
 }
@@ -610,6 +633,7 @@ func readElement(m *Module, r byteReader, t ValType, isExpr bool) (uint32, error
 		if err != nil {
 			return 0, err
 		}
+		m.declaredFuncs[fn] = true
 		return fn, has("function", fn, int(m.NumImportedFuncs)+len(m.Functions))
 	}
 	expr, err := readConstExpr(m, r)
@@ -646,18 +670,14 @@ func parseCodeSection(m *Module, r *bytes.Reader) error {
 		return fmt.Errorf("code section count %d != function section count %d", n, len(m.Functions))
 	}
 	for i := uint32(0); i < n; i++ {
-		size, err := readU32(r)
+		body, err := readByteVec(r)
 		if err != nil {
-			return err
-		}
-		if size > maxFunctionBody {
-			return fmt.Errorf("code[%d]: body size %d exceeds %d-byte cap", i, size, maxFunctionBody)
-		}
-		m.Functions[i].Offset = uint32(int(r.Size()) - r.Len())
-		body := make([]byte, size)
-		if _, err := io.ReadFull(r, body); err != nil {
 			return fmt.Errorf("code[%d]: %w", i, err)
 		}
+		if len(body) > maxFunctionBody {
+			return fmt.Errorf("code[%d]: body size %d exceeds %d-byte cap", i, len(body), maxFunctionBody)
+		}
+		m.Functions[i].Offset = uint32(int(r.Size()) - r.Len() - len(body))
 		m.Functions[i].Body = body
 	}
 	return nil
@@ -818,6 +838,7 @@ func readConstExpr(m *Module, r byteReader) ([]byte, error) {
 			if err != nil {
 				return nil, err
 			}
+			m.declaredFuncs[v] = true
 			writeULEB(&buf, uint64(v))
 		default:
 			return nil, fmt.Errorf("const expr: unsupported opcode 0x%02x", op)

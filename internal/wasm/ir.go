@@ -353,6 +353,10 @@ type Module struct {
 	// nil unless ParseDWARF read the module.
 	DWARF map[string][]byte
 
+	// declaredFuncs are the functions that ref.func may name: those that an
+	// export, an element or the value of a global does.
+	declaredFuncs map[uint32]bool
+
 	// Convenience: number of imported funcs (= count of Imports with Kind==ImportFunc).
 	// Function index space is [imported funcs ...] then Functions[i].
 	NumImportedFuncs   uint32

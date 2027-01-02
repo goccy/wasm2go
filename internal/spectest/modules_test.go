@@ -166,8 +166,4 @@ var knownModules = outcomes{
 			"core/return_call": {175}, "core/return_call_indirect": {460},
 		},
 	},
-	{
-		reason: "translated: ref.func of a function that no declaration of the module refers to",
-		lines:  map[string][]int{"core/ref_func": {109, 113, 117}},
-	},
 }

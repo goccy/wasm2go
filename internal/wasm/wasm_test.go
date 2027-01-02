@@ -2,11 +2,14 @@ package wasm_test
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"math"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/goccy/wasm2go/internal/testfixture"
 	"github.com/goccy/wasm2go/internal/wasm"
@@ -551,11 +554,44 @@ func TestParseErrorTruncatedSectionSize(t *testing.T) {
 
 // TestParseErrorTruncatedSectionPayload verifies that a truncated section payload returns an error.
 func TestParseErrorTruncatedSectionPayload(t *testing.T) {
-	// Claim 100 bytes of payload for section 1 but provide none.
-	data := append(wasmHeader, 0x01, 100)
-	_, err := parseBytes(data)
-	if err == nil {
-		t.Fatal("expected error for truncated section payload, got nil")
+	// Claim 100 bytes of payload for section 1 but provide none, or 99.
+	for _, there := range []int{0, 99} {
+		_, err := parseBytes(slices.Concat(wasmHeader, []byte{0x01, 100}, make([]byte, there)))
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Errorf("%d of 100 bytes: %v, want io.ErrUnexpectedEOF", there, err)
+		}
+	}
+}
+
+// The size that a section states takes no memory: only its bytes do.
+func TestParseSectionSizeTakesNoMemory(t *testing.T) {
+	bin := slices.Concat(wasmHeader, []byte{0x01, 0x80, 0x80, 0x80, 0x80, 0x01}, make([]byte, 10)) // 256 MiB
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := parseBytes(bin)
+	runtime.ReadMemStats(&after)
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("%v, want io.ErrUnexpectedEOF", err)
+	}
+	if n := after.TotalAlloc - before.TotalAlloc; n > 1<<20 {
+		t.Errorf("10 of 256 MiB took %d bytes of memory", n)
+	}
+}
+
+// A section larger than the first bytes that the parser takes memory for
+// arrives as it is.
+func TestParseLargeSection(t *testing.T) {
+	const name = "\x06.debug"
+	for _, size := range []int{64 << 10, 64<<10 + 1, 3 << 20} {
+		payload := []byte("\x0a.debug_str")
+		for i := len(payload); i < size; i++ {
+			payload = append(payload, byte(i*7>>3))
+		}
+		bin := buildModule(encodeSection(0, payload), encodeSection(0, []byte(name)))
+		m, err := wasm.ParseDWARF(iotest.HalfReader(bytes.NewReader(bin)))
+		if err != nil || !bytes.Equal(m.DWARF[".debug_str"], payload[11:]) {
+			t.Errorf("%d bytes do not arrive: %v", size, err)
+		}
 	}
 }
 

@@ -129,3 +129,16 @@ m.Run() // panics with ErrInterrupted after ctx is done
 
 A function replaced by an [assembly override](asm-overrides.md) takes no
 steps.
+
+## Limits of a module
+
+The translator refuses a module with a section of more than 256 MiB, a
+function body of more than 32 MiB, a function type with more than 1000
+parameters or results, or a function with more than 50,000 locals, its
+parameters included. It takes memory for the bytes of the module that are
+there, not for the sizes that the module states.
+
+Small modules can still need much: the translator takes memory for each local of
+a function at each of its loops, more than 1 GB for 50,000 locals and 100 loops,
+which fit into a few hundred bytes. Limit the memory and the time of a process
+that translates modules you do not trust.
