@@ -55,18 +55,7 @@ func spinGuardHeaders(f *ssa.Func) map[ssa.BlockID]int {
 	if f == nil || f.Entry == nil {
 		return nil
 	}
-	idom := ssa.Dominators(f)
-	dominates := func(a, b *ssa.Block) bool {
-		for cur := b; cur != nil; cur = idom[cur.ID] {
-			if cur == a {
-				return true
-			}
-			if cur == f.Entry {
-				break
-			}
-		}
-		return a == f.Entry
-	}
+	dominates := ssa.Dominance(f)
 
 	// Natural loop bodies, merged per header: every back-edge b→h
 	// (h dominating b) contributes the blocks that reach b without

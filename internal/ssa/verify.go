@@ -192,25 +192,13 @@ func Verify(f *Func) error {
 
 // verifyUseDominance checks SSA use-before-def / dominance invariants.
 func verifyUseDominance(f *Func) error {
-	idom, rpoNum := computeDominators(f)
+	dominates := Dominance(f)
 	// defBlock maps each value to the block it is defined in.
 	defBlock := map[ValueID]*Block{}
 	for _, b := range f.Blocks {
 		for _, v := range b.Values {
 			defBlock[v.ID] = b
 		}
-	}
-	// dominates reports whether block a dominates block b.
-	dominates := func(a, b *Block) bool {
-		for x := b; x != nil; x = idom[x.ID] {
-			if x == a {
-				return true
-			}
-			if x == idom[x.ID] {
-				break // reached entry's self-idom
-			}
-		}
-		return false
 	}
 
 	for _, b := range f.Blocks {
@@ -265,96 +253,7 @@ func verifyUseDominance(f *Func) error {
 			}
 		}
 	}
-	_ = rpoNum
 	return nil
-}
-
-// computeDominators returns the immediate-dominator map (idom) and a
-// reverse-postorder numbering, using the Cooper-Harvey-Kennedy
-// iterative algorithm. idom[entry] == entry.
-//
-// computeDominators returns the immediate-dominator map (idom) and a
-// reverse-postorder numbering, using the Cooper-Harvey-Kennedy iterative
-// algorithm. idom[entry] == entry.
-//
-// EH needs no special case here: branch-based exception handling reaches
-// every handler through a real CFG edge (the check-and-branch after a call
-// that may raise), so handlers are ordinary blocks.
-func computeDominators(f *Func) (idom map[BlockID]*Block, rpoNum map[BlockID]int) {
-	// Reverse-postorder via iterative DFS.
-	var post []*Block
-	seen := map[BlockID]bool{}
-	type frame struct {
-		b *Block
-		i int
-	}
-	stack := []frame{{f.Entry, 0}}
-	seen[f.Entry.ID] = true
-	for len(stack) > 0 {
-		top := &stack[len(stack)-1]
-		if top.i < len(top.b.Succs) {
-			s := top.b.Succs[top.i].Block
-			top.i++
-			if !seen[s.ID] {
-				seen[s.ID] = true
-				stack = append(stack, frame{s, 0})
-			}
-			continue
-		}
-		post = append(post, top.b)
-		stack = stack[:len(stack)-1]
-	}
-	// rpo = reverse of post.
-	rpo := make([]*Block, len(post))
-	for i, b := range post {
-		rpo[len(post)-1-i] = b
-	}
-	rpoNum = map[BlockID]int{}
-	for i, b := range rpo {
-		rpoNum[b.ID] = i
-	}
-
-	idom = map[BlockID]*Block{}
-	idom[f.Entry.ID] = f.Entry
-
-	intersect := func(a, b *Block) *Block {
-		for a != b {
-			for rpoNum[a.ID] > rpoNum[b.ID] {
-				a = idom[a.ID]
-			}
-			for rpoNum[b.ID] > rpoNum[a.ID] {
-				b = idom[b.ID]
-			}
-		}
-		return a
-	}
-
-	changed := true
-	for changed {
-		changed = false
-		for _, b := range rpo {
-			if b == f.Entry {
-				continue
-			}
-			var newIdom *Block
-			for _, pe := range b.Preds {
-				p := pe.Block
-				if idom[p.ID] == nil {
-					continue // pred not yet processed
-				}
-				if newIdom == nil {
-					newIdom = p
-				} else {
-					newIdom = intersect(p, newIdom)
-				}
-			}
-			if newIdom != nil && idom[b.ID] != newIdom {
-				idom[b.ID] = newIdom
-				changed = true
-			}
-		}
-	}
-	return idom, rpoNum
 }
 
 func blockID(b *Block) BlockID {

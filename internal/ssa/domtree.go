@@ -142,8 +142,10 @@ func iterativeDom(root *Block, succs func(*Block) []*Block, all []*Block) (map[B
 			if b == root {
 				continue
 			}
+			// From the last one, as intersect goes up from the later of two
+			// blocks: from the first, it would go all the way up for each.
 			var nd *Block
-			for _, p := range preds[b.ID] {
+			for _, p := range slices.Backward(preds[b.ID]) {
 				if idom[p.ID] == nil {
 					continue
 				}
@@ -162,22 +164,37 @@ func iterativeDom(root *Block, succs func(*Block) []*Block, all []*Block) (map[B
 	return idom, rpo
 }
 
+// Dominance returns a function that reports whether a dominates b: whether
+// every way from the entry to b leads through a. Each block dominates itself,
+// and an unreachable block has nothing else to do with any block.
+func Dominance(f *Func) func(a, b *Block) bool {
+	idom, order := DominatorTree(f)
+	// In order every block comes after its dominator: from the end, the sizes
+	// of the subtrees add up, and from the start, each block gets the numbers
+	// from first to next for its subtree, the first of them for itself.
+	size := make(map[BlockID]int, len(order))
+	for _, b := range slices.Backward(order[1:]) {
+		size[b.ID]++
+		size[idom[b.ID].ID] += size[b.ID]
+	}
+	first := map[BlockID]int{f.Entry.ID: 1}
+	next := map[BlockID]int{f.Entry.ID: 2}
+	for _, b := range order[1:] {
+		up := idom[b.ID].ID
+		first[b.ID] = next[up]
+		next[up] += size[b.ID]
+		next[b.ID] = first[b.ID] + 1
+	}
+	return func(a, b *Block) bool {
+		return a == b || first[a.ID] <= first[b.ID] && first[b.ID] < next[a.ID]
+	}
+}
+
 // BackEdges returns the CFG back-edges: an edge src→dst where dst
 // dominates src. In a reducible CFG every cycle has exactly one such
 // edge and dst is that loop's header.
 func BackEdges(f *Func) [][2]*Block {
-	idom := Dominators(f)
-	dominates := func(a, b *Block) bool {
-		for x := b; x != nil; x = idom[x.ID] {
-			if x == a {
-				return true
-			}
-			if idom[x.ID] == x {
-				break
-			}
-		}
-		return false
-	}
+	dominates := Dominance(f)
 	var edges [][2]*Block
 	for _, b := range f.Blocks {
 		for _, e := range b.Succs {
@@ -240,18 +257,7 @@ func InnermostLoops(f *Func) map[BlockID]*Block {
 // dominates source). Structured-control wasm always lowers to a
 // reducible CFG; an irreducible result would signal a lowering bug.
 func IsReducible(f *Func) bool {
-	idom := Dominators(f)
-	dominates := func(a, b *Block) bool {
-		for x := b; x != nil; x = idom[x.ID] {
-			if x == a {
-				return true
-			}
-			if idom[x.ID] == x {
-				break
-			}
-		}
-		return false
-	}
+	dominates := Dominance(f)
 	// DFS; classify edges. A retreating edge whose target does not
 	// dominate its source means irreducibility.
 	const (

@@ -97,20 +97,7 @@ func RecognizeF16Store(f *ssa.Func) bool {
 	if len(groups) == 0 {
 		return false
 	}
-	idom := ssa.Dominators(f)
-	dominates := func(a, b *ssa.Block) bool {
-		for b != nil {
-			if b == a {
-				return true
-			}
-			p := idom[b.ID]
-			if p == b {
-				return false
-			}
-			b = p
-		}
-		return false
-	}
+	dominates := ssa.Dominance(f)
 	changed := false
 	for _, W := range order {
 		g := groups[W]
