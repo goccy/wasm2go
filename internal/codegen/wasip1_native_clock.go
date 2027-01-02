@@ -20,7 +20,6 @@ import _ "unsafe" // for go:linkname
 //     macOS's CLOCK_MONOTONIC supplies a MonotonicClock of its own that
 //     reads it.
 //   - Windows: the interrupt time (QueryInterruptTime).
-//   - AIX: CLOCK_REALTIME, the one the Go runtime counts by there.
 func HostMonotonicClock() func() uint64 {
 	return func() uint64 { return uint64(runtimeNanotime()) }
 }

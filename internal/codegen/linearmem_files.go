@@ -40,6 +40,18 @@ var linearMemMmapSrc string
 //go:embed helpers/linearmem_other.go
 var linearMemOtherSrc string
 
+// linearMemBigEndianSrc keeps the output from building for a big-endian CPU: the
+// code reads and writes the linear memory, which is little-endian, in the byte
+// order of the CPU, so it would compute wrong values there. The constraint names
+// all big-endian CPUs that Go has ports to. The undefined name is there to be
+// read in the compiler's error.
+const linearMemBigEndianSrc = `//go:build mips || mips64 || ppc64 || s390x
+
+package helpers
+
+var _ = a_big_endian_CPU_would_read_the_wasm_memory_wrongly
+`
+
 // appendLinearMemoryFiles adds the allocation runtime to the output tree of
 // a module with linear memory, next to the Module struct (base/ in
 // multi-package output).
@@ -52,15 +64,16 @@ func (t *translator) appendLinearMemoryFiles(files map[string][]byte) error {
 		dir, pkg = "base/", "base"
 	}
 	for name, src := range map[string]string{
-		"linearmem_guard.go":   linearMemGuardSrc,
-		"linearmem_posix.go":   linearMemPosixSrc,
-		"linearmem_windows.go": linearMemWindowsSrc,
-		"linearmem_norace.go":  linearMemNoRaceSrc,
-		"linearmem_race.go":    linearMemRaceSrc,
-		"linearmem_heap.go":    linearMemHeapSrc,
-		"linearmem_mmap.go":    linearMemMmapSrc,
-		"linearmem_other.go":   linearMemOtherSrc,
-		"linearmem_limit.go":   t.linearMemoryLimitFile(pkg),
+		"linearmem_guard.go":     linearMemGuardSrc,
+		"linearmem_posix.go":     linearMemPosixSrc,
+		"linearmem_windows.go":   linearMemWindowsSrc,
+		"linearmem_norace.go":    linearMemNoRaceSrc,
+		"linearmem_race.go":      linearMemRaceSrc,
+		"linearmem_heap.go":      linearMemHeapSrc,
+		"linearmem_mmap.go":      linearMemMmapSrc,
+		"linearmem_other.go":     linearMemOtherSrc,
+		"linearmem_bigendian.go": linearMemBigEndianSrc,
+		"linearmem_limit.go":     t.linearMemoryLimitFile(pkg),
 	} {
 		content, err := runtimeSource([]byte(strings.Replace(src, "package helpers", "package "+pkg, 1)))
 		if err != nil {

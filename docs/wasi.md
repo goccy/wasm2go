@@ -7,7 +7,7 @@ module. This page is the reference for configuring it.
 | | |
 |---|---|
 | Dependencies | Go standard library only (`os`, `time`, `syscall`, `net`) |
-| Platforms | every `GOOS` Go supports (linux, darwin, freebsd, netbsd, openbsd, dragonfly, solaris, illumos, aix, windows) |
+| Platforms | every `GOOS` Go supports but plan9, with a little-endian CPU (linux, darwin, freebsd, netbsd, openbsd, dragonfly, solaris, illumos, windows) |
 | Default | the guest gets **nothing** of the host: see [Defaults](#defaults) |
 | Entry points | `NewWASI(cfg WASIConfig)`, then `NewWithWASI(wasi)` |
 
@@ -345,9 +345,8 @@ on Linux, the BSDs, Solaris and illumos; `mach_absolute_time` on macOS,
 which is `CLOCK_UPTIME_RAW` and not `CLOCK_MONOTONIC` (it stands still
 while the system sleeps, and the two part by the time the system has
 slept: an embedder whose guest is to read macOS's `CLOCK_MONOTONIC`
-supplies a `MonotonicClock` of its own that reads it); the interrupt
-time (`QueryInterruptTime`) on Windows; and `CLOCK_REALTIME`, the one
-the Go runtime counts by there, on AIX.
+supplies a `MonotonicClock` of its own that reads it); and the
+interrupt time (`QueryInterruptTime`) on Windows.
 
 ## Signals (`Signals`)
 

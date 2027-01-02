@@ -27,7 +27,7 @@ flowchart LR
 | **[Builds at any size](docs/large-modules.md)** | Modules of tens of megabytes are split into a chain of packages automatically, which bounds the Go compiler's peak memory. Dead functions are dropped. |
 | **[Fast `go build` and `golangci-lint`](docs/large-modules.md#assembly-bodies)** | On arm64 and amd64, function bodies ship as assembly precompiled by the Go compiler itself, so tools do not parse millions of lines: lint **36.5 s → 3.3 s**. |
 | **[Native speed, instant start](docs/performance.md)** | No engine compiles the module at start-up, and a call into it is a Go function call: up to **81×** faster than a wasm runtime on short calls. |
-| **[POSIX-grade WASI](docs/wasi.md)** | A native WASI preview1 runtime is generated with the module: files, sockets, `fork`/`exec`, signals and threads. It builds for every `GOOS`. |
+| **[POSIX-grade WASI](docs/wasi.md)** | A native WASI preview1 runtime is generated with the module: files, sockets, `fork`/`exec`, signals and threads. It builds for every `GOOS` but `plan9`, for little-endian CPUs. |
 | **Modern WebAssembly** | SIMD and relaxed SIMD, threads and atomics, exception handling, memory64, bulk memory. |
 | **No dependencies** | Generated code imports only the Go standard library. |
 
@@ -42,7 +42,7 @@ generation time, so what ships is just Go.
 |---|---|---|
 | Start-up | compiles the module in every process: 4.67 s for a 13 MB module | no compile step: 0.56 s for the same module |
 | Calling the module | crosses a host/guest boundary | a Go function call |
-| Native code | compiler on amd64 and arm64, interpreter elsewhere | every `GOARCH` Go supports |
+| Native code | compiler on amd64 and arm64, interpreter elsewhere | every little-endian `GOARCH` Go supports |
 | Unused code | the whole module is loaded | dropped at generation time and by the Go linker |
 | Many instances | each pays for its own memory | [copy-on-write](docs/memory-sharing.md) from one image |
 | Stopping a guest | context cancellation closes the module | [deterministic step budget](docs/security.md#cpu-limits) and `Interrupt()` |
@@ -133,6 +133,11 @@ m := mymodule.NewWithWASI(mymodule.NewWASI(mymodule.WASIConfig{
 ```
 
 All flags: [docs/cli.md](docs/cli.md).
+
+The generated code runs on every little-endian CPU that Go supports. For a
+big-endian one (`mips`, `mips64`, `ppc64` and `s390x`) a module that has a
+memory or imports WASI does not compile: the code accesses the memory, which
+wasm defines as little-endian, in the byte order of the CPU.
 
 ### As a library
 

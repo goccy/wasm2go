@@ -77,9 +77,7 @@ func mapLinearMemory(fd, length, flags int) ([]byte, error) {
 // anonymous memory and leaves the pages as they were when it fails. darwin's
 // MADV_DONTNEED keeps what the pages hold, so there fresh pages are mapped
 // over them (MAP_FIXED), which replaces them in one step and, when it fails,
-// leaves the old ones in place. Only darwin's mmap system call takes its
-// arguments in registers on every 64-bit host this file builds for (linux
-// s390x reads them from memory), so Linux never makes it.
+// leaves the old ones in place.
 func zeroLinearPages(b []byte) bool {
 	if !guardedLinearMemory {
 		// No reservation is made here.
