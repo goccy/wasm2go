@@ -175,6 +175,47 @@ The memory of a module that starts threads cannot be linked, nor can a shared
 memory (the threads proposal). Instances of one module can have a shared memory
 together: see [Copy-on-write instances](memory-sharing.md#several-instances-on-one-shared-memory).
 
+## Modules for dynamic linking
+
+A module that a linker made with `-shared` uses a part of the memory and of the
+table of another module. The host says where these parts begin, by the imports
+`__memory_base` and `__table_base`. How large they have to be is in the module's
+section `dylink.0`, and the package of a module with that section has it as
+constants:
+
+```go
+const (
+	DylinkMemorySize  = 184 // bytes
+	DylinkMemoryAlign = 64  // __memory_base is a multiple of it
+	DylinkTableSize   = 2   // elements
+	DylinkTableAlign  = 1   // __table_base is a multiple of it
+)
+```
+
+The host finds that much room in the memory, for instance with the allocator of
+the module that has it, sets it to zero, and appends elements to the table:
+
+```go
+// ma is translated with -entry-exports memory,__indirect_function_table,aligned_alloc,...
+at := ma.AlignedAlloc(side.DylinkMemoryAlign, side.DylinkMemorySize)
+if at == 0 {
+	panic("no room in the memory")
+}
+clear(ma.Memory()[at:][:side.DylinkMemorySize])
+table := ma.IndirectFunctionTable()
+for len(table.Elems)%side.DylinkTableAlign != 0 {
+	table.Elems = append(table.Elems, nil)
+}
+e := env{main: ma, memory: at, table: int32(len(table.Elems))}
+table.Elems = append(table.Elems, make([]any, side.DylinkTableSize)...)
+ms := side.NewWithLinkedMemory(e, ma.LinkedMemory())
+```
+
+It also does the rest of the work of a dynamic linker: it gives the module the
+functions and the variables that it imports, and calls
+`__wasm_apply_data_relocs`, and then `__wasm_call_ctors` or `_initialize`, as far
+as the module exports them.
+
 ## Shared tags
 
 A tag that an instance has together with the host, or with other instances, is

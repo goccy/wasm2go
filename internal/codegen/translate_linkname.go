@@ -154,6 +154,7 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 	}
 	mainDecls = append(mainDecls, exportDecls...)
 	mainDecls = append(mainDecls, t.emitSidecarDecls()...)
+	mainDecls = append(mainDecls, t.emitDylink()...)
 	t.nameExports(exports, slices.Concat(mainDecls,
 		t.emitWasmFnForwards(chunkMain, linknameForwardBare), t.emitNamedSymbolForwards(chunkMain)))
 	t.resolveImportNames(append([]ast.Decl{moduleStruct}, mainDecls...))

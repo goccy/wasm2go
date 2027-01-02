@@ -353,6 +353,9 @@ type Module struct {
 	// nil unless ParseDWARF read the module.
 	DWARF map[string][]byte
 
+	// Dylink is nil for a module without a section dylink.0 that gives sizes.
+	Dylink *Dylink
+
 	// Convenience: number of imported funcs (= count of Imports with Kind==ImportFunc).
 	// Function index space is [imported funcs ...] then Functions[i].
 	NumImportedFuncs   uint32
@@ -360,6 +363,15 @@ type Module struct {
 	NumImportedMems    uint32
 	NumImportedGlobals uint32
 	NumImportedTags    uint32
+}
+
+// Dylink has the sizes of the section dylink.0. A module that imports
+// __memory_base takes so many bytes from there on of a memory that other modules
+// use as well, and one that imports __table_base so many elements of a table. Both
+// bases are multiples of their alignments.
+type Dylink struct {
+	MemorySize, MemoryAlign uint32
+	TableSize, TableAlign   uint32
 }
 
 // FuncImport returns the import of the function at the given function

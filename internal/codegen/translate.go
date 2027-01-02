@@ -611,6 +611,7 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 
 	// //go:embed declarations for data sidecars (if any).
 	out.Decls = append(out.Decls, t.emitSidecarDecls()...)
+	out.Decls = append(out.Decls, t.emitDylink()...)
 	t.nameExports(exports, out.Decls)
 	t.resolveImportNames(out.Decls)
 
