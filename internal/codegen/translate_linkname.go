@@ -84,9 +84,12 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 
 	// The helper serving an internally handled import may be referenced only
 	// by an export or an element slot, which the main pass (Step 4) emits
-	// after base's helpers are fixed; register it here.
+	// after base's helpers are fixed; register it here. Without a memory
+	// nothing uses it, nor one whose argument has another type than the
+	// module's thread-spawn (threadsError).
 	for _, imp := range t.mod.Imports {
-		if imp.Kind == wasm.ImportFunc && importHandledInternally(imp) {
+		if importHandledInternally(imp) && len(t.mod.MemorySpace()) > 0 &&
+			threadSpawnArg64(t.mod.Types[imp.TypeIdx]) == t.threadStartArg64() {
 			t.useHelper(t.internalImportHelper(imp))
 		}
 	}
