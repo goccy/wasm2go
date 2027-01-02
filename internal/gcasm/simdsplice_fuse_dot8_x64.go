@@ -35,7 +35,7 @@ import (
 //
 // The rewrite runs on a local copy of the tree at splice time; every
 // absorbed node becomes a no-op placeholder (a64OpElided) so node
-// indices stay stable for roots and loop-carried bookkeeping.
+// indices stay stable for roots.
 // portable (the baseline-ISA twin body) suppresses it, so a non-AVX2
 // host runs the literal SSE path.
 const (
@@ -135,7 +135,7 @@ func x64Dot8Rewrite(tree *simdfuse.Tree, portable bool) (*simdfuse.Tree, bool) {
 		var leaves []x64HalfDot
 		var adds []int
 		// The chain may carry AT MOST ONE non-dot value — the running
-		// accumulator (a loop-carried pair input, or any prior node) the
+		// accumulator (a pair input, or any prior node) the
 		// kernels fold each chunk into. It rides the rebuilt chain like
 		// any other leaf; i32 adds are associative, so its position is
 		// free.

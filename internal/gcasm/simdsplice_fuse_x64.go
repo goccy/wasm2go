@@ -14,7 +14,6 @@ package gcasm
 import (
 	"fmt"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -34,8 +33,8 @@ var x64FusedResultRegs = []string{"AX", "BX", "CX", "DI", "SI", "R8", "R9", "R10
 
 // x64FusedIntArg names integer-argument slot pos: a register, or the
 // ABIInternal stack-sequence operand. Overflow slots here are always
-// 8-byte pair halves — scalars, the counter and stride deltas are
-// register-resident by the codegen caps — so the sequence is uniform.
+// 8-byte pair halves — scalars are register-resident by the codegen
+// caps — so the sequence is uniform.
 // maxOut is the transform's outgoing-area shift (stack operands sit
 // above it after the frame rewrite).
 func x64FusedIntArg(pos, maxOut int) string {
@@ -43,27 +42,6 @@ func x64FusedIntArg(pos, maxOut int) string {
 		return x64FusedArgRegs[pos]
 	}
 	return fmt.Sprintf("%d(SP)", 8*(pos-len(x64FusedArgRegs))+maxOut)
-}
-
-// x64FusedResultLoc names integer-result slot pos (sizes sz in bytes,
-// natural alignment). The stack results area follows the stack
-// arguments, pointer-aligned.
-func x64FusedResultLocs(sizes []int, argStackBytes, maxOut int) []string {
-	locs := make([]string, len(sizes))
-	seq := (argStackBytes + 7) &^ 7
-	intN := 0
-	for i, sz := range sizes {
-		if intN < len(x64FusedResultRegs) {
-			locs[i] = x64FusedResultRegs[intN]
-			intN++
-			continue
-		}
-		al := sz
-		seq = (seq + al - 1) &^ (al - 1)
-		locs[i] = fmt.Sprintf("%d(SP)", seq+maxOut)
-		seq += sz
-	}
-	return locs
 }
 
 var (
@@ -140,7 +118,7 @@ func x64SpliceFused(b *strings.Builder, tree *simdfuse.Tree, pool *ConstPool, of
 		return false, false, err
 	}
 	hoffs := x64HoistMem(b, offs, tree, 1+tree.NumScalars+2*tree.NumPairs)
-	loc, needsTrap, err := x64SpliceFusedCore(b, tree, pool, hoffs, nil, nil, 0, true, portable, maxOut)
+	loc, needsTrap, err := x64SpliceFusedCore(b, tree, pool, hoffs, portable, maxOut)
 	if err != nil {
 		return false, false, err
 	}
@@ -175,17 +153,9 @@ func x64FusedProlog(b *strings.Builder, tree *simdfuse.Tree, offs *ModuleOffsets
 	return nil
 }
 
-// x64SpliceFusedCore is the parameterized node-body emitter; see the
-// arm64 twin for the carried/reserve/extraIntArgs contract.
-func x64SpliceFusedCore(b *strings.Builder, tree *simdfuse.Tree, pool *ConstPool, offs *ModuleOffsets,
-	carried map[int]int, reserve []int, extraIntArgs int, skipProlog bool, portable bool, maxOut int) ([]fusedLoc, bool, error) {
-	if !skipProlog {
-		if err := x64FusedProlog(b, tree, offs); err != nil {
-			return nil, false, err
-		}
-	} else if tree.NeedsMem && offs == nil {
-		return nil, false, fmt.Errorf("fused splice %s: no Module offsets", tree.Name)
-	}
+// x64SpliceFusedCore emits the node body; the caller emitted the
+// prologue.
+func x64SpliceFusedCore(b *strings.Builder, tree *simdfuse.Tree, pool *ConstPool, offs *ModuleOffsets, portable bool, maxOut int) ([]fusedLoc, bool, error) {
 	uses := make([]int, len(tree.Nodes))
 	for _, n := range tree.Nodes {
 		for _, a := range n.Args {
@@ -205,7 +175,7 @@ func x64SpliceFusedCore(b *strings.Builder, tree *simdfuse.Tree, pool *ConstPool
 		return x64FusedArgRegs[1+a.Index]
 	}
 	pairRegs := func(a simdfuse.Arg) (string, string) {
-		base := 1 + tree.NumScalars + extraIntArgs + 2*a.Index
+		base := 1 + tree.NumScalars + 2*a.Index
 		return x64FusedIntArg(base, maxOut), x64FusedIntArg(base+1, maxOut)
 	}
 
@@ -214,10 +184,6 @@ func x64SpliceFusedCore(b *strings.Builder, tree *simdfuse.Tree, pool *ConstPool
 	poolTop := 14
 	if tree.NumFloats > 0 {
 		poolTop = 13 // X14 holds the packed float lanes
-	}
-	reservedX := map[int]bool{}
-	for _, r := range reserve {
-		reservedX[r] = true
 	}
 	// Canned pair-table op bodies (pasted verbatim by the ClassV128
 	// default arm below) use X0–X7 as inputs and scratch, so a pool
@@ -228,18 +194,7 @@ func x64SpliceFusedCore(b *strings.Builder, tree *simdfuse.Tree, pool *ConstPool
 	// in the pool for capacity and any value still live when a canned
 	// op is pasted is relocated to X8+ first (see relocateForCanned).
 	for x := poolTop; x >= 4; x-- {
-		if !reservedX[x] {
-			freePool = append(freePool, x)
-		}
-	}
-	// Loop-carried accumulators are live across every canned op and
-	// are never relocated; they reserve downward from the pool top, so
-	// reaching the canned-scratch range means the window is over
-	// budget, not silently corrupt.
-	for _, r := range reserve {
-		if r < 8 {
-			return nil, false, fmt.Errorf("fused splice %s: %w: carried value in canned-scratch range", tree.Name, errFusedCapacity)
-		}
+		freePool = append(freePool, x)
 	}
 	needsTrap := false
 	vexClean := !portable && x64TreeVexClean(tree)
@@ -285,7 +240,7 @@ func x64SpliceFusedCore(b *strings.Builder, tree *simdfuse.Tree, pool *ConstPool
 			if aerr != nil {
 				return nil, false, aerr
 			}
-			if err := x64FusedStore(b, n, scalarReg, pairRegs, offs, pool, tree.Addr64, dst0Src(loc, carried, n), areg); err != nil {
+			if err := x64FusedStore(b, n, scalarReg, pairRegs, offs, pool, tree.Addr64, dst0Src(loc, n), areg); err != nil {
 				return nil, false, err
 			}
 			needsTrap = true
@@ -302,7 +257,7 @@ func x64SpliceFusedCore(b *strings.Builder, tree *simdfuse.Tree, pool *ConstPool
 			freePool = freePool[:len(freePool)-1]
 		}
 		if n.Op == "v128_load32_lane" {
-			if src := dst0Src(loc, carried, n); src < 0 {
+			if src := dst0Src(loc, n); src < 0 {
 				lo, hi := pairRegs(n.Args[3])
 				fmt.Fprintf(b, "\tMOVQ %s, X%d\n", lo, dst)
 				fmt.Fprintf(b, "\tPINSRQ $1, %s, X%d\n", hi, dst)
@@ -353,19 +308,10 @@ func x64SpliceFusedCore(b *strings.Builder, tree *simdfuse.Tree, pool *ConstPool
 					src = loc[a.Index].pool
 				}
 			case simdfuse.ArgPairIn:
-				// A loop-carried pair lives in its reserved register
-				// across iterations (the tail writes it there); the
-				// incoming argument registers only hold the first
-				// iteration's value. Read the reserved register so
-				// later iterations see the accumulated value.
-				if cr, isCarried := carried[a.Index]; isCarried {
-					src = cr
-				} else {
-					lo, hi := pairRegs(a)
-					fmt.Fprintf(b, "\tMOVQ %s, X1\n", lo)
-					fmt.Fprintf(b, "\tPINSRQ $1, %s, X1\n", hi)
-					src = 1
-				}
+				lo, hi := pairRegs(a)
+				fmt.Fprintf(b, "\tMOVQ %s, X1\n", lo)
+				fmt.Fprintf(b, "\tPINSRQ $1, %s, X1\n", hi)
+				src = 1
 			default:
 				return nil, false, fmt.Errorf("fused splice %s: malformed %s args", tree.Name, n.Op)
 			}
@@ -460,9 +406,6 @@ func x64SpliceFusedCore(b *strings.Builder, tree *simdfuse.Tree, pool *ConstPool
 					}
 					return fmt.Sprintf("X%d", loc[a.Index].pool), nil
 				case simdfuse.ArgPairIn:
-					if cr, isCarried := carried[a.Index]; isCarried {
-						return fmt.Sprintf("X%d", cr), nil
-					}
 					lo, hi := pairRegs(a)
 					fmt.Fprintf(b, "\tMOVQ %s, X%d\n", lo, stage)
 					fmt.Fprintf(b, "\tPINSRQ $1, %s, X%d\n", hi, stage)
@@ -530,9 +473,6 @@ func x64SpliceFusedCore(b *strings.Builder, tree *simdfuse.Tree, pool *ConstPool
 					}
 					return fmt.Sprintf("X%d", loc[a.Index].pool), nil
 				case simdfuse.ArgPairIn:
-					if cr, isCarried := carried[a.Index]; isCarried {
-						return fmt.Sprintf("X%d", cr), nil
-					}
 					lo, hi := pairRegs(a)
 					fmt.Fprintf(b, "\tMOVQ %s, X%d\n", lo, stage)
 					fmt.Fprintf(b, "\tPINSRQ $1, %s, X%d\n", hi, stage)
@@ -612,15 +552,11 @@ func x64SpliceFusedCore(b *strings.Builder, tree *simdfuse.Tree, pool *ConstPool
 						srcs = append(srcs, fmt.Sprintf("X%d", loc[a.Index].pool))
 					}
 				case simdfuse.ArgPairIn:
-					if cr, isCarried := carried[a.Index]; isCarried {
-						srcs = append(srcs, fmt.Sprintf("X%d", cr))
-					} else {
-						lo, hi := pairRegs(a)
-						fmt.Fprintf(b, "\tMOVQ %s, X%d\n", lo, stage)
-						fmt.Fprintf(b, "\tPINSRQ $1, %s, X%d\n", hi, stage)
-						srcs = append(srcs, fmt.Sprintf("X%d", stage))
-						stage++
-					}
+					lo, hi := pairRegs(a)
+					fmt.Fprintf(b, "\tMOVQ %s, X%d\n", lo, stage)
+					fmt.Fprintf(b, "\tPINSRQ $1, %s, X%d\n", hi, stage)
+					srcs = append(srcs, fmt.Sprintf("X%d", stage))
+					stage++
 				default:
 					okSrc = false
 				}
@@ -658,13 +594,9 @@ func x64SpliceFusedCore(b *strings.Builder, tree *simdfuse.Tree, pool *ConstPool
 						x64VecCopy(b, k, loc[a.Index].pool)
 					}
 				case simdfuse.ArgPairIn:
-					if cr, isCarried := carried[a.Index]; isCarried {
-						x64VecCopy(b, k, cr)
-					} else {
-						lo, hi := pairRegs(a)
-						fmt.Fprintf(b, "\tMOVQ %s, X%d\n", lo, k)
-						fmt.Fprintf(b, "\tPINSRQ $1, %s, X%d\n", hi, k)
-					}
+					lo, hi := pairRegs(a)
+					fmt.Fprintf(b, "\tMOVQ %s, X%d\n", lo, k)
+					fmt.Fprintf(b, "\tPINSRQ $1, %s, X%d\n", hi, k)
 				default:
 					return nil, false, fmt.Errorf("fused splice %s: malformed %s args", tree.Name, n.Op)
 				}
@@ -678,9 +610,9 @@ func x64SpliceFusedCore(b *strings.Builder, tree *simdfuse.Tree, pool *ConstPool
 				blob[8+bi] = byte(patHi >> (8 * bi))
 			}
 			// The emulation must stay inside the splicer's scratch set
-			// (X0-X3): pool values live in X4+ for the whole loop
-			// body, and the window path's relocate-out-of-reach scan
-			// does not run here. The pattern reloads from the pool
+			// (X0-X3): pool values live in X4+, and the
+			// relocate-out-of-reach scan of the canned bodies does
+			// not run here. The pattern reloads from the pool
 			// instead of holding a second biased copy, and the bias
 			// constants apply as memory operands, so three registers
 			// suffice.
@@ -744,17 +676,9 @@ func x64SpliceFusedCore(b *strings.Builder, tree *simdfuse.Tree, pool *ConstPool
 					}
 					x64VecCopy(b, dst, src.pool)
 				case simdfuse.ArgPairIn:
-					// Loop-carried pair: copy from its reserved
-					// register (the tail wrote the running value
-					// there); only the first iteration's value ever
-					// reaches the argument registers.
-					if cr, isCarried := carried[a.Index]; isCarried {
-						x64VecCopy(b, dst, cr)
-					} else {
-						lo, hi := pairRegs(a)
-						fmt.Fprintf(b, "\tMOVQ %s, X%d\n", lo, dst)
-						fmt.Fprintf(b, "\tPINSRQ $1, %s, X%d\n", hi, dst)
-					}
+					lo, hi := pairRegs(a)
+					fmt.Fprintf(b, "\tMOVQ %s, X%d\n", lo, dst)
+					fmt.Fprintf(b, "\tPINSRQ $1, %s, X%d\n", hi, dst)
 				}
 			}
 			if sArg != nil {
@@ -854,7 +778,7 @@ func x64AddConst(b *strings.Builder, c int64) {
 }
 
 // x64HoistMem pins m.M (and the memSize value) into free argument-tail
-// registers for one fused region or loop, returning the offsets the
+// registers for one fused region, returning the offsets the
 // member emitters should use. Free means beyond the region's argument
 // usage; a splice contains no calls, so both values stay valid for its
 // whole extent, and the epilogue may clobber the registers freely.
@@ -990,25 +914,19 @@ func x64FusedLoad(b *strings.Builder, n simdfuse.Node, scalarReg func(simdfuse.A
 	if err := x64FusedAddr(b, n, scalarReg, addr64, addrReg); err != nil {
 		return err
 	}
-	// The _nc forms are covered by the range check of another load, or by one
-	// before the loop.
-	mov, size, covered := "VMOVDQU", int64(16), false
+	mov, size := "VMOVDQU", int64(16)
 	switch n.Op {
-	case "v128_load_nc":
-		covered = true
 	case "v128_load32_zero", "v128_load32_splat":
 		mov, size = "VMOVSS", 4
-	case "v128_load32_zero_nc", "v128_load32_splat_nc":
-		mov, covered = "VMOVSS", true
 	case "v128_load64_zero", "v128_load16x4_u":
 		mov, size = "VMOVQ", 8
-	case "v128_load64_zero_nc", "v128_load16x4_u_nc":
-		mov, covered = "VMOVQ", true
 	}
 	off := n.Args[1]
 	disp := int64(0) // from the address in R12 to the bytes to load
-	switch {
-	case n.Op == "v128_load_rng":
+	switch n.Op {
+	case "v128_load_nc":
+		// The range check of another load covers this one.
+	case "v128_load_rng":
 		// The window [address+rlo, address+rlo+span) covers the loads of a
 		// group, this one included.
 		rlo, span := n.Args[2], n.Args[3]
@@ -1027,7 +945,7 @@ func x64FusedLoad(b *strings.Builder, n simdfuse.Node, scalarReg func(simdfuse.A
 			x64TrapOnCarry(b, addr64)
 		}
 		x64MemSizeCheck(b, offs)
-	case !covered:
+	default:
 		x64FusedEnd(b, off, size, scalarReg, offs, addr64)
 		disp, off = -size, simdfuse.Arg{Kind: simdfuse.ArgConst}
 	}
@@ -1039,9 +957,9 @@ func x64FusedLoad(b *strings.Builder, n simdfuse.Node, scalarReg func(simdfuse.A
 	base := x64MemBase(b, offs)
 	fmt.Fprintf(b, "\t%s %s(%s)(R12*1), X%d\n", mov, x64Disp(disp), base, dst)
 	switch n.Op {
-	case "v128_load32_splat", "v128_load32_splat_nc":
+	case "v128_load32_splat":
 		fmt.Fprintf(b, "\tVPSHUFD $0x00, X%d, X%d\n", dst, dst)
-	case "v128_load16x4_u", "v128_load16x4_u_nc":
+	case "v128_load16x4_u":
 		fmt.Fprintf(b, "\tVPMOVZXWD X%d, X%d\n", dst, dst)
 	}
 	return nil
@@ -1132,362 +1050,6 @@ func x64FusedStore(b *strings.Builder, n simdfuse.Node, scalarReg func(simdfuse.
 	}
 	fmt.Fprintf(b, "\tMOVOU X%d, -%d(%s)(R12*1)\n", src, size, x64MemBase(b, offs))
 	return nil
-}
-
-// x64SpliceLoop is the amd64 fused-loop synthesizer; see the arm64
-// twin for the structure.
-func x64SpliceLoop(b *strings.Builder, loop *simdfuse.Loop, pool *ConstPool, offs *ModuleOffsets, site string, portable bool, maxOut int) (bool, bool, error) {
-	// Scalars, the counter, and stride deltas must be
-	// register-resident (the loop indexes and bumps them in place);
-	// a wider signature keeps the helper CALL.
-	if 1+loop.Tree.NumScalars+1+loop.NumDeltas > len(x64FusedArgRegs) {
-		return false, false, fmt.Errorf("fused loop %s: %w: scalars past the register file", loop.Tree.Name, errFusedCapacity)
-	}
-	// x64Dot8Rewrite preserves node indices (absorbed nodes become
-	// elided placeholders), so CarriedPairs/roots/bumps stay valid.
-	tree, usedAVX := x64Dot8Rewrite(loop.Tree, portable)
-	if err := x64FusedProlog(b, tree, offs); err != nil {
-		return false, false, err
-	}
-	// Pin m.M / memSize for the whole loop: every iteration's member
-	// accesses then skip the per-site Module loads.
-	offs = x64HoistMem(b, offs, tree, 1+tree.NumScalars+1+loop.NumDeltas+2*tree.NumPairs)
-	// Hoist the strided window checks out of the loop: when the
-	// iteration count is computable at entry, ONE check of
-	//   maxAddress = base + end + (iters-1)*delta
-	// against memSize covers every iteration's accesses and the loads
-	// inside the loop drop to single indexed instructions. It traps if
-	// and only if a load of the loop would, but before the stores of
-	// earlier iterations (docs/cli.md says so of -fuse-loops). memory64
-	// trees only (all address terms add at full width there). Two loop
-	// forms qualify: the pretest power-of-two-step loop (iters =
-	// counter>>log2(Dec)) and the do-while floor loop with a unit step
-	// (iters = max(counter - thresh, 1) — the body runs at least
-	// once). Addresses may be a scalar argument, a scalar+const sum,
-	// or a scalar-chain ADD tree over those — the interleaved kernels
-	// derive every load address as bumpedBase + columnBase + const.
-	hoistedTrap := false
-	hoistForm := 0 // 1 = pretest pow2, 2 = do-while ExitGT unit-step
-	sh := 0
-	if tree.Addr64 && loop.Dec > 0 {
-		switch {
-		case loop.PreTest && loop.Dec&(loop.Dec-1) == 0:
-			hoistForm = 1
-			for d := loop.Dec; d > 1; d >>= 1 {
-				sh++
-			}
-		case !loop.PreTest && loop.ExitGT && loop.Dec == 1 && loop.ExitThresh >= 0:
-			hoistForm = 2
-		}
-	}
-	if hoistForm != 0 {
-		deltaOf := map[int]int64{}
-		dynamic := map[int]bool{}
-		for _, bump := range loop.Bumps {
-			if bump.DeltaScalar >= 0 {
-				dynamic[bump.Scalar] = true
-			} else {
-				deltaOf[bump.Scalar] += int64(bump.Delta)
-			}
-		}
-		nodes := append([]simdfuse.Node(nil), tree.Nodes...)
-		ctrReg := x64FusedArgRegs[1+loop.CounterScalar]
-		// resolveAffine flattens a load address into scalar-argument
-		// terms plus a constant: ArgScalar/ArgSum directly, or a
-		// scalar-chain add tree over those.
-		var resolveAffine func(a simdfuse.Arg, depth int) ([]int, int64, bool)
-		resolveAffine = func(a simdfuse.Arg, depth int) ([]int, int64, bool) {
-			if depth > 6 {
-				return nil, 0, false
-			}
-			switch a.Kind {
-			case simdfuse.ArgScalar:
-				return []int{a.Index}, 0, true
-			case simdfuse.ArgSum:
-				return []int{a.Index}, int64(a.Const), true
-			case simdfuse.ArgConst:
-				return nil, int64(a.Const), true
-			case simdfuse.ArgNode:
-				nd := &nodes[a.Index]
-				if nd.Op != "scalar_i32_add" || len(nd.Args) != 2 {
-					return nil, 0, false
-				}
-				t1, c1, ok1 := resolveAffine(nd.Args[0], depth+1)
-				if !ok1 {
-					return nil, 0, false
-				}
-				t2, c2, ok2 := resolveAffine(nd.Args[1], depth+1)
-				if !ok2 {
-					return nil, 0, false
-				}
-				return append(append([]int{}, t1...), t2...), c1 + c2, true
-			}
-			return nil, 0, false
-		}
-		// The loads of one sum of arguments share a check: of the
-		// bytes from the lowest address operand to the highest end.
-		type window struct {
-			terms         []int
-			lo, hi, delta int64
-		}
-		var windows []*window
-		for i := range nodes {
-			n := &nodes[i]
-			var width int64
-			var ncOp string
-			switch n.Op {
-			case "v128_load_rng":
-				ncOp = "v128_load_nc"
-			case "v128_load":
-				width, ncOp = 16, "v128_load_nc"
-			case "v128_load32_splat":
-				width, ncOp = 4, "v128_load32_splat_nc"
-			case "v128_load16x4_u":
-				width, ncOp = 8, "v128_load16x4_u_nc"
-			case "v128_load32_zero":
-				width, ncOp = 4, "v128_load32_zero_nc"
-			case "v128_load64_zero":
-				width, ncOp = 8, "v128_load64_zero_nc"
-			default:
-				continue
-			}
-			terms, base, aok := resolveAffine(n.Args[0], 0)
-			if !aok || len(terms) == 0 {
-				continue
-			}
-			slices.Sort(terms)
-			var d int64
-			bad := false
-			for _, tm := range terms {
-				if dynamic[tm] {
-					bad = true
-				}
-				d += deltaOf[tm]
-			}
-			if bad || d < 0 || d > 1<<20 {
-				continue
-			}
-			var end int64
-			if n.Op == "v128_load_rng" {
-				rlo, span := n.Args[2], n.Args[3]
-				if rlo.Kind != simdfuse.ArgConst || span.Kind != simdfuse.ArgConst || rlo.Const < 0 {
-					continue
-				}
-				end = base + int64(rlo.Const) + int64(uint32(span.Const))
-			} else {
-				off := n.Args[1]
-				if off.Kind != simdfuse.ArgConst || off.Const < 0 {
-					continue
-				}
-				end = base + int64(off.Const) + width
-			}
-			wi := slices.IndexFunc(windows, func(w *window) bool { return slices.Equal(w.terms, terms) })
-			if wi < 0 {
-				wi = len(windows)
-				windows = append(windows, &window{terms, base, end, d})
-			}
-			w := windows[wi]
-			w.lo, w.hi = min(w.lo, base), max(w.hi, end)
-			n.Op = ncOp
-			n.Args = n.Args[:2]
-		}
-		if len(windows) > 0 {
-			hoistedTrap = true
-			label := "gcasmfxh" + site
-			cmp, mov, lea, sub := "CMPL", "MOVL", "LEAL", "SUBL"
-			if loop.CounterWide {
-				cmp, mov, lea, sub = "CMPQ", "MOVQ", "LEAQ", "SUBQ"
-			}
-			if hoistForm == 1 {
-				fmt.Fprintf(b, "\t%s %s, $%d\n", cmp, ctrReg, loop.Dec)
-				fmt.Fprintf(b, "\tJCS %s\n", label) // no iteration
-			}
-			for i, w := range windows {
-				// The first address wraps as the guest computes it. From
-				// there on, passing 2^64 means passing the end of memory.
-				fmt.Fprintf(b, "\tMOVQ %s, R12\n", x64FusedArgRegs[1+w.terms[0]])
-				for _, tm := range w.terms[1:] {
-					fmt.Fprintf(b, "\tADDQ %s, R12\n", x64FusedArgRegs[1+tm])
-				}
-				x64AddConst(b, w.lo)
-				if w.delta != 0 {
-					// Add delta for each iteration but the first. If the
-					// number of them is 2^63 or more, IMUL3Q takes it as
-					// negative, and the sum carries or is past all memory.
-					if hoistForm == 1 {
-						fmt.Fprintf(b, "\t%s %s, AX\n", mov, ctrReg)
-						if sh > 0 {
-							fmt.Fprintf(b, "\tSHRQ $%d, AX\n", sh)
-						}
-						b.WriteString("\tSUBQ $1, AX\n")
-					} else {
-						// As far as the counter after the first iteration
-						// is above the floor.
-						fmt.Fprintf(b, "\t%s -1(%s), AX\n", lea, ctrReg)
-						fmt.Fprintf(b, "\t%s $%d, AX\n", sub, loop.ExitThresh)
-						fmt.Fprintf(b, "\tJLT %s_%d\n", label, i)
-					}
-					fmt.Fprintf(b, "\tIMUL3Q $%d, AX, AX\n", w.delta)
-					x64TrapOnCarry(b, true)
-					b.WriteString("\tADDQ AX, R12\n")
-					x64TrapOnCarry(b, true)
-					if hoistForm != 1 {
-						fmt.Fprintf(b, "%s_%d:\n", label, i)
-					}
-				}
-				x64AddConst(b, w.hi-w.lo)
-				x64TrapOnCarry(b, true)
-				x64MemSizeCheck(b, offs)
-			}
-			if hoistForm == 1 {
-				fmt.Fprintf(b, "%s:\n", label)
-			}
-			nt := *tree
-			nt.Nodes = nodes
-			tree = &nt
-		}
-	}
-	if loop.Dec <= 0 {
-		return false, false, fmt.Errorf("fused loop %s: bad dec %d", tree.Name, loop.Dec)
-	}
-	if loop.ExitGT && (loop.PreTest || loop.ExitThresh < 0) {
-		return false, false, fmt.Errorf("fused loop %s: bad exit threshold %d", tree.Name, loop.ExitThresh)
-	}
-	poolTop := 14
-	if tree.NumFloats > 0 {
-		poolTop = 13
-	}
-	carried := map[int]int{}
-	var reserve []int
-	for j, cp := range loop.CarriedPairs {
-		r := poolTop - j
-		carried[cp[0]] = r
-		reserve = append(reserve, r)
-		base := 1 + tree.NumScalars + 1 + loop.NumDeltas + 2*cp[0]
-		fmt.Fprintf(b, "\tMOVQ %s, X%d\n", x64FusedIntArg(base, maxOut), r)
-		fmt.Fprintf(b, "\tPINSRQ $1, %s, X%d\n", x64FusedIntArg(base+1, maxOut), r)
-	}
-	counterReg := x64FusedArgRegs[1+loop.CounterScalar]
-	cmpOp, subOp := "CMPL", "SUBL"
-	if loop.CounterWide {
-		cmpOp, subOp = "CMPQ", "SUBQ"
-	}
-	loopLabel := "gcasmfxl" + site
-	exitLabel := "gcasmfxlx" + site
-	fmt.Fprintf(b, "%s:\n", loopLabel)
-	if loop.PreTest {
-		fmt.Fprintf(b, "\t%s %s, $%d\n", cmpOp, counterReg, loop.Dec)
-		fmt.Fprintf(b, "\tJB %s\n", exitLabel)
-	}
-	loc, needsTrap, err := x64SpliceFusedCore(b, tree, pool, offs, carried, reserve, 1+loop.NumDeltas, true, portable, maxOut)
-	if err != nil {
-		return false, false, err
-	}
-	for j, cp := range loop.CarriedPairs {
-		src := 0
-		if !loc[cp[1]].chained {
-			src = loc[cp[1]].pool
-		}
-		x64VecCopy(b, poolTop-j, src)
-	}
-	// Bumps wrap mod 2^32 on wasm32; an Addr64 loop's pointer scalars
-	// advance at full width (the body's per-node bounds checks keep a
-	// runaway pointer from being dereferenced).
-	bumpAdd := "ADDL"
-	if tree.Addr64 {
-		bumpAdd = "ADDQ"
-	}
-	for _, bump := range loop.Bumps {
-		if bump.DeltaScalar >= 0 {
-			fmt.Fprintf(b, "\t%s %s, %s\n", bumpAdd,
-				x64FusedArgRegs[1+tree.NumScalars+1+bump.DeltaScalar], x64FusedArgRegs[1+bump.Scalar])
-			continue
-		}
-		fmt.Fprintf(b, "\t%s $%d, %s\n", bumpAdd, bump.Delta, x64FusedArgRegs[1+bump.Scalar])
-	}
-	fmt.Fprintf(b, "\t%s $%d, %s\n", subOp, loop.Dec, counterReg)
-	switch {
-	case loop.PreTest:
-		fmt.Fprintf(b, "\tJMP %s\n", loopLabel)
-		fmt.Fprintf(b, "%s:\n", exitLabel)
-	case loop.ExitGT:
-		// Signed floor test: repeat while counter > ExitThresh.
-		fmt.Fprintf(b, "\t%s %s, $%d\n", cmpOp, counterReg, loop.ExitThresh)
-		fmt.Fprintf(b, "\tJGT %s\n", loopLabel)
-	default:
-		fmt.Fprintf(b, "\tJNE %s\n", loopLabel)
-	}
-	roots := tree.RootList()
-	moves := map[int]int{}
-	for j, xs := range loop.ExitScalars {
-		moves[2*len(roots)+j] = 1 + xs
-	}
-	wideDst := map[int]bool{}
-	for j, xs := range loop.ExitScalars {
-		if (xs == loop.CounterScalar && loop.CounterWide) || (tree.Addr64 && xs != loop.CounterScalar) {
-			// Addr64 exit scalars are the int64 pointer parameters
-			// (the counter keeps its own declared width).
-			wideDst[2*len(roots)+j] = true
-		}
-	}
-	movFor := func(dst int) string {
-		if wideDst[dst] {
-			return "MOVQ"
-		}
-		return "MOVL"
-	}
-	// Result slot locations: root pair halves (8 bytes each), then the
-	// exit scalars (4, or 8 for a wide counter). Slots past the
-	// register file land in the stack results area, which follows the
-	// integer argument overflow.
-	var resSizes []int
-	for range roots {
-		resSizes = append(resSizes, 8, 8)
-	}
-	for j := range loop.ExitScalars {
-		if wideDst[2*len(roots)+j] {
-			resSizes = append(resSizes, 8)
-		} else {
-			resSizes = append(resSizes, 4)
-		}
-	}
-	totalIntArgs := 1 + tree.NumScalars + 1 + loop.NumDeltas + 2*tree.NumPairs
-	argStackBytes := 0
-	if over := totalIntArgs - len(x64FusedArgRegs); over > 0 {
-		argStackBytes = 8 * over
-	}
-	resLocs := x64FusedResultLocs(resSizes, argStackBytes, maxOut)
-	emitParallelMoves(b, moves, func(dst, src int) string {
-		return fmt.Sprintf("\t%s %s, %s\n", movFor(dst), x64FusedArgRegs[src], resLocs[dst])
-	}, func(dst, src int) (string, string) {
-		return fmt.Sprintf("\t%s %s, R12\n", movFor(dst), x64FusedArgRegs[src]),
-			fmt.Sprintf("\t%s R12, %s\n", movFor(dst), resLocs[dst])
-	})
-	carriedOf := map[int]int{}
-	for j, cp := range loop.CarriedPairs {
-		carriedOf[cp[1]] = poolTop - j
-	}
-	for k, r := range roots {
-		src, ok := carriedOf[r]
-		if !ok {
-			src = 0
-			if !loc[r].chained {
-				src = loc[r].pool
-			}
-		}
-		fmt.Fprintf(b, "\tMOVQ X%d, %s\n", src, resLocs[2*k])
-		if lo := resLocs[2*k+1]; strings.HasSuffix(lo, "(SP)") {
-			fmt.Fprintf(b, "\tPEXTRQ $1, X%d, R12\n", src)
-			fmt.Fprintf(b, "\tMOVQ R12, %s\n", lo)
-		} else {
-			fmt.Fprintf(b, "\tPEXTRQ $1, X%d, %s\n", src, lo)
-		}
-	}
-	if usedAVX && x64TreeVexClean(tree) {
-		// Fully VEX region: one deferred upper clear at the exit.
-		b.WriteString("\tVZEROUPPER\n")
-	}
-	return true, needsTrap || hoistedTrap, nil
 }
 
 // x64VexOps maps ops with a VEX three-operand register form to their

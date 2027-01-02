@@ -1,12 +1,43 @@
 package transpile_test
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/goccy/wasm2go/internal/testfixture"
+	"github.com/goccy/wasm2go/transpile"
+)
+
+// requireVectorLoopOutput makes the calls on the fixture, whose functions are
+// vector loops, and requires the output of the pure Go bodies. With a step
+// budget, the assembly of such a function comes from the compiler's listing,
+// with fused regions.
+func requireVectorLoopOutput(t *testing.T, fixture, calls string) {
+	t.Helper()
+	bin, main := testfixture.Wasm(t, fixture), resultMain(calls)
+	want := pureOutput(t, bin, transpile.Options{}, main)
+	own, _ := writeProgram(t, bin, transpile.Options{}, false, main)
+	listing, _ := writeProgram(t, bin, transpile.Options{StepBudget: true}, false, main)
+	listings, _ := writeProgram(t, bin, transpile.Options{StepBudget: true}, true, main)
+	requireFusedRegion(t, fixture)
+	for _, dir := range []string{own, listing, listings} {
+		requireOutput(t, dir, want)
+	}
+}
+
+// requireFusedRegion requires that the fixture has SIMD instructions that are
+// fused if its functions count their steps.
+func requireFusedRegion(t *testing.T, fixture string) {
+	t.Helper()
+	if len(translateFused(t, fixture, transpile.Options{StepBudget: true, PureOnly: true}).FusedSimd) == 0 {
+		t.Error("no region of SIMD instructions is fused")
+	}
+}
 
 // A vector loop uses the value that each iteration computes, not the one of
 // the first iteration.
 func TestVectorLoopsOfVaryingValues(t *testing.T) {
 	t.Parallel()
-	requireFusedLoopOutput(t, "cg_loop_varying.wasm", 1, `
+	requireVectorLoopOutput(t, "cg_vector_loop_varying.wasm", `
 	for i := range int32(256) {
 		$CALL{Poke}(4*i, 1<<(i%29))
 	}
@@ -22,11 +53,11 @@ func TestVectorLoopsOfVaryingValues(t *testing.T) {
 `)
 }
 
-// A vector loop is fused also where the function is written with labels and
-// gotos, in the function's list of statements and in an arm.
+// The Go body of a function may be written with labels and gotos, with the
+// vector loop in the function's list of statements or in an arm.
 func TestVectorLoopsAmongGotos(t *testing.T) {
 	t.Parallel()
-	requireFusedLoopOutput(t, "cg_fused_goto_loops.wasm", 2, `
+	requireVectorLoopOutput(t, "cg_vector_goto_loops.wasm", `
 	for f := range int32(2) {
 		for _, p := range []int32{0, 1000, 65472, 65504, 65520, -32} {
 			for _, rounds := range []int32{0, 1, 2, 3, 80} {
@@ -51,7 +82,7 @@ func TestVectorLoopsAmongGotos(t *testing.T) {
 // has the one of that iteration.
 func TestVectorLoopValues(t *testing.T) {
 	t.Parallel()
-	requireFusedLoopOutput(t, "cg_fused_loop_values.wasm", 13, `
+	requireVectorLoopOutput(t, "cg_vector_loop_values.wasm", `
 	for f := range int32(33) {
 		for _, a := range [][4]int32{
 			{0, 8192, 256, 3},

@@ -40,9 +40,9 @@ import (
 // labels of a transformed function are all longer than one letter: the
 // names of the targets of the listing's branches, lower case
 // (branchLabelName; the listing's own labels do not survive), and the
-// labels of the splices' code (jtN_M, gcasmfx..., gcasmdiv...,
-// gcasmsimdoob). These name no register on amd64 or arm64, and a label is
-// no symbol, so no symbol clashes with them either.
+// labels of the splices' code (jtN_M, gcasmdiv..., gcasmsimdoob). These
+// name no register on amd64 or arm64, and a label is no symbol, so no
+// symbol clashes with them either.
 var memTrapStubs = []struct {
 	typ, label string
 	trap       gcasmTrap

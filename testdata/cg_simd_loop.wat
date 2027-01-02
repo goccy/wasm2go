@@ -31,9 +31,7 @@
       (i32.add (i32x4.extract_lane 2 (local.get $acc))
                (i32x4.extract_lane 3 (local.get $acc)))))
 
-  ;; loopsum64(p, n): loopsum with an INT64 countdown — proves the
-  ;; wide-counter fused-loop form end to end (carried accumulator,
-  ;; 64-bit counter parameter, arithmetic and exit result).
+  ;; loopsum64(p, n): loopsum with an INT64 countdown.
   (func (export "loopsum64") (param $p i32) (param $n i64) (result i32)
     (local $acc v128)
     (local $i i64)
@@ -213,9 +211,8 @@
         (local.set $i (i32.sub (local.get $i) (i32.const 1)))
         (br_if $l (local.get $i)))))
 
-  ;; axpy64(x, y, n): axpy driven by an INT64 countdown — the fused
-  ;; loop's counter parameter, arithmetic and exit result must all be
-  ;; 64-bit while the pointers stay i32.
+  ;; axpy64(x, y, n): axpy driven by an INT64 countdown, while the
+  ;; pointers stay i32.
   (func (export "axpy64") (param $x i32) (param $y i32) (param $n i64)
     (local $i i64)
     (local.set $i (local.get $n))

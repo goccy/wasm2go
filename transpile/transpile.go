@@ -146,12 +146,10 @@ func translate(mainBuf *bytes.Buffer, m *Module, opts Options) (res Result, err 
 			}
 		}
 	}
-	gcasmFiles, _, err := gcasm.Build(m, mainBuf.Bytes(), treeIn, opts.OutputImportPath, res.FusedSimd, res.FusedLoops, res.Outlined, synthSigs, gcasm.Config{
-		FastMath:       opts.FastMath,
-		AsmOverrides:   ovr,
-		FuseLoopUnroll: opts.FuseLoopUnroll,
-		GoBodies:       res.GoBodies,
-		VectorAsm:      res.VectorAsm,
+	gcasmFiles, _, err := gcasm.Build(m, mainBuf.Bytes(), treeIn, opts.OutputImportPath, res.FusedSimd, res.Outlined, synthSigs, gcasm.Config{
+		AsmOverrides: ovr,
+		GoBodies:     res.GoBodies,
+		VectorAsm:    res.VectorAsm,
 	})
 	if err != nil {
 		return res, fmt.Errorf("gcasm backend: %w", err)

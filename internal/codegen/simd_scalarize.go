@@ -47,16 +47,6 @@ type simdScalarizer struct {
 	// internal — no root slot, no assignment, only its declaration's
 	// blank use keeping it legal.
 	identCount map[string]int
-	// readCount counts semantic READ occurrences (assignment left-hand
-	// identifiers excluded); carryLoopReads counts, per name, the
-	// reads that sit inside a for-statement whose body also WRITES the
-	// name (each read attributed once, innermost qualifying loop).
-	// A name every read of which lives inside such self-carrying loops
-	// cannot observe a fused loop's eliminated per-iteration state
-	// from outside: the pair drives clone-tolerant carry escape
-	// checks in the loop fuser.
-	readCount      map[string]int
-	carryLoopReads map[string]int
 	// constBind maps single-assignment locals to their constant int32
 	// value — the emitter CSEs multi-use constants (memarg offsets
 	// above all) into locals, and window fusion resolves them back to
@@ -99,7 +89,6 @@ func (em *ssaEmitter) scalarizeSimd(body *ast.BlockStmt, paramsV128 map[string]b
 	}
 	sc := &simdScalarizer{em: em, pairs: map[string]bool{}, arrays: map[string]bool{}}
 	sc.identCount = countSemanticIdents(body)
-	sc.readCount, sc.carryLoopReads = countCarryLoopReads(body)
 	sc.constBind = collectConstBindings(body, em.mem64)
 	sc.defBind = collectDefBindings(body)
 	sc.collect(body)
@@ -178,137 +167,6 @@ func countSemanticIdents(body *ast.BlockStmt) map[string]int {
 	}
 	walk(body)
 	return counts
-}
-
-// countCarryLoopReads returns (readCount, carryLoopReads): semantic
-// read occurrences per name, and the subset that sits inside a
-// for-statement whose body also writes the name. Assignment LHS
-// identifiers are definitions, not reads (destinations that are
-// index/star expressions read their operands); declaration lists and
-// blank-use assignments are excluded like countSemanticIdents.
-func countCarryLoopReads(body *ast.BlockStmt) (map[string]int, map[string]int) {
-	reads := map[string]int{}
-	inCarry := map[string]int{}
-	type forFrame struct {
-		writes  map[string]bool
-		defSeen map[string]bool
-	}
-	var frames []*forFrame
-	read := func(name string) {
-		if name == "_" {
-			return
-		}
-		reads[name]++
-		for i := len(frames) - 1; i >= 0; i-- {
-			if frames[i].writes[name] && frames[i].defSeen[name] {
-				inCarry[name]++
-				return
-			}
-		}
-	}
-	var walkExpr func(n ast.Node)
-	walkExpr = func(n ast.Node) {
-		if n == nil {
-			return
-		}
-		if id, ok := n.(*ast.Ident); ok {
-			read(id.Name)
-			return
-		}
-		ast.Inspect(n, func(c ast.Node) bool {
-			if c == n {
-				return true
-			}
-			walkExpr(c)
-			return false
-		})
-	}
-	var walkStmt func(st ast.Stmt, direct *forFrame)
-	walkList := func(list []ast.Stmt, direct *forFrame) {
-		for _, s := range list {
-			walkStmt(s, direct)
-		}
-	}
-	walkStmt = func(st ast.Stmt, direct *forFrame) {
-		switch x := st.(type) {
-		case nil:
-		case *ast.BlockStmt:
-			walkList(x.List, nil)
-		case *ast.AssignStmt:
-			allBlank := true
-			for _, l := range x.Lhs {
-				if id, ok := l.(*ast.Ident); !ok || id.Name != "_" {
-					allBlank = false
-				}
-			}
-			if allBlank {
-				return
-			}
-			for _, r := range x.Rhs {
-				walkExpr(r)
-			}
-			for _, l := range x.Lhs {
-				if id, ok := l.(*ast.Ident); ok {
-					// A definition counts toward defSeen only when it
-					// executes unconditionally at the for-body's own
-					// level: reads attributed to a frame then have a
-					// same-iteration definition preceding them.
-					if direct != nil {
-						direct.defSeen[id.Name] = true
-					}
-				} else {
-					walkExpr(l)
-				}
-			}
-		case *ast.IfStmt:
-			walkExpr(x.Cond)
-			walkList(x.Body.List, nil)
-			if x.Else != nil {
-				walkStmt(x.Else, nil)
-			}
-		case *ast.ForStmt:
-			fr := &forFrame{writes: identWrites(x.Body.List), defSeen: map[string]bool{}}
-			frames = append(frames, fr)
-			if x.Cond != nil {
-				walkExpr(x.Cond)
-			}
-			walkList(x.Body.List, fr)
-			frames = frames[:len(frames)-1]
-			// A read after this loop is of what it left, not of what a
-			// loop around it had defined before.
-			for name := range fr.writes {
-				for _, around := range frames {
-					delete(around.defSeen, name)
-				}
-			}
-		case *ast.LabeledStmt:
-			walkStmt(x.Stmt, direct)
-		case *ast.ExprStmt:
-			walkExpr(x.X)
-		case *ast.DeclStmt:
-		case *ast.ReturnStmt:
-			for _, r := range x.Results {
-				walkExpr(r)
-			}
-		case *ast.BranchStmt:
-		case *ast.SwitchStmt:
-			if x.Tag != nil {
-				walkExpr(x.Tag)
-			}
-			for _, c := range x.Body.List {
-				if cc, ok := c.(*ast.CaseClause); ok {
-					for _, e := range cc.List {
-						walkExpr(e)
-					}
-					walkList(cc.Body, nil)
-				}
-			}
-		default:
-			walkExpr(st)
-		}
-	}
-	walkList(body.List, nil)
-	return reads, inCarry
 }
 
 // collectConstBindings finds SSA value locals assigned exactly once,
@@ -714,14 +572,6 @@ func (sc *simdScalarizer) rewriteStmts(list []ast.Stmt) []ast.Stmt {
 	var out []ast.Stmt
 	for i := 0; i < len(list); i++ {
 		var prelude []ast.Stmt
-		// GOTO-form countdown loops (the label/goto emission of
-		// irregular functions) upgrade exactly like ForStmt countdown
-		// loops; the label survives as the entry point.
-		if repl, consumed, ok := sc.tryFuseGotoLoop(list, i); ok {
-			out = append(out, repl...)
-			i += consumed - 1
-			continue
-		}
 		// A run of pair assignments sharing values can fuse into one
 		// multi-root region call (see tryFuseWindow); otherwise the
 		// statement rewrites alone.
@@ -833,9 +683,6 @@ func (sc *simdScalarizer) rewriteStmt(st ast.Stmt, prelude *[]ast.Stmt) ast.Stmt
 		}
 		return st
 	case *ast.ForStmt:
-		if repl, ok := sc.tryFuseLoop(s, prelude); ok {
-			return repl
-		}
 		if s.Cond != nil {
 			// A condition with a SIMD call would need per-iteration
 			// hoisting; the emitter never produces one, so any marked

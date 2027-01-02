@@ -129,7 +129,7 @@ func a64WordDis(l string) string {
 // a64SpliceFused synthesizes the inline body of a fused-region call.
 // Arguments ride R0..R6 per fusedMaxIntRegs; results in (R0, R1).
 func a64SpliceFused(b *strings.Builder, tree *simdfuse.Tree, pool *ConstPool, offs *ModuleOffsets, portable bool) (bool, bool, error) {
-	loc, needsTrap, err := a64SpliceFusedCore(b, tree, pool, offs, nil, nil, 0, false, portable)
+	loc, needsTrap, err := a64SpliceFusedCore(b, tree, pool, offs, portable)
 	if err != nil {
 		return false, false, err
 	}
@@ -166,29 +166,6 @@ func a64FusedProlog(b *strings.Builder, tree *simdfuse.Tree, offs *ModuleOffsets
 	return nil
 }
 
-// a64SpliceFusedCore emits the node body. carried maps ArgPairIn
-// indexes to FIXED vector registers holding loop-carried values (read
-// in place, never rebuilt from GPRs); reserve excludes registers from
-// the parking pool; extraIntArgs shifts the pair-argument register
-// base (the fused LOOP signature inserts its counter after the
-// scalars); skipProlog omits the prologue (the caller emitted it
-// outside its loop).
-func a64SpliceFusedCore(b *strings.Builder, tree *simdfuse.Tree, pool *ConstPool, offs *ModuleOffsets,
-	carried map[int]int, reserve []int, extraIntArgs int, skipProlog bool, portable bool) ([]fusedLoc, bool, error) {
-	return a64SpliceFusedCorePtr(b, tree, pool, offs, carried, reserve, extraIntArgs, skipProlog, -1, portable, nil, nil)
-}
-
-// a64DualAcc splits a fused loop's serial FMLA accumulator across two
-// registers (fast-math only): FMLA's 4-cycle latency on a single
-// register LENGTHENS the chain the fusion was meant to shorten;
-// alternating two accumulators halves it — the native kernels'
-// structure. The loop epilogue adds the halves back together.
-type a64DualAcc struct {
-	primary int // the carried accumulator register
-	second  int // the zero-initialized partner
-	n       int // fmla alternation counter
-}
-
 // a64EmitSdotIdx materializes the TBL permutation constant for SDOT
 // selection (see a64OpSdot16) into V<reg>. R22 is the sanctioned
 // constant-staging scratch.
@@ -199,17 +176,11 @@ func a64EmitSdotIdx(b *strings.Builder, reg int) {
 	fmt.Fprintf(b, "\tVMOV R22, V%d.D[1]\n", reg)
 }
 
-// a64SpliceFusedCorePtr additionally receives the loop splicer's
-// carried host pointers (nil for straight-line windows).
-func a64SpliceFusedCorePtr(b *strings.Builder, tree *simdfuse.Tree, pool *ConstPool, offs *ModuleOffsets,
-	carried map[int]int, reserve []int, extraIntArgs int, skipProlog bool, sdotIdx int, portable bool, dual *a64DualAcc, hostPtrs map[int]*a64HostPtr) ([]fusedLoc, bool, error) {
-	tree = a64Dot8Rewrite(tree, portable, offs.fastMath())
-	if !skipProlog {
-		if err := a64FusedProlog(b, tree, offs); err != nil {
-			return nil, false, err
-		}
-	} else if tree.NeedsMem && offs == nil {
-		return nil, false, fmt.Errorf("fused splice %s: no Module offsets", tree.Name)
+// a64SpliceFusedCore emits the prologue and the node body.
+func a64SpliceFusedCore(b *strings.Builder, tree *simdfuse.Tree, pool *ConstPool, offs *ModuleOffsets, portable bool) ([]fusedLoc, bool, error) {
+	tree = a64Dot8Rewrite(tree, portable)
+	if err := a64FusedProlog(b, tree, offs); err != nil {
+		return nil, false, err
 	}
 	// Consumer counts drive pool lifetimes; the walk below relies on
 	// post-order (every ArgNode refers backward).
@@ -244,10 +215,10 @@ func a64SpliceFusedCorePtr(b *strings.Builder, tree *simdfuse.Tree, pool *ConstP
 	// emitting a garbage-reading body.
 	regErr := error(nil)
 	pairRegs := func(a simdfuse.Arg) (string, string) {
-		base := 1 + tree.NumScalars + extraIntArgs + 2*a.Index
+		base := 1 + tree.NumScalars + 2*a.Index
 		if base+1 > 15 && regErr == nil {
-			regErr = fmt.Errorf("fused splice %s: %w: pair argument past R15 (scalars=%d pairs=%d extra=%d pair#%d)",
-				tree.Name, errFusedCapacity, tree.NumScalars, tree.NumPairs, extraIntArgs, a.Index)
+			regErr = fmt.Errorf("fused splice %s: %w: pair argument past R15 (scalars=%d pairs=%d pair#%d)",
+				tree.Name, errFusedCapacity, tree.NumScalars, tree.NumPairs, a.Index)
 		}
 		return a64FusedArgReg(base), a64FusedArgReg(base + 1)
 	}
@@ -258,16 +229,11 @@ func a64SpliceFusedCorePtr(b *strings.Builder, tree *simdfuse.Tree, pool *ConstP
 	}
 
 	loc := make([]fusedLoc, len(tree.Nodes))
-	reserved := map[int]bool{}
-	for _, r := range reserve {
-		reserved[r] = true
-	}
 	var freePool []int
 	for v := 30; v >= 16; v-- {
-		if !reserved[v] {
-			freePool = append(freePool, v)
-		}
+		freePool = append(freePool, v)
 	}
+	sdotIdx := -1 // the TBL permutation register of the permuted SDOTs
 	needsTrap := false
 
 	chains := newA64ScalarChain(b, tree, scalarReg, uses)
@@ -301,12 +267,11 @@ func a64SpliceFusedCorePtr(b *strings.Builder, tree *simdfuse.Tree, pool *ConstP
 			loc[i] = fusedLoc{chained: true} // never freed into the pool
 			continue
 		}
-		// The TBL permutation register of a permuted SDOT: loop callers
-		// hoist it (sdotIdx >= 0); a straight-line region materializes it
-		// at the first such node, from the pool, and never frees it. It is
+		// The TBL permutation register of a permuted SDOT is materialized
+		// at the first such node, from the pool, and never freed. It is
 		// written before the node reads its operands, so it is taken while
 		// the registers of those that die here are not free yet.
-		if (n.Op == a64OpSdot16 || n.Op == a64OpSdotAcc) && !offs.fastMath() && sdotIdx < 0 {
+		if (n.Op == a64OpSdot16 || n.Op == a64OpSdotAcc) && sdotIdx < 0 {
 			if len(freePool) == 0 {
 				return nil, false, fmt.Errorf("fused splice %s: %w: vector pool exhausted", tree.Name, errFusedCapacity)
 			}
@@ -332,7 +297,7 @@ func a64SpliceFusedCorePtr(b *strings.Builder, tree *simdfuse.Tree, pool *ConstP
 			if err != nil {
 				return nil, false, err
 			}
-			if err := a64FusedStore(b, n, scalarReg, pairRegs, loc, dst0Src(loc, carried, n), tree.Addr64, areg); err != nil {
+			if err := a64FusedStore(b, n, scalarReg, pairRegs, loc, dst0Src(loc, n), tree.Addr64, areg); err != nil {
 				return nil, false, err
 			}
 			needsTrap = true
@@ -351,7 +316,7 @@ func a64SpliceFusedCorePtr(b *strings.Builder, tree *simdfuse.Tree, pool *ConstP
 		if n.Op == "v128_load32_lane" {
 			// The lane inserts into the value operand: place it in dst
 			// first, then ld1 straight from memory into the lane.
-			if src := dst0Src(loc, carried, n); src < 0 {
+			if src := dst0Src(loc, n); src < 0 {
 				lo, hi := pairRegs(n.Args[3])
 				fmt.Fprintf(b, "\tFMOVD %s, F%d\n", lo, dst)
 				fmt.Fprintf(b, "\tVMOV %s, V%d.D[1]\n", hi, dst)
@@ -379,11 +344,6 @@ func a64SpliceFusedCorePtr(b *strings.Builder, tree *simdfuse.Tree, pool *ConstP
 			areg, aerr := memAddrReg(n)
 			if aerr != nil {
 				return nil, false, aerr
-			}
-			if areg == "" && a64HostPtrLoad(b, n, scalarReg, dst, tree.Addr64, hostPtrs) {
-				loc[i] = fusedLoc{chained: willChain, pool: dst}
-				needsTrap = true
-				continue
 			}
 			if err := a64FusedLoad(b, n, scalarReg, offs, dst, tree.Addr64, areg); err != nil {
 				return nil, false, err
@@ -423,14 +383,10 @@ func a64SpliceFusedCorePtr(b *strings.Builder, tree *simdfuse.Tree, pool *ConstP
 					va = loc[a.Index].pool
 				}
 			case simdfuse.ArgPairIn:
-				if cr, isCarried := carried[a.Index]; isCarried {
-					va = cr
-				} else {
-					lo, hi := pairRegs(a)
-					fmt.Fprintf(b, "\tFMOVD %s, F1\n", lo)
-					fmt.Fprintf(b, "\tVMOV %s, V1.D[1]\n", hi)
-					va = 1
-				}
+				lo, hi := pairRegs(a)
+				fmt.Fprintf(b, "\tFMOVD %s, F1\n", lo)
+				fmt.Fprintf(b, "\tVMOV %s, V1.D[1]\n", hi)
+				va = 1
 			default:
 				return nil, false, fmt.Errorf("fused splice %s: malformed %s args", tree.Name, n.Op)
 			}
@@ -450,101 +406,6 @@ func a64SpliceFusedCorePtr(b *strings.Builder, tree *simdfuse.Tree, pool *ConstP
 			enc := 0x4F809000 | uint32(home)<<16 | uint32(va)<<5 | uint32(dst)
 			fmt.Fprintf(b, "\tWORD $0x%08x // fmul v%d.4s, v%d.4s, v%d.s[0]\n", enc, dst, va, home)
 			loc[i] = fusedLoc{chained: willChain, pool: dst}
-			continue
-		} else if n.Op == a64OpFmlaLane {
-			// acc += vec * scalar.s[0], single rounding (fast-math).
-			// The accumulator dies here; claim its register like the
-			// other accumulate ops.
-			var va int
-			switch a := n.Args[1]; a.Kind {
-			case simdfuse.ArgNode:
-				if loc[a.Index].chained {
-					va = 0
-				} else {
-					va = loc[a.Index].pool
-				}
-			case simdfuse.ArgPairIn:
-				if cr, isCarried := carried[a.Index]; isCarried {
-					va = cr
-				} else {
-					lo, hi := pairRegs(a)
-					fmt.Fprintf(b, "\tFMOVD %s, F1\n", lo)
-					fmt.Fprintf(b, "\tVMOV %s, V1.D[1]\n", hi)
-					va = 1
-				}
-			default:
-				return nil, false, fmt.Errorf("fused splice %s: malformed %s args", tree.Name, n.Op)
-			}
-			var home int
-			switch sc := n.Args[2]; {
-			case sc.Kind == simdfuse.ArgFloat:
-				home = floatHome[sc.Index]
-			case sc.Kind == simdfuse.ArgNode && tree.Nodes[sc.Index].Class() == simdfuse.ClassF32:
-				f, err := chains.takeSplatSource(sc.Index)
-				if err != nil {
-					return nil, false, err
-				}
-				home = f
-			default:
-				return nil, false, fmt.Errorf("fused splice %s: malformed %s source", tree.Name, n.Op)
-			}
-			var acc int
-			switch a := n.Args[0]; a.Kind {
-			case simdfuse.ArgNode:
-				if loc[a.Index].chained {
-					acc = 0
-				} else {
-					acc = loc[a.Index].pool
-				}
-			case simdfuse.ArgPairIn:
-				if cr, isCarried := carried[a.Index]; isCarried {
-					acc = cr
-				} else {
-					lo, hi := pairRegs(a)
-					fmt.Fprintf(b, "\tFMOVD %s, F2\n", lo)
-					fmt.Fprintf(b, "\tVMOV %s, V2.D[1]\n", hi)
-					acc = 2
-				}
-			default:
-				return nil, false, fmt.Errorf("fused splice %s: malformed %s acc", tree.Name, n.Op)
-			}
-			tgt := acc
-			if dual != nil && acc == dual.primary {
-				if dual.n%2 == 1 {
-					tgt = dual.second
-				}
-				dual.n++
-			}
-			enc := 0x4F801000 | uint32(home)<<16 | uint32(va)<<5 | uint32(tgt)
-			fmt.Fprintf(b, "\tWORD $0x%08x // fmla v%d.4s, v%d.4s, v%d.s[0]\n", enc, tgt, va, home)
-			// The accumulate stays IN PLACE: no chain copy, no park —
-			// per-block copies on the serial accumulator chain are what
-			// a fused multiply-add is supposed to remove. Consumers read
-			// the accumulator's register through the pool location; the
-			// staging registers (v0-v2) are stable until the next node.
-			if acc >= 16 {
-				// Reclaim acc's register as this node's home (it was
-				// freed when arg0 died); return the pre-allocated dst.
-				if !willChain {
-					for fi, fr := range freePool {
-						if fr == acc {
-							freePool[fi] = dst
-							dst = acc
-							break
-						}
-					}
-					if dst != acc {
-						// acc not in the pool (carried register):
-						// results live there; hand back dst.
-						freePool = append(freePool, dst)
-					}
-				}
-				loc[i] = fusedLoc{chained: false, pool: acc}
-			} else {
-				// Accumulator was rebuilt into scratch (v0-v2): park it.
-				vecCopy(dst, acc)
-				loc[i] = fusedLoc{chained: willChain, pool: dst}
-			}
 			continue
 		} else if n.Op == a64OpDot8Acc {
 			// sadalp: accumulate pairwise sums of arg1's int16 products
@@ -596,14 +457,10 @@ func a64SpliceFusedCorePtr(b *strings.Builder, tree *simdfuse.Tree, pool *ConstP
 					src = loc[a.Index].pool
 				}
 			case simdfuse.ArgPairIn:
-				if cr, isCarried := carried[a.Index]; isCarried {
-					src = cr
-				} else {
-					lo, hi := pairRegs(a)
-					fmt.Fprintf(b, "\tFMOVD %s, F1\n", lo)
-					fmt.Fprintf(b, "\tVMOV %s, V1.D[1]\n", hi)
-					src = 1
-				}
+				lo, hi := pairRegs(a)
+				fmt.Fprintf(b, "\tFMOVD %s, F1\n", lo)
+				fmt.Fprintf(b, "\tVMOV %s, V1.D[1]\n", hi)
+				src = 1
 			default:
 				return nil, false, fmt.Errorf("fused splice %s: malformed %s args", tree.Name, n.Op)
 			}
@@ -621,9 +478,9 @@ func a64SpliceFusedCorePtr(b *strings.Builder, tree *simdfuse.Tree, pool *ConstP
 			if len(n.Args) != 6 {
 				return nil, false, fmt.Errorf("fused splice %s: malformed %s args", tree.Name, n.Op)
 			}
-			// Sources land in the sanctioned scratch v1/v2 (pool and
-			// carried registers live at V16+, the chain value at v0 —
-			// no overlap); the pattern rides v3.
+			// Sources land in the sanctioned scratch v1/v2 (pool
+			// registers live at V16+, the chain value at v0 — no
+			// overlap); the pattern rides v3.
 			for k := 0; k < 2; k++ {
 				a := n.Args[k]
 				tbl := 1 + k
@@ -638,13 +495,9 @@ func a64SpliceFusedCorePtr(b *strings.Builder, tree *simdfuse.Tree, pool *ConstP
 						vecCopy(tbl, loc[a.Index].pool)
 					}
 				case simdfuse.ArgPairIn:
-					if cr, isCarried := carried[a.Index]; isCarried {
-						vecCopy(tbl, cr)
-					} else {
-						lo, hi := pairRegs(a)
-						fmt.Fprintf(b, "\tFMOVD %s, F%d\n", lo, tbl)
-						fmt.Fprintf(b, "\tVMOV %s, V%d.D[1]\n", hi, tbl)
-					}
+					lo, hi := pairRegs(a)
+					fmt.Fprintf(b, "\tFMOVD %s, F%d\n", lo, tbl)
+					fmt.Fprintf(b, "\tVMOV %s, V%d.D[1]\n", hi, tbl)
 				default:
 					return nil, false, fmt.Errorf("fused splice %s: malformed %s args", tree.Name, n.Op)
 				}
@@ -688,24 +541,19 @@ func a64SpliceFusedCorePtr(b *strings.Builder, tree *simdfuse.Tree, pool *ConstP
 						srcs[k] = loc[a.Index].pool
 					}
 				case simdfuse.ArgPairIn:
-					if cr, isCarried := carried[a.Index]; isCarried {
-						srcs[k] = cr
-					} else {
-						lo, hi := pairRegs(a)
-						fmt.Fprintf(b, "\tFMOVD %s, F%d\n", lo, scratch)
-						fmt.Fprintf(b, "\tVMOV %s, V%d.D[1]\n", hi, scratch)
-						srcs[k] = scratch
-						scratch++
-					}
+					lo, hi := pairRegs(a)
+					fmt.Fprintf(b, "\tFMOVD %s, F%d\n", lo, scratch)
+					fmt.Fprintf(b, "\tVMOV %s, V%d.D[1]\n", hi, scratch)
+					srcs[k] = scratch
+					scratch++
 				default:
 					return nil, false, fmt.Errorf("fused splice %s: malformed %s args", tree.Name, n.Op)
 				}
 			}
 			dotN, dotM := 1, 2
-			if raw || offs.fastMath() {
-				// Raw ops: the lane combine proved SDOT's grouping.
-				// Fast math: lane grouping is unobservable without
-				// bit-exactness. Feed the raw byte sources either way.
+			if raw {
+				// The lane combine proved SDOT's grouping: feed the raw
+				// byte sources.
 				dotN, dotM = srcs[0], srcs[1]
 			} else {
 				// TBL outputs live in v1/v2. When operand 1 was built into
@@ -726,9 +574,9 @@ func a64SpliceFusedCorePtr(b *strings.Builder, tree *simdfuse.Tree, pool *ConstP
 			acc := dst
 			if n.Op == a64OpSdot16 || n.Op == a64OpSdotRaw {
 				if acc == dotN || acc == dotM {
-					// Fast mode feeds SDOT the raw sources; a freed
-					// source register can be re-allocated as dst. Zero a
-					// scratch accumulator instead and move at the end.
+					// The freed register of a raw source can be
+					// re-allocated as dst. Zero a scratch accumulator
+					// instead and move at the end.
 					acc = 3
 				}
 				enc := 0x4F000400 | uint32(acc)
@@ -781,15 +629,11 @@ func a64SpliceFusedCorePtr(b *strings.Builder, tree *simdfuse.Tree, pool *ConstP
 						srcs[k] = loc[a.Index].pool
 					}
 				case simdfuse.ArgPairIn:
-					if cr, isCarried := carried[a.Index]; isCarried {
-						srcs[k] = cr
-					} else {
-						lo, hi := pairRegs(a)
-						fmt.Fprintf(b, "\tFMOVD %s, F%d\n", lo, scratch)
-						fmt.Fprintf(b, "\tVMOV %s, V%d.D[1]\n", hi, scratch)
-						srcs[k] = scratch
-						scratch++
-					}
+					lo, hi := pairRegs(a)
+					fmt.Fprintf(b, "\tFMOVD %s, F%d\n", lo, scratch)
+					fmt.Fprintf(b, "\tVMOV %s, V%d.D[1]\n", hi, scratch)
+					srcs[k] = scratch
+					scratch++
 				default:
 					return nil, false, fmt.Errorf("fused splice %s: malformed %s args", tree.Name, n.Op)
 				}
@@ -854,12 +698,6 @@ func a64SpliceFusedCorePtr(b *strings.Builder, tree *simdfuse.Tree, pool *ConstP
 						srcs[k] = src.pool
 					}
 				case simdfuse.ArgPairIn:
-					if cr, isCarried := carried[a.Index]; isCarried {
-						// Loop-carried value: read in place from its
-						// fixed register, exactly like a parked node.
-						srcs[k] = cr
-						break
-					}
 					lo, hi := pairRegs(a)
 					fmt.Fprintf(b, "\tFMOVD %s, F%d\n", lo, opTargets[k])
 					fmt.Fprintf(b, "\tVMOV %s, V%d.D[1]\n", hi, opTargets[k])
@@ -893,14 +731,8 @@ func a64SpliceFusedCorePtr(b *strings.Builder, tree *simdfuse.Tree, pool *ConstP
 			// Copy path: route operands into the body's expected
 			// registers, run it verbatim, park the result.
 			for k, a := range vArgs {
-				if a.Kind == simdfuse.ArgPairIn {
-					if cr, isCarried := carried[a.Index]; isCarried {
-						vecCopy(opTargets[k], cr)
-					}
-					continue // non-carried pair inputs already built in place
-				}
 				if a.Kind != simdfuse.ArgNode {
-					continue
+					continue // pair inputs already built in place
 				}
 				src := loc[a.Index]
 				if src.chained {
@@ -950,26 +782,15 @@ var fusedMemOpsA64 = map[string]int{
 	"v128_load32_splat": 2,
 	"v128_load16x4_u":   2,
 	"v128_load32_lane":  3, // + the v128 operand the lane inserts into
-	// Unchecked twins the x64 loop-level window hoist rewrites narrow
-	// loads into (see x64SpliceLoop). They exist only inside that
-	// splicer's local tree copy — the a64 splicer and the Go fallback
-	// never see them.
-	"v128_load32_splat_nc": 2,
-	"v128_load16x4_u_nc":   2,
-	"v128_load32_zero_nc":  2,
-	"v128_load64_zero_nc":  2,
 }
 
 // dst0Src resolves the register of the v128 VALUE operand of a store or
 // of a lane load: a chained value sits in v0, a parked one in its pool
-// register, a loop-carried one in its fixed register. Other pair inputs
-// return -1 (the caller builds them into scratch itself).
-func dst0Src(loc []fusedLoc, carried map[int]int, n simdfuse.Node) int {
+// register. Pair inputs return -1 (the caller builds them into scratch
+// itself).
+func dst0Src(loc []fusedLoc, n simdfuse.Node) int {
 	a := n.Args[len(n.Args)-1]
 	if a.Kind != simdfuse.ArgNode {
-		if cr, isCarried := carried[a.Index]; isCarried {
-			return cr
-		}
 		return -1
 	}
 	if loc[a.Index].chained {
@@ -1207,320 +1028,4 @@ func a64FusedLoad(b *strings.Builder, n simdfuse.Node, scalarReg func(simdfuse.A
 	enc := 0x3CE06800 | uint32(25)<<16 | uint32(20)<<5 | uint32(dst)
 	fmt.Fprintf(b, "\tWORD $0x%08x // ldr q%d, [x20, x25]\n", enc, dst)
 	return nil
-}
-
-// a64SpliceLoop synthesizes a whole fused countdown loop: prologue,
-// carried values seeded into fixed registers, the region body under a
-// local label, bumps and the counter test, then the exit epilogue.
-// site disambiguates labels between splice sites in one function.
-func a64SpliceLoop(b *strings.Builder, loop *simdfuse.Loop, pool *ConstPool, offs *ModuleOffsets, site string, portable bool) (bool, bool, error) {
-	// The register-only splice reads every argument from R0..R15; a
-	// wider signature (memory64 windows may carry more slots) spills
-	// onto the ABIInternal stack, which this path cannot see — keep
-	// the helper CALL instead.
-	if 1+loop.Tree.NumScalars+1+loop.NumDeltas+2*loop.Tree.NumPairs > 16 {
-		return false, false, fmt.Errorf("fused loop %s: %w: arguments past R15", loop.Tree.Name, errFusedCapacity)
-	}
-	tree := loop.Tree
-	if err := a64FusedProlog(b, tree, offs); err != nil {
-		return false, false, err
-	}
-	if loop.Dec <= 0 || loop.Dec >= 4096 {
-		return false, false, fmt.Errorf("fused loop %s: bad dec %d", tree.Name, loop.Dec)
-	}
-	if loop.ExitGT && (loop.PreTest || loop.ExitThresh < 0 || loop.ExitThresh >= 4096) {
-		return false, false, fmt.Errorf("fused loop %s: bad exit threshold %d", tree.Name, loop.ExitThresh)
-	}
-	carried := map[int]int{}
-	var reserve []int
-	pairBase := func(idx int) (string, string) {
-		base := 1 + tree.NumScalars + 1 + loop.NumDeltas + 2*idx
-		return a64FusedArgReg(base), a64FusedArgReg(base + 1)
-	}
-	for j, cp := range loop.CarriedPairs {
-		r := 30 - j
-		carried[cp[0]] = r
-		reserve = append(reserve, r)
-		lo, hi := pairBase(cp[0])
-		fmt.Fprintf(b, "\tFMOVD %s, F%d\n", lo, r)
-		fmt.Fprintf(b, "\tVMOV %s, V%d.D[1]\n", hi, r)
-	}
-	// Hoist the SDOT TBL-permutation constant: loop-invariant, one
-	// fixed register below the carried block. If the carried block is
-	// implausibly deep, fall back to lazy in-body materialization.
-	// Fast math feeds SDOT raw sources — no permutation constant.
-	sdotIdx := -1
-	if r := 30 - len(loop.CarriedPairs); r >= 16 && !offs.fastMath() && a64TreeHasSdot(tree, portable, false) {
-		sdotIdx = r
-		reserve = append(reserve, r)
-		a64EmitSdotIdx(b, r)
-	}
-	// Fast math: split the serial FMLA accumulator across two
-	// registers (see a64DualAcc). Only the single-accumulator kernel
-	// shape qualifies; the partner register takes the slot the SDOT
-	// constant would have used.
-	var dual *a64DualAcc
-	if r := 30 - len(loop.CarriedPairs); r >= 16 && offs.fastMath() &&
-		len(loop.CarriedPairs) == 1 && a64TreeFmlaCount(tree, portable, true) >= 2 {
-		dual = &a64DualAcc{primary: 30, second: r}
-		reserve = append(reserve, r)
-		fmt.Fprintf(b, "\tWORD $0x%08x // movi v%d.4s, #0 (dual acc)\n", 0x4F000400|uint32(r), r)
-	}
-	counterReg := a64FusedArgReg(1 + loop.CounterScalar)
-	// Counter width: an int64 counter uses the X-form compare,
-	// subtract and branch (W forms otherwise).
-	cmpOp, subOp, cbzOp, cbnzOp := "CMPW", "SUBW", "CBZW", "CBNZW"
-	if loop.CounterWide {
-		cmpOp, subOp, cbzOp, cbnzOp = "CMP", "SUB", "CBZ", "CBNZ"
-	}
-	// Carry host pointers (memory base + bump-carried address scalar)
-	// in the argument registers the signature leaves free: the load
-	// emitters then use immediate-offset forms off them. Recomputed at
-	// the top of every unroll copy.
-	argsUsed := 1 + tree.NumScalars + 1 + loop.NumDeltas + 2*tree.NumPairs
-	var freePtrRegs []string
-	for r := argsUsed; r <= 15; r++ {
-		freePtrRegs = append(freePtrRegs, a64FusedArgReg(r))
-	}
-	freePtrRegs = append(freePtrRegs, "R16")
-	hostPtrs := a64LoopHostPtrs(loop, freePtrRegs)
-	if !tree.Addr64 {
-		// The high half of the register of an int32 argument is undefined,
-		// and the pointers and range checks below use the whole register.
-		for _, hp := range a64SortedHostPtrs(hostPtrs) {
-			reg := a64FusedArgReg(1 + hp.scalar)
-			fmt.Fprintf(b, "\tMOVWU %s, %s\n", reg, reg)
-		}
-	}
-	// One iteration step: the region body, carried write-back, bumps
-	// and the counter decrement. Emitted once per unroll copy — the
-	// order of every memory operation is exactly the sequential
-	// program's, so a trap mid-copy leaves precisely the effects the
-	// original would have committed.
-	var loc []fusedLoc
-	needsTrap := false
-	// Whole-loop range checks: one prologue check per carried pointer
-	// replaces its per-load checks (store-free do-while loops only —
-	// see a64HoistLoopChecks for the soundness argument).
-	if len(hostPtrs) > 0 {
-		if a64HoistLoopChecks(b, loop, hostPtrs, counterReg, tree.Addr64) {
-			needsTrap = true
-		}
-	}
-	step := func() error {
-		for _, hp := range a64SortedHostPtrs(hostPtrs) {
-			hp.start(b)
-		}
-		var err error
-		var trap bool
-		loc, trap, err = a64SpliceFusedCorePtr(b, tree, pool, offs, carried, reserve, 1+loop.NumDeltas, true, sdotIdx, portable, dual, hostPtrs)
-		if err != nil {
-			return err
-		}
-		needsTrap = needsTrap || trap
-		for j, cp := range loop.CarriedPairs {
-			src := 0
-			if !loc[cp[1]].chained {
-				src = loc[cp[1]].pool
-			}
-			if err := a64VecCopy(b, 30-j, src); err != nil {
-				return err
-			}
-		}
-		// Bumps wrap mod 2^32 on wasm32 (W-form adds); an Addr64
-		// loop's pointer scalars advance at full width instead. The
-		// per-iteration bounds checks inside the body keep a runaway
-		// pointer from ever being dereferenced.
-		bumpAdd, bumpImm := "ADDW", "ADDW"
-		if tree.Addr64 {
-			bumpAdd, bumpImm = "ADD", "ADD"
-		}
-		for _, bump := range loop.Bumps {
-			reg := a64FusedArgReg(1 + bump.Scalar)
-			if bump.DeltaScalar >= 0 {
-				dreg := a64FusedArgReg(1 + tree.NumScalars + 1 + bump.DeltaScalar)
-				fmt.Fprintf(b, "\t%s %s, %s, %s\n", bumpAdd, dreg, reg, reg)
-			} else if bump.Delta >= 0 && bump.Delta < 4096 {
-				fmt.Fprintf(b, "\t%s $%d, %s, %s\n", bumpImm, bump.Delta, reg, reg)
-			} else {
-				fmt.Fprintf(b, "\tMOVD $%d, R22\n", bump.Delta)
-				fmt.Fprintf(b, "\t%s R22, %s, %s\n", bumpAdd, reg, reg)
-			}
-		}
-		fmt.Fprintf(b, "\t%s $%d, %s, %s\n", subOp, loop.Dec, counterReg, counterReg)
-		return nil
-	}
-	unroll := offs.fuseLoopUnroll()
-	loopLabel := "gcasmfxl" + site
-	exitLabel := "gcasmfxlx" + site
-	// The threshold backedge is body-first for EVERY initial counter
-	// (the source loop is a do-while), so the pre-tested fast lane
-	// below would skip the mandatory first iteration; take the plain
-	// lane instead.
-	if loop.ExitGT {
-		fmt.Fprintf(b, "%s:\n", loopLabel)
-		if err := step(); err != nil {
-			return false, false, err
-		}
-		fmt.Fprintf(b, "\t%s $%d, %s\n", cmpOp, loop.ExitThresh, counterReg)
-		fmt.Fprintf(b, "\tBGT %s\n", loopLabel)
-	} else if unroll > 1 && loop.Dec < 4096/int32(unroll) {
-		// Fast lane: process `unroll` iterations per branch while the
-		// counter allows, then finish one at a time. Both lanes use
-		// the same step emission, so semantics are the sequential
-		// program's.
-		mainLabel := "gcasmfxlm" + site
-		tailLabel := "gcasmfxlt" + site
-		fmt.Fprintf(b, "\t%s $%d, %s\n", cmpOp, loop.Dec*int32(unroll), counterReg)
-		fmt.Fprintf(b, "\tBLO %s\n", tailLabel)
-		fmt.Fprintf(b, "%s:\n", mainLabel)
-		for k := 0; k < unroll; k++ {
-			if err := step(); err != nil {
-				return false, false, err
-			}
-		}
-		fmt.Fprintf(b, "\t%s $%d, %s\n", cmpOp, loop.Dec*int32(unroll), counterReg)
-		fmt.Fprintf(b, "\tBHS %s\n", mainLabel)
-		if loop.PreTest {
-			fmt.Fprintf(b, "%s:\n", tailLabel)
-			fmt.Fprintf(b, "\t%s $%d, %s\n", cmpOp, loop.Dec, counterReg)
-			fmt.Fprintf(b, "\tBLO %s\n", exitLabel)
-			if err := step(); err != nil {
-				return false, false, err
-			}
-			fmt.Fprintf(b, "\tB %s\n", tailLabel)
-		} else {
-			// The fast lane may have consumed everything. A do-while loop
-			// that enters with 0 runs, and its counter wraps.
-			fmt.Fprintf(b, "\t%s %s, %s\n", cbzOp, counterReg, exitLabel)
-			fmt.Fprintf(b, "%s:\n", tailLabel)
-			if err := step(); err != nil {
-				return false, false, err
-			}
-			fmt.Fprintf(b, "\t%s %s, %s\n", cbnzOp, counterReg, tailLabel)
-		}
-		fmt.Fprintf(b, "%s:\n", exitLabel)
-	} else {
-		fmt.Fprintf(b, "%s:\n", loopLabel)
-		if loop.PreTest {
-			fmt.Fprintf(b, "\t%s $%d, %s\n", cmpOp, loop.Dec, counterReg)
-			fmt.Fprintf(b, "\tBLO %s\n", exitLabel)
-		}
-		if err := step(); err != nil {
-			return false, false, err
-		}
-		if loop.PreTest {
-			fmt.Fprintf(b, "\tB %s\n", loopLabel)
-			fmt.Fprintf(b, "%s:\n", exitLabel)
-		} else {
-			fmt.Fprintf(b, "\t%s %s, %s\n", cbnzOp, counterReg, loopLabel)
-		}
-	}
-	if dual != nil {
-		enc := 0x4E20D400 | uint32(dual.second)<<16 | uint32(dual.primary)<<5 | uint32(dual.primary)
-		fmt.Fprintf(b, "\tWORD $0x%08x // fadd v%d.4s, v%d.4s, v%d.4s (dual acc join)\n", enc, dual.primary, dual.primary, dual.second)
-	}
-	// Exit epilogue: final scalar values first (their result registers
-	// sit above every source register — verified — so no move
-	// clobbers a pending source), then the carried roots.
-	roots := tree.RootList()
-	moves := map[int]int{} // dst reg index -> src reg index
-	for j, xs := range loop.ExitScalars {
-		moves[2*len(roots)+j] = 1 + xs
-	}
-	wideDst := map[int]bool{}
-	for j, xs := range loop.ExitScalars {
-		if (xs == loop.CounterScalar && loop.CounterWide) || (tree.Addr64 && xs != loop.CounterScalar) {
-			// Addr64 exit scalars are the int64 pointer parameters
-			// (the counter keeps its own declared width).
-			wideDst[2*len(roots)+j] = true
-		}
-	}
-	movFor := func(dst int) string {
-		if wideDst[dst] {
-			return "MOVD"
-		}
-		return "MOVW"
-	}
-	emitParallelMoves(b, moves, func(dst, src int) string {
-		return fmt.Sprintf("\t%s %s, %s\n", movFor(dst), a64FusedArgReg(src), a64FusedArgReg(dst))
-	}, func(dst, src int) (string, string) {
-		return fmt.Sprintf("\t%s %s, R22\n", movFor(dst), a64FusedArgReg(src)),
-			fmt.Sprintf("\t%s R22, %s\n", movFor(dst), a64FusedArgReg(dst))
-	})
-	carriedOf := map[int]int{}
-	for j, cp := range loop.CarriedPairs {
-		carriedOf[cp[1]] = 30 - j
-	}
-	for k, r := range roots {
-		src, ok := carriedOf[r]
-		if !ok {
-			src = 0
-			if !loc[r].chained {
-				src = loc[r].pool
-			}
-		}
-		fmt.Fprintf(b, "\tFMOVD F%d, R%d\n", src, 2*k)
-		fmt.Fprintf(b, "\tVMOV V%d.D[1], R%d\n", src, 2*k+1)
-	}
-	return true, needsTrap, nil
-}
-
-// emitParallelMoves realizes a register permutation/shuffle without
-// clobbering pending sources: ready moves (destination not needed as
-// any remaining source) first, one temp-register break per cycle.
-func emitParallelMoves(b *strings.Builder, moves map[int]int,
-	emit func(dst, src int) string, viaTemp func(dst, src int) (string, string)) {
-	pending := map[int]int{}
-	var order []int // sorted destinations: map order must not reach the output
-	for d, s := range moves {
-		if d != s {
-			pending[d] = s
-			order = append(order, d)
-		}
-	}
-	sortInts(order)
-	free := func(d int) bool {
-		for _, os := range pending {
-			if os == d {
-				return false
-			}
-		}
-		return true
-	}
-	// Emit every move whose destination no other pending move still
-	// reads; repeat until only cycles remain.
-	drain := func() {
-		for progress := true; progress; {
-			progress = false
-			for _, d := range order {
-				s, ok := pending[d]
-				if !ok || !free(d) {
-					continue
-				}
-				b.WriteString(emit(d, s))
-				delete(pending, d)
-				progress = true
-			}
-		}
-	}
-	drain()
-	for len(pending) > 0 {
-		// A cycle: break it through the temp register, starting from
-		// the lowest pending destination.
-		for _, d := range order {
-			s, ok := pending[d]
-			if !ok {
-				continue
-			}
-			save, restore := viaTemp(d, s)
-			b.WriteString(save)
-			// Everything reading s now reads the temp; realize the rest
-			// of the cycle, then land the temp.
-			delete(pending, d)
-			drain()
-			b.WriteString(restore)
-			break
-		}
-	}
 }
