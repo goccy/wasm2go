@@ -28,6 +28,7 @@ import (
 	"go/printer"
 	"go/token"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -136,12 +137,9 @@ func (fb *fusedTreeBuilder) chaseF32(e ast.Expr) (int, bool) {
 		}
 		return 0, false
 	case *ast.StarExpr:
-		addr, off, is64, ok := matchMemDeref(x, "float32")
+		addr, off, ok := matchMemDeref(x, "float32")
 		if !ok {
 			return 0, false
-		}
-		if is64 {
-			fb.addr64 = true
 		}
 		args, ok := fb.chaseLoadArgs(addr, off)
 		if !ok {
@@ -176,12 +174,9 @@ func (fb *fusedTreeBuilder) chaseF32(e ast.Expr) (int, bool) {
 // chaseLoad16Deref matches a `*(*uint16)(...)` linear-memory read and
 // registers it as a scalar_i32_load16_u node over the chased address.
 func (fb *fusedTreeBuilder) chaseLoad16Deref(inner *ast.StarExpr) (simdfuse.Arg, bool) {
-	addr, off, is64, mok := matchMemDeref(inner, "uint16")
+	addr, off, mok := matchMemDeref(inner, "uint16")
 	if !mok {
 		return simdfuse.Arg{}, false
-	}
-	if is64 {
-		fb.addr64 = true
 	}
 	args, aok := fb.chaseLoadArgs(addr, off)
 	if !aok {
@@ -299,15 +294,14 @@ func (fb *fusedTreeBuilder) chaseNarrowExtract16(x *ast.BinaryExpr) (simdfuse.Ar
 	}
 	var (
 		addr, off ast.Expr
-		is64      bool
 		bits      int32
 	)
 	for _, w := range []struct {
 		typ  string
 		bits int32
 	}{{"uint64", 64}, {"int64", 64}, {"uint32", 32}, {"int32", 32}} {
-		if a, o, i64, mok := matchMemDeref(star, w.typ); mok {
-			addr, off, is64, bits = a, o, i64, w.bits
+		if a, o, mok := matchMemDeref(star, w.typ); mok {
+			addr, off, bits = a, o, w.bits
 			break
 		}
 	}
@@ -335,9 +329,6 @@ func (fb *fusedTreeBuilder) chaseNarrowExtract16(x *ast.BinaryExpr) (simdfuse.Ar
 			}
 			*last = simdfuse.Arg{Kind: simdfuse.ArgNode, Index: idx}
 		}
-	}
-	if is64 {
-		fb.addr64 = true
 	}
 	idx, nok := fb.addScalarNode("scalar_i32_load16_u", args)
 	if !nok {
@@ -599,7 +590,7 @@ func (fb *fusedTreeBuilder) chaseAddr(e ast.Expr) (simdfuse.Arg, bool) {
 	// SUB never appears in a wasm32 address (the emitter folds negative
 	// offsets into the memarg), so this is gated to keep the wasm32
 	// path byte-identical.
-	if bin, ok := e.(*ast.BinaryExpr); ok && fb.addr64 && bin.Op == token.SUB {
+	if bin, ok := e.(*ast.BinaryExpr); ok && fb.mem64() && bin.Op == token.SUB {
 		if c, cok := fb.addrConstValue(bin.Y); cok {
 			l, lok := fb.chaseI32(bin.X)
 			if !lok {
@@ -626,7 +617,7 @@ func (fb *fusedTreeBuilder) chaseAddr(e ast.Expr) (simdfuse.Arg, bool) {
 		// wasm32 keeps its exact original const matcher; memory64 needs
 		// the int64-aware one for `int64(...)`-wrapped offsets.
 		addrConst := func(e ast.Expr) (int32, bool) {
-			if fb.addr64 {
+			if fb.mem64() {
 				return fb.addrConstValue(e)
 			}
 			return fb.constValueOf(stripU32(e))
@@ -719,6 +710,16 @@ func (fb *fusedTreeBuilder) mem64() bool {
 	return fb.sc != nil && fb.sc.em != nil && fb.sc.em.mem64
 }
 
+// memory reports whether the region accesses the memory, and if so, whether the
+// addresses have 64 bits (see simdfuse.Tree.Addr64). Both follow from its nodes
+// and the module, so regions with the same nodes, which share a function, agree.
+func (fb *fusedTreeBuilder) memory() (accessed, addr64 bool) {
+	accessed = slices.ContainsFunc(fb.nodes, func(n simdfuse.Node) bool {
+		return isMemHelperOp(n.Op) || simdfuse.ScalarMemOp(n.Op) || simdfuse.IsStore(n.Op)
+	})
+	return accessed, accessed && fb.mem64()
+}
+
 // addChaseScalarArg adds (or dedups) one scalar parameter sourced by a
 // chased expression. Chased reads happen INSIDE the fused call, so
 // they are recorded in chaseReads (checked against remaining
@@ -776,42 +777,41 @@ func helperName(fun ast.Expr) string {
 // emitter's function-local cache of m.M; no call can intervene inside
 // a window, so the cached pointer cannot go stale relative to the
 // fused call's own memory base.
-func matchMemDeref(star *ast.StarExpr, typ string) (addr, off ast.Expr, is64 bool, ok bool) {
+func matchMemDeref(star *ast.StarExpr, typ string) (addr, off ast.Expr, ok bool) {
 	conv, ok := star.X.(*ast.CallExpr)
 	if !ok || len(conv.Args) != 1 {
-		return nil, nil, false, false
+		return nil, nil, false
 	}
 	paren, ok := conv.Fun.(*ast.ParenExpr)
 	if !ok {
-		return nil, nil, false, false
+		return nil, nil, false
 	}
 	ptr, ok := paren.X.(*ast.StarExpr)
 	if !ok {
-		return nil, nil, false, false
+		return nil, nil, false
 	}
 	if id, ok := ptr.X.(*ast.Ident); !ok || id.Name != typ {
-		return nil, nil, false, false
+		return nil, nil, false
 	}
 	base, addr, ok := matchUnsafeAdd(conv.Args[0])
 	if !ok {
-		return nil, nil, false, false
+		return nil, nil, false
 	}
 	if inner, a, ok := matchUnsafeAdd(base); ok {
 		base, addr, off = inner, a, addr
 	}
 	if id, ok := base.(*ast.Ident); !ok || id.Name != "mBase" {
-		return nil, nil, false, false
+		return nil, nil, false
 	}
 	// memory64 wraps the address in uint64(...) before unsafe.Add;
 	// unwrap it so the address chase sees the raw arithmetic (wasm32
-	// keeps whatever the emitter produced — usually a bare sum). The
-	// returned is64 marks the whole tree Addr64 at the call site.
+	// keeps whatever the emitter produced — usually a bare sum).
 	if conv, ok := addr.(*ast.CallExpr); ok && len(conv.Args) == 1 {
 		if id, ok := conv.Fun.(*ast.Ident); ok && id.Name == "uint64" {
-			addr, is64 = conv.Args[0], true
+			addr = conv.Args[0]
 		}
 	}
-	return addr, off, is64, true
+	return addr, off, true
 }
 
 // matchUnsafeAdd matches unsafe.Add(ptr, n).

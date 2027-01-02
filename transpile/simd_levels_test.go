@@ -133,6 +133,39 @@ func main() {
 	}
 }
 
+// The addresses of a memory64 module are 64-bit arguments of a fused function,
+// whatever they consist of, and one without any address has no such arguments.
+func TestFusedAddressesMemory64(t *testing.T) {
+	t.Parallel()
+	const fixture = "cg_simd_m64_addresses.wasm"
+	if n := len(translateFused(t, fixture, transpile.Options{StepBudget: true, PureOnly: true}).FusedSimd); n == 0 {
+		t.Error("no region of SIMD instructions is fused")
+	}
+	for name, opts := range map[string]transpile.Options{
+		"assembly": {},
+		"steps":    {StepBudget: true}, // the assembly is made from the fused functions
+		"pure":     {PureOnly: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dir, _ := writeProgram(t, testfixture.Wasm(t, fixture), opts, false, resultMain(`
+	for i, p := range []int64{0x10010, 0x10020, 0x100000010, 0x100000020} {
+		$CALL{Set}(p, float32(i+2))
+	}
+	$CALL{Near}()
+	result(func() int32 { return int32($CALL{Get}(1024)) })
+	$CALL{Far}()
+	result(func() int32 { return int32($CALL{Get}(1036)) })
+	$CALL{Offsets}(0x10000)
+	result(func() int32 { return int32($CALL{Get}(1028)) })
+	result(func() int32 { return int32($CALL{Plain}(2, 3, 1)) })
+	result(func() int32 { return int32($CALL{Scaled}(0x10010, 2, 1)) })
+`))
+			requireOutput(t, dir, "9\n25\n9\n12\n24\n")
+		})
+	}
+}
+
 // TestGcasmSimdUnusedValue: a SIMD value the module never uses, inside a
 // fused region, does not keep the generated code from compiling.
 func TestGcasmSimdUnusedValue(t *testing.T) {

@@ -185,7 +185,7 @@ func (fb *fusedTreeBuilder) rewriteF16GatherGroup(tailIdx int, chain [4]int, tab
 	// The rewrite removes the original per-lane call sites, so the
 	// synthetic fallback body's helpers must be registered here.
 	fb.sc.em.useHelper("simd_f16x4_cvt")
-	if fb.addr64 {
+	if fb.mem64() {
 		fb.sc.em.useHelper("simd_m64_v128_load16x4_u")
 	} else {
 		fb.sc.em.useHelper("simd_v128_load16x4_u")
@@ -295,10 +295,7 @@ func (fb *fusedTreeBuilder) f16WordGather(chain [4]int) ([]simdfuse.Arg, int64, 
 	if !ok {
 		return nil, 0, false
 	}
-	// The uint64 address wrapper on the 64-bit load carries no
-	// memory64 information (every 8-byte deref widens its offset), so
-	// addr64 is deliberately not derived from it here.
-	addr, off, _, mok := matchMemDeref(star, "int64")
+	addr, off, mok := matchMemDeref(star, "int64")
 	if !mok {
 		return nil, 0, false
 	}
