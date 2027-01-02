@@ -34,6 +34,8 @@ packages (pass `-out-dir`):
 └── ...
 ```
 
+- `<pkg>.go` is called `module.go` if Go gives that name a meaning, as it does
+  to `x_test.go` and `x_linux.go`, or if another file has it.
 - A chunk holds at most 64 KiB of wasm function bodies (a single larger
   function gets a chunk of its own): the chunk's size bounds the memory
   its compilation takes, which a 32-bit host's pure-Go build feels most.

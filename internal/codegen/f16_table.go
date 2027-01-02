@@ -3,7 +3,6 @@ package codegen
 import (
 	"encoding/binary"
 	"fmt"
-	"os"
 	"sort"
 )
 
@@ -93,21 +92,18 @@ func (t *translator) hasIEEEF16TableAt(base uint32) bool {
 	return true
 }
 
-// warnUnverifiedF16Tables warns, once translation is done, about f16
+// noteUnverifiedF16Tables notes, once translation is done, the f16
 // gather sites whose base verified NEITHER statically nor through
 // init-loop detection: the table-keyed rewrites stayed off there — a
-// pure performance loss that is otherwise invisible. With the F16Table
-// option set the warning has no switch of its own, so a detection miss
-// after a module change is loud in every pipeline log; without it no
-// table is looked for and nothing is said.
-func (t *translator) warnUnverifiedF16Tables() error {
+// pure performance loss that is otherwise invisible. Without the
+// F16Table option no table is looked for and nothing is noted.
+func (t *translator) noteUnverifiedF16Tables() {
 	if msg := unverifiedF16GatherMsg(!t.opts.F16Table, t.f16TablesOK); msg != "" {
-		fmt.Fprintln(os.Stderr, msg)
+		t.note("%s", msg)
 	}
-	return nil
 }
 
-// unverifiedF16GatherMsg is warnUnverifiedF16Tables' decision: empty
+// unverifiedF16GatherMsg is noteUnverifiedF16Tables' decision: empty
 // means the rewrites are disabled, no gather sites exist, or every
 // queried base verified.
 func unverifiedF16GatherMsg(disabled bool, tables map[uint32]bool) string {
@@ -125,7 +121,7 @@ func unverifiedF16GatherMsg(disabled bool, tables map[uint32]bool) string {
 	}
 	sort.Slice(unverified, func(i, j int) bool { return unverified[i] < unverified[j] })
 	return fmt.Sprintf(
-		"wasm2go: f16 gather sites at bases %v were not verified (no static table image, no init-loop coverage) — the table-keyed rewrites stayed OFF there",
+		"f16 gather sites at bases %v were not verified (no static table image, no init-loop coverage) — the table-keyed rewrites stayed OFF there",
 		unverified)
 }
 
@@ -174,7 +170,7 @@ func (t *translator) f16TableOK(base uint32) bool {
 		t.detectRuntimeTables()
 		if t.runtimeInitCovered(base) {
 			ok = true
-			t.noteF16TableDetection(base)
+			t.note("f16 table auto-detected at %d (runtime init-loop coverage)", base)
 		}
 	}
 	t.f16TablesOK[base] = ok

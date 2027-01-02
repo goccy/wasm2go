@@ -24,6 +24,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 
 	"github.com/goccy/wasm2go/internal/codegen"
@@ -53,6 +54,8 @@ type Options = codegen.Options
 //     WASI, the per-platform companions of the WASI runtime
 //     (wasip1_native_posix.go, wasip1_native_other.go and the
 //     wasip1_hostnumbers_* tables).
+//   - Notes: what the caller should know of a translation that succeeded,
+//     such as an option that had no effect.
 type Result = codegen.Result
 
 // Parse decodes a WebAssembly binary module from r.
@@ -73,6 +76,7 @@ func ParseDWARF(r io.Reader) (m *Module, err error) {
 // When the wasm exceeds the budget, w is unused and Result.Files
 // holds the relative-path → bytes for the multi-package layout. It
 // is the library entry point that the wasm2go command itself wraps.
+// It does not change m, which several goroutines may translate at once.
 //
 // The amd64 fast path is the gcasm backend: the pure-Go bodies are
 // compiled by the host Go toolchain at GENERATION time, the -S
@@ -92,6 +96,12 @@ func Translate(w io.Writer, m *Module, opts Options) (Result, error) {
 
 func translate(mainBuf *bytes.Buffer, m *Module, opts Options) (res Result, err error) {
 	defer defect.Recover(&err)
+	// The translation marks in the module which tables and tags it shares with
+	// others, so it works on a module of its own.
+	own := *m
+	own.Imports, own.Tables, own.Tags = slices.Clone(m.Imports), slices.Clone(m.Tables), slices.Clone(m.Tags)
+	m = &own
+	defer lower.Forget(m)
 	opts.PureOnly = opts.PureOnly || opts.DWARFLines
 	// Assembly overrides: validate the project's manifest against the
 	// module up front, and pin its exports out of line before lowering.
@@ -142,7 +152,7 @@ func translate(mainBuf *bytes.Buffer, m *Module, opts Options) (res Result, err 
 			}
 		}
 	}
-	gcasmFiles, _, err := gcasm.Build(m, mainBuf.Bytes(), treeIn, opts.OutputImportPath, res.FusedSimd, gcasm.Config{
+	gcasmFiles, stats, err := gcasm.Build(m, mainBuf.Bytes(), treeIn, opts.OutputImportPath, res.FusedSimd, gcasm.Config{
 		AsmOverrides: ovr,
 		GoBodies:     res.GoBodies,
 		VectorAsm:    res.VectorAsm,
@@ -150,6 +160,7 @@ func translate(mainBuf *bytes.Buffer, m *Module, opts Options) (res Result, err 
 	if err != nil {
 		return res, fmt.Errorf("gcasm backend: %w", err)
 	}
+	res.Notes = append(res.Notes, stats.Notes...)
 	if res.Files == nil {
 		res.Files = map[string][]byte{}
 	}

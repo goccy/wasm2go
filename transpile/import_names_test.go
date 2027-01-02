@@ -189,6 +189,49 @@ func main() { fmt.Println("built") }
 	}
 }
 
+// An export may have the name of a translated function, one that there is or
+// not, and an import module the one that go_asm.h gives the Module's size.
+func TestNamesOfTheAssembly(t *testing.T) {
+	bin := testfixture.WasmOf(t, `(module
+  (import "_size" "f" (func $f (result i32)))
+  (memory 1)
+  (func (export "Fn3") (param i32) (result i32) (i32.add (call $f) (local.get 0)))
+  (func (export "Fn14") (param i32) (result i32)
+    (i32x4.extract_lane 0 (i32x4.add (v128.load (local.get 0)) (i32x4.splat (call $square (i32.const 7))))))
+  (func $square (param i32) (result i32) (i32.mul (local.get 0) (local.get 0))))`)
+	const mainSrc = `package main
+
+import (
+	"fmt"
+
+	"m64test/pkg"
+	%s
+)
+
+type host struct{}
+
+func (host) F(*%s.Module) int32 { return 10 }
+
+func main() {
+	m := pkg.New(host{})
+	fmt.Println(%s)
+}
+`
+	for _, l := range layouts {
+		t.Run(l.name, func(t *testing.T) {
+			src := fmt.Sprintf(mainSrc, "", "pkg", "m.Fn3(1), m.Fn14(0)")
+			if l.module == "base" {
+				src = fmt.Sprintf(mainSrc, `"m64test/pkg/base"`, "base", "pkg.Fn3(m, 1), pkg.Fn14(m, 0)")
+			}
+			t.Parallel()
+			dir := buildMem64Bin(t, bin, src, codegen.WithMultiPackageThreshold(transpile.Options{}, l.packageBytes))
+			if got := runMem64(t, dir); got != "11 49" {
+				t.Errorf("got %s, want 11 49", got)
+			}
+		})
+	}
+}
+
 // outputNames returns Go's keywords and the names in the translation of bin of
 // the Module's fields and methods, of what its package exports and of what its
 // constructors use, each also with its first letter in the other case.

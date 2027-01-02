@@ -53,24 +53,3 @@ func TestEntryExportsRoots(t *testing.T) {
 		})
 	}
 }
-
-// TestBulkExportEmptyWarning confirms that BulkExportPrefix matching
-// zero exports surfaces the diagnostic warning to stderr — the
-// caller would otherwise silently get back per-export wrappers and
-// wonder why no Inv_ functions were emitted.
-func TestBulkExportEmptyWarning(t *testing.T) {
-	mod := readFixture(t, "arith.wasm")
-	var buf bytes.Buffer
-	if _, err := codegen.Translate(&buf, mod, codegen.Options{
-		Package: "pkg", OutputImportPath: "gentest/pkg",
-		BulkExportPrefix: "totally_unrelated_prefix_",
-	}); err != nil {
-		t.Fatalf("translate: %v", err)
-	}
-	// The warning is opportunistic — best confirmed by the
-	// generated source containing no Inv_ functions. The stderr
-	// path is exercised but not captured (would require a pipe).
-	if strings.Contains(buf.String(), "func Inv_") {
-		t.Errorf("expected no Inv_ functions with a non-matching prefix")
-	}
-}

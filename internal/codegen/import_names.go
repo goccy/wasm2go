@@ -125,7 +125,9 @@ func addVariable(idents map[*ast.Ident]bool, scope ast.Node, v *ast.Ident, value
 // moduleNames returns the names of the Module's fields and methods in decls,
 // other than those of the fields for import modules.
 func (t *translator) moduleNames(decls []ast.Decl) nameSpace {
-	names := nameSpace{"_": true}
+	// Module__size in the compiler's go_asm.h is the size of the Module, and
+	// would be the offset of a field _size, too.
+	names := nameSpace{"_": true, "_size": true}
 	if t.opts.StepBudget {
 		for _, method := range []string{"Interrupt", "SetStepLimit", "Steps"} { // of steps.go.txt
 			names[method] = true

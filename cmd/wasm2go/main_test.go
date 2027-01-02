@@ -238,6 +238,7 @@ func TestWriteOutputErrors(t *testing.T) {
 		companion   string
 	}{
 		{name: "a directory as the main file", out: "/", companion: "x.go"},
+		{name: "the main file named like another file", out: "/Decls.go", companion: "decls.go"},
 		{name: "a directory as another file", multi: true, companion: "dir"},
 		{name: "a file as the directory", outDir: "/file", companion: "x.go"},
 		{name: "a file as the directory of several packages", outDir: "/file", multi: true, companion: "base/base.go"},
@@ -426,6 +427,12 @@ func TestBulkExportPrefix(t *testing.T) {
 	})
 	if !strings.Contains(out, "func Inv_0_0(") {
 		t.Errorf("bulk-export-prefix output missing per-export Inv_ functions")
+	}
+	notes := captureStderr(t, func() {
+		runMain(t, "-i", bin, "-o", filepath.Join(t.TempDir(), "out.go"), "-bulk-export-prefix", "x_")
+	})
+	if want := "wasm2go: BulkExportPrefix \"x_\" matched zero exports\n"; notes != want {
+		t.Errorf("stderr has %q, want %q", notes, want)
 	}
 }
 

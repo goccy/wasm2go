@@ -3,6 +3,7 @@ package codegen
 import (
 	"bytes"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/goccy/wasm2go/internal/testfixture"
@@ -37,11 +38,18 @@ func TestDetectRuntimeTables(t *testing.T) {
 	if tr.runtimeInitCovered(266240) {
 		t.Fatalf("half-range init loop must not verify: %+v", tr.runtimeTables)
 	}
-	// With the F16Table option, the detection feeds f16TableOK.
-	if !tr.f16TableOK(4096) {
-		t.Fatal("f16TableOK rejected an init-covered base")
+	// With the F16Table option, the detection feeds f16TableOK, which notes
+	// each base once.
+	for range 2 {
+		if !tr.f16TableOK(4096) {
+			t.Fatal("f16TableOK rejected an init-covered base")
+		}
 	}
 	if tr.f16TableOK(266240) {
 		t.Fatal("f16TableOK accepted a half-covered base")
+	}
+	tr.noteUnverifiedF16Tables()
+	if len(tr.notes) != 2 || !strings.Contains(tr.notes[0], "at 4096 ") || !strings.Contains(tr.notes[1], "[266240]") {
+		t.Errorf("the notes are %q", tr.notes)
 	}
 }

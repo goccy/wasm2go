@@ -2,6 +2,7 @@ package codegen_test
 
 import (
 	"bytes"
+	"io"
 	"strings"
 	"testing"
 
@@ -61,9 +62,7 @@ func TestPerExportDispatch(t *testing.T) {
 
 // TestBulkExportEmpty drives a fixture with no bulk-prefixed exports
 // through the same option. The translator must not emit any Inv_*
-// functions and must surface the "matched zero exports" warning the
-// caller relies on. We don't observe stderr here; we just confirm the
-// generated code stays empty of bulk-dispatch artefacts.
+// functions.
 func TestBulkExportEmpty(t *testing.T) {
 	bin := testfixture.Wasm(t, "arith")
 	mod, err := wasm.Parse(bytes.NewReader(bin))
@@ -80,5 +79,32 @@ func TestBulkExportEmpty(t *testing.T) {
 	}
 	if strings.Contains(buf.String(), "func Inv_") {
 		t.Errorf("expected no Inv_ functions when prefix matches nothing")
+	}
+}
+
+// Exports with the prefix that the output cannot have as Inv_* functions are
+// an error.
+func TestBulkExportErrors(t *testing.T) {
+	for _, tc := range []struct{ name, wat, want string }{
+		{"of one type", `(memory 1)
+			(func (export "w_1_2") (param i32 i32) (result i64) (i64.const 1))
+			(func (export "w_1_3") (param i32 i32) (result i64) (i64.const 2))
+			(func (export "w_x") (param i32))`, ""},
+		{"of one type with a 64-bit memory", `(memory i64 1) (func (export "w_1_2") (param i64 i64) (result i64) (i64.const 1))`, ""},
+		{"one pair of numbers", `(memory 1)
+			(func (export "w_1_2") (param i32 i32) (result i64) (i64.const 1))
+			(func (export "w_01_2") (param i32 i32) (result i64) (i64.const 2))`, `exports "w_1_2" and "w_01_2": `},
+		{"parameters", `(memory 1) (func (export "w_1_2") (param i32) (result i64) (i64.const 1))`, "the type (i32, i32) -> i64"},
+		{"parameters with a 64-bit memory", `(memory i64 1) (func (export "w_1_2") (param i32 i32) (result i64) (i64.const 1))`, "the type (i64, i64) -> i64"},
+		{"result", `(memory 1) (func (export "w_1_2") (param i32 i32) (result i32) (i32.const 1))`, "the type (i32, i32) -> i64"},
+	} {
+		mod, err := wasm.Parse(bytes.NewReader(testfixture.WasmOf(t, "(module "+tc.wat+")")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = codegen.Translate(io.Discard, mod, codegen.Options{Package: "pkg", BulkExportPrefix: "w_"})
+		if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+			t.Errorf("%s: got %v, want the error %q", tc.name, err, tc.want)
+		}
 	}
 }
