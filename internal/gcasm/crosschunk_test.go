@@ -57,8 +57,8 @@ func TestCrossChunkDirectCalls(t *testing.T) {
 	files := buildMultiChunk(t, "cg_crosscall", "github.com/gentest/pkg")
 	var direct, wrappers int
 	for name, data := range files {
-		if strings.HasSuffix(name, ".h") {
-			s, _ := testfixture.ExpandAsmMacros(string(data))
+		if strings.HasSuffix(name, ".s") {
+			s, _ := testfixture.ExpandAsmMacros(testfixture.AsmText(files, name))
 			direct += strings.Count(s, "CALL github·com∕gentest∕pkg")
 		}
 		if strings.HasSuffix(name, ".go") {

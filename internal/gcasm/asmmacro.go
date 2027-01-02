@@ -7,9 +7,9 @@ import (
 )
 
 // asmMacros names, for one assembly file, the long symbols its
-// instructions reference by short macros: the file defines each macro
-// once at its top (#define Fn12 github·com∕user∕mod∕p3·Fn12), and every
-// reference spells the macro (CALL Fn12(SB)). The assembler's
+// instructions reference by short macros: each macro is defined once
+// before them (#define Fn12 github·com∕user∕mod∕p3·Fn12, see writeAsm),
+// and every reference spells the macro (CALL Fn12(SB)). The assembler's
 // preprocessor puts the symbol back in place of the macro before it
 // parses an instruction, so the machine code and relocations are those
 // of the spelled-out symbol; only the text is shorter.
