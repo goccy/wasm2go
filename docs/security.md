@@ -35,12 +35,21 @@ code instead, in three layers.
   `wasm: memory access out of bounds`.
 - **`memory.grow`** commits pages in place. The memory never moves and
   never grows past the limit.
+- **Not yet safe on Windows**: when a goroutine faults, Windows writes the
+  registers of the CPU onto its stack, and Go leaves too little room for
+  them ([golang/go#81238](https://github.com/golang/go/issues/81238)). On a
+  CPU with AMX these are about 12 KB, where Go leaves 4 KB. A fault near the
+  end of the stack becomes a trap as elsewhere, but it can also damage memory
+  of the host process, or end it. On other CPUs these are less than half as
+  much. We have not seen a crash on one, but with AVX-512 there is hardly
+  any room left. This concerns every fault that a Go program recovers from,
+  and needs a fix in Go.
 
 Other hosts (32-bit, other Unix) have no reservation: linear memory
 lives on the Go heap, memory64 accesses are compared with `memory.size`
 exactly, and nothing else confines an out-of-bounds access to the
-instance's memory. Run untrusted guests on 64-bit Linux, macOS or
-Windows.
+instance's memory. Run untrusted guests on 64-bit Linux or macOS, and on
+64-bit Windows only with a version of Go that fixes the issue above.
 
 ## Host access
 
