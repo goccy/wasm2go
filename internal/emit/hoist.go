@@ -98,11 +98,9 @@ func ComputeHoist(f *ssa.Func, usage map[ssa.ValueID]int) map[ssa.ValueID]bool {
 				}
 				continue
 			}
-			// Atomic stores render as `atomic.StoreUint32(ptr, uint32(vN))`;
-			// the unsigned cast needs a typed-variable operand for the same
-			// constant-overflow reason as narrowing stores (uint32 of a
-			// negative constant is a compile-time error, uint32 of a typed
-			// local is a runtime conversion).
+			// The value of an atomic store and of a SIMD store is a local as
+			// well. Go does not require it: an atomic store takes a signed
+			// value, so a negative constant would compile.
 			if IsVoidAtomicStore(v) && len(v.Args) >= 3 && v.Args[2] != nil {
 				hoist[v.Args[2].ID] = true
 			}

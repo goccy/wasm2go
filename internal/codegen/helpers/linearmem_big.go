@@ -8,9 +8,11 @@ import (
 	"unsafe"
 )
 
-// How function bodies access the linear memory on a big-endian CPU, which are
-// those that the constraint names: the functions are called as the names of
-// linearmem_little.go convert, *_L(p) and *(*int32)(p) = _M(v).
+// How function bodies and helpers access the linear memory on a big-endian CPU,
+// which are those that the constraint names: the functions are called as the
+// names of linearmem_little.go convert, *_L(p) and *(*int32)(p) = _M(v).
+
+const _bigEndian = true
 
 func _L(p unsafe.Pointer) *int32 {
 	v := int32(bits.ReverseBytes32(*(*uint32)(p)))
@@ -49,9 +51,11 @@ func _R(p unsafe.Pointer) *float64 {
 
 func _M(v int32) int32 { return int32(bits.ReverseBytes32(uint32(v))) }
 
-func _X(v int64) uint32 { return bits.ReverseBytes32(uint32(v)) }
+func _X[T int64 | uint32](v T) uint32 { return bits.ReverseBytes32(uint32(v)) }
 
 func _Y(v int64) int64 { return int64(bits.ReverseBytes64(uint64(v))) }
+
+func _A(v uint64) uint64 { return bits.ReverseBytes64(v) }
 
 func _W[T int32 | int64](v T) uint16 { return bits.ReverseBytes16(uint16(v)) }
 

@@ -249,6 +249,9 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 		}
 		files["base/base.go"] = buf.Bytes()
 	}
+	if err := appendByteOrderFiles(files, "base/", "base", "_", baseFile.Decls); err != nil {
+		return Result{}, err
+	}
 
 	// The copy-on-write shared-image runtime rides along in base, next to the
 	// Module whose fields it reads. It is inert unless an embedder calls
