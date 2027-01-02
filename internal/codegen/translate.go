@@ -2836,8 +2836,6 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 	body.List = append(body.List, t.makeTables()...)
 
 	// Initialize defined globals from their constant init expressions.
-	// Integer and float globals decode through distinct const-expr
-	// evaluators, chosen by the declared type of the global.
 	for i, g := range t.mod.Globals {
 		gIdx := int(t.mod.NumImportedGlobals) + i
 		if wasm.ReadsGlobal(g.Init) {
@@ -2864,24 +2862,30 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 			} else {
 				rhs = &ast.CallExpr{Fun: newID("int64"), Args: []ast.Expr{intLit(v)}}
 			}
-		case wasm.ValF32, wasm.ValF64:
-			fv, err := evalConstExprFloat(g.Init)
+		case wasm.ValF32:
+			v, err := wasm.NewInstrReader(g.Init[1:]).ReadF32() // after the opcode of f32.const
 			if err != nil {
 				return nil, fmt.Errorf("wasm2go: global %d: %w", gIdx, err)
 			}
-			if fv == 0 && !math.Signbit(fv) {
-				continue // zero value already correct (-0 == 0, but is not it)
+			if math.Float32bits(v) == 0 {
+				continue // zero value already correct
 			}
-			// NaN/Inf/-0 initializers route through math.Float*frombits, so
-			// the math import must be registered for the emitted file.
-			if floatNeedsBitsEmission(fv) {
+			if floatNeedsBitsEmission(float64(v)) {
 				t.use("math")
 			}
-			if g.Type.Type == wasm.ValF32 {
-				rhs = floatInitExpr(float64(float32(fv)), true)
-			} else {
-				rhs = floatInitExpr(fv, false)
+			rhs = goConstF32(v)
+		case wasm.ValF64:
+			v, err := wasm.NewInstrReader(g.Init[1:]).ReadF64() // after the opcode of f64.const
+			if err != nil {
+				return nil, fmt.Errorf("wasm2go: global %d: %w", gIdx, err)
 			}
+			if math.Float64bits(v) == 0 {
+				continue // zero value already correct
+			}
+			if floatNeedsBitsEmission(v) {
+				t.use("math")
+			}
+			rhs = goConstF64(v)
 		case wasm.ValFuncref:
 			fn, ok := g.InitFunc()
 			if !ok {

@@ -323,11 +323,9 @@ var knownFailures = outcomes{
 		},
 	},
 	{
-		reason: "signaling NaNs: the Go compiler leaves out operations such as x*1, which make a NaN quiet, and " +
-			"f32.copysign makes one quiet",
+		reason: "signaling NaNs: the Go compiler leaves out operations such as x*1, which make a NaN quiet",
 		lines: map[string][]int{
 			"core/float_exprs": {106, 107, 136, 137, 148, 149, 172, 173, 2405, 2406, 2407, 2408, 2411, 2412, 2413, 2414},
-			"core/float_misc":  {646, 647, 648, 649},
 		},
 	},
 	{
