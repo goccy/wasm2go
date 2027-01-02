@@ -149,6 +149,9 @@ jobs:
       - name: Test on arm64 hardware
         run: go test -count=1 ./transpile/... ./internal/gcasm/...
 
+      - name: Run the specification suite on arm64 assembly
+        run: WASM2GO_SPEC_SUITE=$PWD/bin/spec-suite go test -count=1 -run '^TestCommands$/^assembly$' ./internal/spectest
+
       - *drop-unused-builds
 
       - *save-build-cache
@@ -206,6 +209,10 @@ jobs:
 
       - name: Test the out-of-bounds traps
         run: go test -count=1 -run '^(TestOutOfBoundsAccessTraps|TestOutOfBoundsStartSectionTraps|TestAddressPlusOffsetPast4GiBTraps|TestMemory64OutOfBoundsAccessTraps|TestMem64ExactBounds|TestMem64LoopEntryBounds|TestMem64BeyondFourGiB)$' ./transpile/
+
+      # Most of its tests are those of the WASI runtime.
+      - name: Test the generated Go code
+        run: go test -count=1 ./internal/codegen/
 
   # The WebAssembly specification test suite. The modules and the commands that do
   # not have the right outcome yet are listed in internal/spectest.

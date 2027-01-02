@@ -284,13 +284,15 @@ func (r *runner) run(c command) error {
 
 // trapTexts has, by what the scripts call a trap, what a translated module says
 // that uses other texts. Most are errors of the Go runtime, which has no other
-// way to tell them apart.
+// way to tell them apart. Assembly has a text of its own for an indirect call
+// with an index past the table, and one for an element that is null or has
+// another type.
 var trapTexts = map[string][]string{
 	"out of bounds memory access": {"wasm: memory access out of bounds"},
 	"out of bounds table access":  {"wasm: table access out of bounds", "index out of range"},
-	"undefined element":           {"index out of range"},
-	"uninitialized element":       {"interface {} is nil"},
-	"uninitialized element 2":     {"interface {} is nil"},
+	"undefined element":           {"index out of range", "wasm: out of bounds access"},
+	"uninitialized element":       {"interface {} is nil", "wasm: indirect call type mismatch"},
+	"uninitialized element 2":     {"interface {} is nil", "wasm: indirect call type mismatch"},
 	"indirect call type mismatch": {"interface {} is func("},
 }
 

@@ -8,14 +8,17 @@ import (
 	"fmt"
 	"go/build"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/goccy/wasm2go/internal/gcasm"
 	"github.com/goccy/wasm2go/internal/wasm"
 	"github.com/goccy/wasm2go/transpile"
 )
@@ -32,12 +35,28 @@ const commandsRunBigEndian = 58027
 // CPU yet.
 var errByteOrder = errors.New("vectors or atomic values are not read and written in little-endian order")
 
-// TestCommands runs the commands of the scripts on the modules, translated to Go
-// without assembly, which takes a run of the compiler for each: one program,
-// testdata/run, has all of them. The program is for the platform that GOOS and
-// GOARCH name when the test runs (see `make test-spec-big-endian`).
+// TestCommands runs the commands of the scripts on the translated modules, for
+// the platform that GOOS and GOARCH name when the test runs (see
+// `make test-spec-big-endian`): translated to Go only, and to assembly if there
+// is one for the platform.
 func TestCommands(t *testing.T) {
 	scripts := loadSuite(t)
+	t.Run("Go", func(t *testing.T) { runCommands(t, scripts, true) })
+	t.Run("assembly", func(t *testing.T) {
+		arch := build.Default.GOARCH
+		if arch != "amd64" && arch != "arm64" {
+			t.Skip("there is no assembly for " + arch)
+		}
+		defer gcasm.SetArchs(arch)()
+		runCommands(t, scripts, false)
+	})
+}
+
+// runCommands runs the commands of the scripts: one program, testdata/run, has
+// all modules.
+func runCommands(t *testing.T, scripts []script, pure bool) {
+	// Nothing uses the compiled packages again.
+	t.Setenv("GOCACHE", t.TempDir())
 	bigEndian, err := build.Default.MatchFile(filepath.Join(build.Default.GOROOT, "src", "encoding", "binary"), "native_endian_big.go")
 	if err != nil {
 		t.Fatal(err)
@@ -47,49 +66,62 @@ func TestCommands(t *testing.T) {
 		wantRun = commandsRunBigEndian
 	}
 	dir := t.TempDir()
-	var table, imports strings.Builder
 	type translation struct {
 		pkg string
 		err error
 	}
-	translations := map[string]translation{} // by the contents of the modules, which scripts share
+	type use struct {
+		script, file string
+		line         int
+		mod          *translation
+	}
+	var uses []use
+	t.Run("translate", func(t *testing.T) {
+		translations := map[string]*translation{} // by the contents of the modules, which scripts share
+		for _, s := range scripts {
+			for _, c := range s.Commands {
+				name := c.wasmFile()
+				switch c.Type {
+				case "assert_malformed", "assert_invalid", "assert_unlinkable":
+					name = ""
+				}
+				if name == "" {
+					continue
+				}
+				bin, err := os.ReadFile(filepath.Join(s.dir, name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				mod, ok := translations[string(bin)]
+				if !ok {
+					mod = &translation{pkg: fmt.Sprintf("m%d", len(translations))}
+					translations[string(bin)] = mod
+					t.Run(mod.pkg, func(t *testing.T) {
+						t.Parallel()
+						if bigEndian && hasVectorOrAtomicAccess(t, bin) {
+							mod.err = errByteOrder
+						} else {
+							mod.err = translate(t, bin, filepath.Join(dir, mod.pkg), mod.pkg, pure)
+						}
+					})
+				}
+				uses = append(uses, use{s.name, name, c.Line, mod})
+			}
+		}
+	})
+	var table strings.Builder
+	imports := map[string]bool{}
 	refused := knownModules.byScript()
-	for _, s := range scripts {
-		for _, c := range s.Commands {
-			name := c.wasmFile()
-			switch c.Type {
-			case "assert_malformed", "assert_invalid", "assert_unlinkable":
-				name = ""
-			}
-			if name == "" {
-				continue
-			}
-			bin, err := os.ReadFile(filepath.Join(s.dir, name))
-			if err != nil {
-				t.Fatal(err)
-			}
-			mod, ok := translations[string(bin)]
-			if !ok {
-				mod.pkg = fmt.Sprintf("m%d", len(translations))
-				if bigEndian && hasVectorOrAtomicAccess(t, bin) {
-					mod.err = errByteOrder
-				} else {
-					mod.err = translate(t, bin, filepath.Join(dir, mod.pkg), mod.pkg)
-				}
-				if mod.err == nil {
-					fmt.Fprintf(&imports, "\t%q\n", "suite/"+mod.pkg)
-				}
-				translations[string(bin)] = mod
-			}
-			if mod.err == nil {
-				fmt.Fprintf(&table, "\t%q: %s.Instantiate,\n", s.name+"/"+name, mod.pkg)
-			} else if !refused[s.name][c.Line] && !errors.Is(mod.err, errByteOrder) {
-				t.Errorf("%s, line %d: %v", s.name, c.Line, mod.err)
-			}
+	for _, u := range uses {
+		if u.mod.err == nil {
+			imports[fmt.Sprintf("\t%q\n", "suite/"+u.mod.pkg)] = true
+			fmt.Fprintf(&table, "\t%q: %s.Instantiate,\n", u.script+"/"+u.file, u.mod.pkg)
+		} else if !refused[u.script][u.line] && !errors.Is(u.mod.err, errByteOrder) {
+			t.Errorf("%s, line %d: %v", u.script, u.line, u.mod.err)
 		}
 	}
 	// (module (memory (export "memory") 1 2))
-	if err := translate(t, []byte("\x00asm\x01\x00\x00\x00\x05\x04\x01\x01\x01\x02\x07\x0a\x01\x06memory\x02\x00"), filepath.Join(dir, "host"), "host"); err != nil {
+	if err := translate(t, []byte("\x00asm\x01\x00\x00\x00\x05\x04\x01\x01\x01\x02\x07\x0a\x01\x06memory\x02\x00"), filepath.Join(dir, "host"), "host", pure); err != nil {
 		t.Fatal(err)
 	}
 	program, err := os.ReadFile("testdata/run/main.go")
@@ -100,14 +132,12 @@ func TestCommands(t *testing.T) {
 		"go.mod":  []byte("module suite\n\ngo 1.25\n"),
 		"main.go": program,
 		"modules.go": fmt.Appendf(nil, "package main\n\nimport (\n%s)\n\nvar modules = map[string]instantiate{\n%s}\n",
-			&imports, &table),
+			strings.Join(slices.Sorted(maps.Keys(imports)), ""), &table),
 	} {
 		writeFile(t, filepath.Join(dir, name), data)
 	}
 	build := exec.Command("go", "build", "-o", "run", ".")
 	build.Dir = dir
-	// Nothing uses the compiled packages again.
-	build.Env = append(os.Environ(), "GOCACHE="+t.TempDir())
 	if msg, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("go build: %v\n%s", err, msg)
 	}
@@ -157,7 +187,7 @@ func TestCommands(t *testing.T) {
 
 func writeFile(t *testing.T, name string, data []byte) {
 	t.Helper()
-	if err := os.WriteFile(name, data, 0o600); err != nil {
+	if err := errors.Join(os.MkdirAll(filepath.Dir(name), 0o700), os.WriteFile(name, data, 0o600)); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -205,7 +235,7 @@ func hasVectorOrAtomicAccess(t *testing.T, bin []byte) bool {
 // translate writes the package pkg for the module to dir, with a function
 // Instantiate of the type instantiate in testdata/run. It returns the error of
 // the translator.
-func translate(t *testing.T, bin []byte, dir, pkg string) error {
+func translate(t *testing.T, bin []byte, dir, pkg string, pure bool) error {
 	t.Helper()
 	m, err := transpile.Parse(bytes.NewReader(bin))
 	if err != nil {
@@ -225,15 +255,12 @@ func translate(t *testing.T, bin []byte, dir, pkg string) error {
 	}
 	var code bytes.Buffer
 	res, err := transpile.Translate(&code, m, transpile.Options{
-		Package: pkg, PureOnly: true, EntryExports: entries,
+		Package: pkg, PureOnly: pure, OutputImportPath: "suite/" + pkg, EntryExports: entries,
 		// A 64-bit memory of another module may have a lower limit than m wants.
 		Memory64InstanceLimit: m.NumImportedMems > 0,
 	})
 	if err != nil {
 		return err
-	}
-	if err := os.Mkdir(dir, 0o700); err != nil {
-		t.Fatal(err)
 	}
 	writeFile(t, filepath.Join(dir, "module.go"), code.Bytes())
 	writeFile(t, filepath.Join(dir, "instantiate.go"), []byte(src))
