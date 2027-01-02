@@ -626,8 +626,12 @@ func TestDialInterruptiblyErrno(t *testing.T) {
 	w, m := newTestStubs(t, t.TempDir())
 	var told []string
 	w.cfg.Errors = func(op string, err error) { told = append(told, op) }
-	if _, errno := w.dialInterruptibly(m, "sock_connect", "unix", filepath.Join(t.TempDir(), "none")); errno != _wasiENOENT {
-		t.Errorf("dial of a missing socket file errno=%d, want ENOENT", errno)
+	missing := int32(_wasiENOENT)
+	if runtime.GOOS == "windows" {
+		missing = _wasiECONNREFUSED // the number that Windows has for it
+	}
+	if _, errno := w.dialInterruptibly(m, "sock_connect", "unix", filepath.Join(t.TempDir(), "none")); errno != missing {
+		t.Errorf("dial of a missing socket file errno=%d, want %d", errno, missing)
 	}
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

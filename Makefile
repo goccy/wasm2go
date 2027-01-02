@@ -67,7 +67,7 @@ test-cover:
 # test-spec runs the WebAssembly specification test suite, which the tests
 # download into bin/spec-suite if it is not there.
 test-spec:
-	WASM2GO_SPEC_SUITE=$(BIN)/spec-suite go test -count=1 ./internal/spectest
+	WASM2GO_SPEC_SUITE=$(BIN)/spec-suite go test -count=1 $(TESTFLAGS) ./internal/spectest
 
 # test-spec-big-endian runs the commands of the suite on a big-endian CPU: the
 # tests translate here and build their programs for s390x, which the kernel
