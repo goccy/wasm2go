@@ -27,6 +27,13 @@
     (i64.reinterpret_f64 (global.get $gnz64)))
   (func (export "global_f32_negzero_bits") (result i32)
     (i32.reinterpret_f32 (global.get $gnz32)))
+  ;; A positive zero needs no initializer.
+  (global $gz64 (mut f64) (f64.const 0))
+  (global $gz32 (mut f32) (f32.const 0))
+  (func (export "global_f64_zero_bits") (result i64)
+    (i64.reinterpret_f64 (global.get $gz64)))
+  (func (export "global_f32_zero_bits") (result i32)
+    (i32.reinterpret_f32 (global.get $gz32)))
 
   ;; -0 must survive arithmetic identities: x*1, x+(-0), min(-0,+0).
   (func (export "f64_negzero_mul1_bits") (result i64)
@@ -37,4 +44,18 @@
   ;; NaN payload constants keep going through the frombits path.
   (func (export "f64_nan_payload_bits") (result i64)
     (i64.reinterpret_f64 (f64.const nan:0x123456)))
+
+  ;; A signaling NaN keeps its bits where nothing computes with it.
+  (global $gsnan64 (mut f64) (f64.const nan:0x123456))
+  (global $gsnan32 (mut f32) (f32.const -nan:0x123456))
+  (func (export "global_f64_signaling_bits") (result i64)
+    (i64.reinterpret_f64 (global.get $gsnan64)))
+  (func (export "global_f32_signaling_bits") (result i32)
+    (i32.reinterpret_f32 (global.get $gsnan32)))
+  (func (export "f64_copysign_bits") (param i64 i64) (result i64)
+    (i64.reinterpret_f64
+      (f64.copysign (f64.reinterpret_i64 (local.get 0)) (f64.reinterpret_i64 (local.get 1)))))
+  (func (export "f32_copysign_bits") (param i32 i32) (result i32)
+    (i32.reinterpret_f32
+      (f32.copysign (f32.reinterpret_i32 (local.get 0)) (f32.reinterpret_i32 (local.get 1)))))
 )

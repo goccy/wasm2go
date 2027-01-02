@@ -6,7 +6,6 @@ import (
 	"go/ast"
 	"go/token"
 	"math"
-	"strconv"
 	"strings"
 
 	"github.com/goccy/wasm2go/internal/wasm"
@@ -77,31 +76,6 @@ func (t *translator) constExpr(expr []byte) (ast.Expr, error) {
 	}
 }
 
-// evalConstExprFloat evaluates a wasm constant expression that produces a
-// float value (f32.const = 0x43, f64.const = 0x44). Returns the value as a
-// float64; for f32 the caller narrows to float32. The expression bytes
-// include the trailing 0x0b end byte.
-func evalConstExprFloat(expr []byte) (float64, error) {
-	if len(expr) == 0 {
-		return 0, fmt.Errorf("empty const expr")
-	}
-	switch expr[0] {
-	case 0x43: // f32.const — 4 little-endian bytes
-		if len(expr) < 5 {
-			return 0, fmt.Errorf("truncated f32.const")
-		}
-		bits := binary.LittleEndian.Uint32(expr[1:5])
-		return float64(math.Float32frombits(bits)), nil
-	case 0x44: // f64.const — 8 little-endian bytes
-		if len(expr) < 9 {
-			return 0, fmt.Errorf("truncated f64.const")
-		}
-		bits := binary.LittleEndian.Uint64(expr[1:9])
-		return math.Float64frombits(bits), nil
-	}
-	return 0, fmt.Errorf("unsupported float const-expr opcode 0x%02x", expr[0])
-}
-
 // evalConstExprV128 evaluates a wasm constant expression that produces a
 // vector (v128.const): the opcode 0xfd 0x0c, 16 little-endian bytes and the
 // 0x0b end byte.
@@ -118,42 +92,6 @@ func evalConstExprV128(expr []byte) (v [2]uint64, err error) {
 // materialized via math.Float{32,64}frombits as well.
 func floatNeedsBitsEmission(v float64) bool {
 	return math.IsNaN(v) || math.IsInf(v, 0) || (v == 0 && math.Signbit(v))
-}
-
-// floatInitExpr builds a Go expression for a float global's initial value.
-// Finite values use a decimal literal cast to the target type; NaN/Inf/-0
-// values route through math.Float{32,64}frombits since Go has no literal
-// syntax for them. isF32 selects between float32 and float64 emission.
-func floatInitExpr(v float64, isF32 bool) ast.Expr {
-	special := floatNeedsBitsEmission(v)
-	if isF32 {
-		if special {
-			return &ast.CallExpr{
-				Fun: &ast.SelectorExpr{X: newID("math"), Sel: newID("Float32frombits")},
-				Args: []ast.Expr{&ast.BasicLit{
-					Kind:  token.INT,
-					Value: fmt.Sprintf("0x%x", math.Float32bits(float32(v))),
-				}},
-			}
-		}
-		return &ast.CallExpr{Fun: newID("float32"), Args: []ast.Expr{&ast.BasicLit{
-			Kind:  token.FLOAT,
-			Value: strconv.FormatFloat(v, 'g', -1, 32),
-		}}}
-	}
-	if special {
-		return &ast.CallExpr{
-			Fun: &ast.SelectorExpr{X: newID("math"), Sel: newID("Float64frombits")},
-			Args: []ast.Expr{&ast.BasicLit{
-				Kind:  token.INT,
-				Value: fmt.Sprintf("0x%x", math.Float64bits(v)),
-			}},
-		}
-	}
-	return &ast.CallExpr{Fun: newID("float64"), Args: []ast.Expr{&ast.BasicLit{
-		Kind:  token.FLOAT,
-		Value: strconv.FormatFloat(v, 'g', -1, 64),
-	}}}
 }
 
 func readSLEB(b []byte) (int64, int, error) {
