@@ -110,7 +110,7 @@ func x64SpliceFused(b *strings.Builder, tree *simdfuse.Tree, pool *ConstPool, of
 	tree, usedAVX := x64Dot8Rewrite(tree, portable)
 	// Scalars (addresses the body indexes with) must be
 	// register-resident here; only pair halves may ride the stack
-	// sequence. A wider window keeps the helper CALL.
+	// sequence. A function with a wider window keeps its Go body.
 	if 1+tree.NumScalars > len(x64FusedArgRegs) {
 		return false, false, fmt.Errorf("fused splice %s: %w: scalars past the register file", tree.Name, errFusedCapacity)
 	}

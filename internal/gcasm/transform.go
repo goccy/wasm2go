@@ -1,7 +1,6 @@
 package gcasm
 
 import (
-	"errors"
 	"fmt"
 	"regexp"
 	"sort"
@@ -926,17 +925,7 @@ func Transform(fn *Fn, opts TransformOptions) (string, error) {
 				var spliced, wantsTrap bool
 				var perr error
 				if tree, isFused := opts.FusedSimd["simd_p_"+pop]; isFused && !addr64 {
-					var fbuf strings.Builder
-					spliced, wantsTrap, perr = x64SpliceFused(&fbuf, tree, pool, opts.ModOffsets, opts.PortableSIMD, maxOut)
-					if errors.Is(perr, errFusedCapacity) {
-						// Over-budget window: a body that splices has no
-						// calls of pair-form helpers, so the whole
-						// function keeps its pure Go body instead.
-						spliced, perr = false, errSimdPairUnspliced
-					}
-					if spliced {
-						b.WriteString(fbuf.String())
-					}
+					spliced, wantsTrap, perr = x64SpliceFused(&b, tree, pool, opts.ModOffsets, opts.PortableSIMD, maxOut)
 				} else {
 					spliced, wantsTrap, perr = x64SplicePair(&b, pop, addr64, pool, opts.ModOffsets)
 				}
