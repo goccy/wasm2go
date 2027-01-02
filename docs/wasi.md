@@ -99,8 +99,8 @@ The guest gets only what the configuration names. The zero
 | `Errors` | the errors the guest cannot be given (nil drops them) | supplied by the embedder |
 
 The remaining fields (`Files`, `HostDescriptors`, `IPC`, `Syscalls`,
-`Chdir`, `Setenv`, `CommandDir`, `LocalZone`, `ZoneInfo`) are documented
-on `WASIConfig` in the generated package.
+`Chdir`, `Setenv`, `CommandDir`, `StartProcess`, `LocalZone`, `ZoneInfo`)
+are documented on `WASIConfig` in the generated package.
 
 ## Opting in to host access
 
