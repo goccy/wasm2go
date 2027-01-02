@@ -285,6 +285,7 @@ func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importP
 		if modOffs != nil {
 			modOffs.Cfg = cfg
 		}
+		var helpers []string // those of all packages (pkgDecls.helpers)
 		for _, rel := range pkgList {
 			pfns := ac.byPkg[rel]
 			if len(pfns) == 0 {
@@ -301,16 +302,35 @@ func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importP
 				declsByPkg[rel] = map[string]*pkgDecls{}
 			}
 			declsByPkg[rel][spec.name] = pd
+			helpers = append(helpers, pd.helpers...)
+		}
+		if !asmhost.Plan9AsmPathSafe(importPath) {
+			continue // the assembly calls none by its name
+		}
+		// The assembly of other packages can only call a Go function for
+		// which the compiler makes an ABI0 wrapper. It does so for one that
+		// the assembly of its own package names, or that has a linkname.
+		slices.Sort(helpers)
+		for _, sym := range slices.Compact(helpers) {
+			i := strings.LastIndex(sym, ".")
+			rel, name := strings.TrimPrefix(strings.TrimPrefix(sym[:i], importPath), "/"), sym[i+1:]
+			if declsByPkg[rel] == nil {
+				declsByPkg[rel] = map[string]*pkgDecls{}
+			}
+			pd := declsByPkg[rel][spec.name]
+			if pd == nil {
+				pd = &pkgDecls{constraint: asmhost.AsmConstraint(mod, spec.name), pkgName: pkgNameOf(rel, pure)}
+				declsByPkg[rel][spec.name] = pd
+			}
+			pd.parts = append(pd.parts, declPart{key: "linkname " + name, text: "//go:linkname " + name + "\n"})
 		}
 	}
-	for _, rel := range pkgList {
-		if byArch := declsByPkg[rel]; byArch != nil {
-			prefix := ""
-			if rel != "" {
-				prefix = rel + "/"
-			}
-			writeDecls(out, prefix, byArch)
+	for rel, byArch := range declsByPkg {
+		prefix := ""
+		if rel != "" {
+			prefix = rel + "/"
 		}
+		writeDecls(out, prefix, byArch)
 	}
 
 	// Interface-method keep-alives: import calls (m.XImports.M(...))
@@ -795,33 +815,32 @@ func buildPkg(
 	mirrorVars := map[string]bool{}  // feature mirrors already declared in this package
 	fieldConsts := map[string]bool{} // and the offsets of fields of the Module
 
-	// helperForward returns the local Go wrapper through which this
-	// package's asm calls sym, a Go helper of another package, declaring
-	// it on first use. The wrappers are numbered in the order of their
-	// first use: every call site spells the name, and a number is shorter
-	// than the helper's package and name (the decls file pairs each with
-	// its helper through a linkname). The asm names wrapper gcasmH<n> by
-	// the macro Hp<n> where that pays (see asmMacros); helperForward
-	// returns n, the wrapper's number.
-	helperNums := map[string]string{} // helper → its wrapper's number
-	helperForward := func(sym string, sig goSigB) string {
-		if n, ok := helperNums[sym]; ok {
-			return n
-		}
-		n := strconv.Itoa(len(goForwards))
-		helperNums[sym] = n
-		goForwards["gcasmH"+n] = sym
-		goForwardSig["gcasmH"+n] = sig
-		return n
-	}
-	// helperOperand returns how the asm names the wrapper of helper sym.
+	// helperOperand returns how the asm names sym, a Go helper of another
+	// package: by its own name, for which Build gives it a linkname in its
+	// package, or, where plan 9 cannot spell the package's path, by a local Go
+	// wrapper that pulls it through a linkname. The helpers are numbered in
+	// the order of their first use, for the macro Hp<n> that stands for the
+	// name where that pays (see asmMacros), and for the wrapper gcasmH<n>.
+	helperNums := map[string]string{}
 	helperOperand := func(sym string, sig goSigB) string {
-		n := helperForward(sym, sig)
-		wrap := "·gcasmH" + n
-		if macroPays(callRefs[sym], "Hp"+n, wrap) {
-			wrap = macros.name("Hp"+n, wrap)
+		n, ok := helperNums[sym]
+		if !ok {
+			n = strconv.Itoa(len(helperNums))
+			helperNums[sym] = n
 		}
-		return wrap
+		i := strings.LastIndex(sym, ".")
+		name := asmSpellPath(sym[:i]) + "·" + sym[i+1:]
+		if asmhost.Plan9AsmPathSafe(sym[:i]) {
+			spelledRemote[sym] = true
+		} else {
+			name = "·gcasmH" + n
+			goForwards["gcasmH"+n] = sym
+			goForwardSig["gcasmH"+n] = sig
+		}
+		if macroPays(callRefs[sym], "Hp"+n, name) {
+			name = macros.name("Hp"+n, name)
+		}
+		return name
 	}
 	// remoteName returns how the asm names function name, of index idx,
 	// of the package at path pkg (one plan 9 can spell), when the file
@@ -895,8 +914,7 @@ func buildPkg(
 			}
 			return params, hasRes, res, fnOperand(cpkg, cname, uint32(idx)), true
 		}
-		// Helper (plain Go function). Same package: direct. Other
-		// package (base): local Go wrapper via linkname.
+		// Helper (plain Go function) of this package or of another (base).
 		hs, found := pkgSigs[crel][cname]
 		if !found || !hs.ok {
 			return nil, false, 0, "", false
@@ -1173,13 +1191,13 @@ func buildPkg(
 			if want := abi0ArgBytes(mod.FuncTypeOf(ov.FuncIdx)); argBytes != strconv.Itoa(want) {
 				return nil, nil, fmt.Errorf("transform %s: assembly override %s: the lowered body declares a %s-byte argument frame, the ABI rule gives %d", f.Name, ov.Export, argBytes, want)
 			}
-			trapSym := "wasm_trap_simd_oob"
+			trapSym := "·wasm_trap_simd_oob"
 			if rel != "" && rel != "base" {
 				hs, found := pkgSigs["base"]["Wasm_trap_simd_oob"]
 				if !found || !hs.ok {
 					return nil, nil, fmt.Errorf("transform %s: assembly override %s: no signature for base.Wasm_trap_simd_oob", f.Name, ov.Export)
 				}
-				trapSym = "gcasmH" + helperForward(importPath+"/base.Wasm_trap_simd_oob", hs)
+				trapSym = helperOperand(importPath+"/base.Wasm_trap_simd_oob", hs)
 			}
 			for _, ob := range ov.Bodies[arch.name] {
 				featureVar := ""
@@ -1595,7 +1613,7 @@ func buildPkg(
 		files[asmName] = []byte(asmhost.Stub(asmName, head))
 		files[asmhost.BodyFile(asmName)] = []byte(body)
 	}
-	pd := &pkgDecls{constraint: constraint, pkgName: pkgNameOf(rel, pure), parts: decls}
+	pd := &pkgDecls{constraint: constraint, pkgName: pkgNameOf(rel, pure), parts: decls, helpers: slices.Collect(maps.Keys(helperNums))}
 	if multi && rel != "base" {
 		pd.baseImport = importPath + "/base"
 	}
@@ -1661,6 +1679,9 @@ type pkgDecls struct {
 	// base imports in multi-package output.
 	baseImport string
 	parts      []declPart
+	// helpers are the helpers of other packages that the package's assembly
+	// calls, in no order.
+	helpers []string
 }
 
 // writeDecls adds to out the decls files of one package, whose files are

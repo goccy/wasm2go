@@ -395,7 +395,7 @@ func asmOverrideText(arch, sym, trapSym string, offs *ModuleOffsets, body AsmOve
 	if arch == "amd64" && body.Feature != "sse4" {
 		b.WriteString("\tVZEROUPPER\n")
 	}
-	fmt.Fprintf(&b, "\tCALL\t·%s(SB)\n\tRET\n", trapSym)
+	fmt.Fprintf(&b, "\tCALL\t%s(SB)\n\tRET\n", trapSym)
 	return b.String()
 }
 

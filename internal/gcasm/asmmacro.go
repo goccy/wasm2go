@@ -31,8 +31,8 @@ import (
 //     runtime·x86HasPOPCNT are single tokens, unlike Fn12).
 //
 // The macros themselves are told apart by their stems: Fn<index> (a
-// function of another package, named after it), Hp<n> (the wrapper of a
-// helper of another package), Ty<n> (a type descriptor var), the trap
+// function of another package, named after it), Hp<n> (a helper of
+// another package, or its wrapper), Ty<n> (a type descriptor var), the trap
 // helpers' names in gcasmTraps, and the runtime feature variables'
 // names in runtimeDataMacros. A macro that stands for what instructions
 // repeat (asmText) has a name that is no identifier of the file's text
