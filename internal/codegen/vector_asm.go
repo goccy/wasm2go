@@ -89,7 +89,7 @@ func (t *translator) testAccesses(f *ssa.Func) {
 			continue
 		}
 		for i, e := range header.Preds {
-			if !entry.entering[i] {
+			if entry.loop.body[e.Block.ID] {
 				continue
 			}
 			// The tests of the edge have a block on it.

@@ -332,6 +332,25 @@ func funcTouchesMemory(f *ssa.Func) bool {
 	return false
 }
 
+// hoisted returns the values of f that have a variable (emit.ComputeHoist).
+// Another thread may grow a shared memory at any time, so that each read of its
+// size has one: written inline, it is read again at each place, and an address
+// that was compared with the limit could be another one than the access has.
+func (em *ssaEmitter) hoisted(f *ssa.Func, usage map[ssa.ValueID]int) map[ssa.ValueID]bool {
+	hoist := emit.ComputeHoist(f, usage)
+	if em.t == nil || !em.t.memoryIsShared() {
+		return hoist
+	}
+	for _, blk := range f.Blocks {
+		for _, v := range blk.Values {
+			if v.Op == ssa.OpMemSize {
+				hoist[v.ID] = true
+			}
+		}
+	}
+	return hoist
+}
+
 // opCanGrowMemory reports whether evaluating v can run memory.grow —
 // the ONLY operation that relocates the linear-memory backing array
 // and rewrites m.M. Guest calls (direct/indirect) can grow
@@ -376,7 +395,7 @@ func (em *ssaEmitter) emitMultiBlock(f *ssa.Func) (*ast.BlockStmt, error) {
 	}
 
 	usage := emit.ComputeValueUsage(f)
-	hoist := emit.ComputeHoist(f, usage)
+	hoist := em.hoisted(f, usage)
 
 	body := &ast.BlockStmt{}
 
