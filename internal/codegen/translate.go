@@ -185,12 +185,13 @@ type Options struct {
 	// host can limit them (SetStepLimit), read them (Steps) and stop the
 	// code from any goroutine (Interrupt): a deterministic measure of the
 	// work done, enforced from outside, in place of a timer. A step is a
-	// pass through a place every loop of a function goes through, or a
-	// call (see steps.go.txt). The count lives in a local variable of the
-	// running function and is tested where a step is taken; when it is
-	// off, nothing of it is emitted. Not available with FuseLoops, whose
-	// loops are emitted without the Go code that takes the steps; a
-	// function an AsmOverrides body replaces takes none.
+	// pass through a place every loop of a function goes through, a call,
+	// or 64 bytes or table entries that a bulk instruction writes (see
+	// steps.go.txt). The count lives in a local variable of the
+	// running function and is tested in loops and where functions start;
+	// when it is off, nothing of it is emitted. Not available with
+	// FuseLoops, whose loops are emitted without the Go code that takes the
+	// steps; a function an AsmOverrides body replaces takes none.
 	StepBudget bool
 	// KeepDeadFuncs disables whole-function dead-code elimination.
 	// Useful for diffing / debugging.
@@ -449,6 +450,10 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 			t.helpers["WaitNotify"] = true
 			t.helpers["Notify"] = true
 			t.helpers["EndAgents"] = true
+		}
+		// The host waits for the threads that the code started.
+		if t.startsThreads() {
+			t.helpers["ThreadsWait"] = true
 		}
 		// The constructors and the export entry points reference these from
 		// the main package, which multi-package output renders after base's
