@@ -127,7 +127,7 @@ func addVariable(idents map[*ast.Ident]bool, scope ast.Node, v *ast.Ident, value
 func (t *translator) moduleNames(decls []ast.Decl) nameSpace {
 	names := nameSpace{"_": true}
 	if t.opts.StepBudget {
-		for _, method := range []string{"Interrupt", "SetStepLimit", "Steps"} { // of steps.go.txt
+		for _, method := range []string{"Interrupt", "InterruptOn", "SetStepLimit", "Steps"} { // of steps.go.txt
 			names[method] = true
 		}
 	}

@@ -116,9 +116,6 @@ func {{name "linkData"}}(m *Module, data, segments []byte) {
 		size, n3 := binary.Uvarint(segments[n+n2:])
 		segments = segments[n+n2+n3:]
 		off, at = off+gap, at+skip
-		if off > int64(len(memory)) || int64(size) > int64(len(memory))-off {
-			{{name "wasm_trap_memory_oob"}}()
-		}
 		copy(memory[off:], data[at:at+int64(size)])
 		off, at = off+int64(size), at+int64(size)
 	}

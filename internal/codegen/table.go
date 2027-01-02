@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/token"
 	"iter"
+	"math"
 	"slices"
 
 	"github.com/goccy/wasm2go/internal/lower"
@@ -61,7 +62,8 @@ func (em *ssaEmitter) emitTableOp(v *ssa.Value, emit func(*ssa.Value) (ast.Expr,
 // tableElem returns the expression of an element of the table at the given
 // index: that at v, emitted as e.
 func (em *ssaEmitter) tableElem(table uint32, v *ssa.Value, e ast.Expr) ast.Expr {
-	if c, _, ok := inlineIntConst(v, e); ok && c < 0 { // Go refuses it as a constant index
+	// Go refuses a constant index that is negative or, on a 32-bit host, too large.
+	if c, _, ok := inlineIntConst(v, e); ok && (c < 0 || c > math.MaxInt32) {
 		e = em.unsignedInt(v, e)
 	}
 	return &ast.IndexExpr{X: em.t.tableRef(table), Index: e}

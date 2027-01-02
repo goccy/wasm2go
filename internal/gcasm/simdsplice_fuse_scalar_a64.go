@@ -5,7 +5,7 @@ package gcasm
 // Scalar-class nodes (see internal/simdfuse: the scale-lookup
 // vocabulary) are always scheduled as a prefix of the node list and
 // evaluated here BEFORE any vector body runs: the low vector
-// registers v0..v3 and the memory-preamble GPR scratch R24..R27 are
+// registers v0..v3 and the memory-preamble GPR scratch R24..R26 are
 // still free, so chains run entirely in registers and each float32
 // terminal lands in its home register (v15 downward, after the leaf
 // float arguments), where the splat nodes broadcast from. All i32
@@ -35,13 +35,14 @@ type a64ScalarPre struct {
 // are glued immediately before their vector consumer by the scheduler
 // and evaluate mid-region: F0/X0 may carry a chained v128 value, so
 // scratch is F1..F3 plus the memory-preamble GPRs (dead between node
-// bodies). Terminals stay in their scratch FPR; the consumer splat
+// bodies) without R27, which Go's assembler takes for a large constant of
+// an addition. Terminals stay in their scratch FPR; the consumer splat
 // broadcasts from lane 0 and releases it.
 func newA64ScalarChain(b *strings.Builder, tree *simdfuse.Tree,
 	scalarReg func(simdfuse.Arg) string, uses []int) *a64ScalarPre {
 	p := &a64ScalarPre{
 		b: b, tree: tree, scalarReg: scalarReg, uses: uses,
-		freeGpr: []string{"R27", "R26", "R25", "R24"},
+		freeGpr: []string{"R26", "R25", "R24"},
 		freeFpr: []int{3, 2, 1},
 		gprOf:   map[int]string{},
 		fprOf:   map[int]int{},

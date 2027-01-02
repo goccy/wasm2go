@@ -34,8 +34,9 @@ const (
 	OpConstF64 // Aux holds float64 (boxed). AuxInt = math.Float64bits.
 
 	// OpHiddenConst32 is an OpConst32 that the emitted code reads from a table,
-	// so that gc does not know it, and OpHiddenConst64 such an OpConst64. The
-	// last passes, HideMemAddends and HideKnownAddresses, make them.
+	// so that gc does not know it, and OpHiddenConst64 such an OpConst64. With
+	// the type of a floating-point number they are its bits. The last passes,
+	// HideMemAddends, HideKnownAddresses and HideUnitFactors, make them.
 	OpHiddenConst32
 	OpHiddenConst64
 

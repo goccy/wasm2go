@@ -111,7 +111,7 @@ func ClassifyMemory(f *Func) *MemClass {
 		switch {
 		case mc.FramePtr != nil && addr != nil && frameDerived[addr.ID] && !mc.FrameEscapes:
 			mc.Class[v.ID] = AliasFrame
-		case addr != nil && addr.Op == OpConst32 && isLoadOp(v.Op):
+		case addr != nil && addr.Op == OpConst32 && (isLoadOp(v.Op) || v.Op == OpSimdMemCall && v.Type == TypeV128):
 			// A load from a compile-time-constant linear-memory address
 			// is a rodata-promotion candidate: such addresses point at
 			// module data segments (string tables, vtables, ...).
@@ -262,7 +262,8 @@ func isMemoryAccess(op Op) bool {
 	switch op {
 	case OpLoad8U, OpLoad8S, OpLoad16U, OpLoad16S, OpLoad32,
 		OpLoad32U, OpLoad32S, OpLoad64, OpLoadF32, OpLoadF64,
-		OpStore8, OpStore16, OpStore32, OpStore64, OpStoreF32, OpStoreF64:
+		OpStore8, OpStore16, OpStore32, OpStore64, OpStoreF32, OpStoreF64,
+		OpSimdMemCall:
 		return true
 	}
 	return false

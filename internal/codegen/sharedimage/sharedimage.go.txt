@@ -331,12 +331,9 @@ func buildSharedImageInPlace(ceiling int, build InPlaceImageBuilder, snapshot bo
 	if err != nil {
 		return fail(fmt.Errorf("wasm2go: building the shared memory image: %w", err))
 	}
-	size := m.{{.MemSize}}.Load()
-	dataEnd := m.{{.DataEnd}}
-	if dataEnd == 0 || dataEnd > size {
-		return fail(fmt.Errorf(
-			"wasm2go: shared memory image: no data segments were installed (dataEnd=%d, size=%d)",
-			dataEnd, size))
+	size, dataEnd, err := imageExtent(m, snapshot)
+	if err != nil {
+		return fail(err)
 	}
 	var globals []uint64
 	if snapshot {
@@ -377,12 +374,9 @@ func buildSharedImage(build ImageBuilder, snapshot bool) *SharedImage {
 	if err != nil {
 		return &SharedImage{err: fmt.Errorf("wasm2go: building the shared memory image: %w", err)}
 	}
-	size := m.{{.MemSize}}.Load()
-	dataEnd := m.{{.DataEnd}}
-	if dataEnd == 0 || dataEnd > size {
-		return &SharedImage{err: fmt.Errorf(
-			"wasm2go: shared memory image: no data segments were installed (dataEnd=%d, size=%d)",
-			dataEnd, size)}
+	size, dataEnd, err := imageExtent(m, snapshot)
+	if err != nil {
+		return &SharedImage{err: err}
 	}
 
 	// How much of the built instance the image keeps is the whole difference
@@ -429,6 +423,21 @@ func buildSharedImage(build ImageBuilder, snapshot bool) *SharedImage {
 		return &SharedImage{err: fmt.Errorf("wasm2go: shared memory image: %w", err)}
 	}
 	return &SharedImage{img: &memImage{f: f, refs: 1}, size: size, dataEnd: dataEnd, globals: globals}
+}
+
+// imageExtent returns the size of m's memory and where its data segments stop.
+// A data-segment image ends there. A snapshot has the whole memory, whether the
+// constructor of m installed segments or not.
+func imageExtent(m *{{.Module}}, snapshot bool) (size, dataEnd uint64, err error) {
+	size, dataEnd = m.{{.MemSize}}.Load(), m.{{.DataEnd}}
+	switch {
+	case snapshot:
+	case dataEnd == 0:
+		err = errors.New("wasm2go: shared memory image: no data segments were installed")
+	case dataEnd > size:
+		err = fmt.Errorf("wasm2go: shared memory image: the data segments end at %d, but the memory has only %d bytes", dataEnd, size)
+	}
+	return size, dataEnd, err
 }
 
 // makeImageFile returns the file make makes for the images (an image's

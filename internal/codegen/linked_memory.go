@@ -104,10 +104,9 @@ func (t *translator) linkMemory() ast.Stmt {
 }
 
 // linkData returns the statement of newWithMemory that copies the active data
-// segments, which are at locs in blob: one by one in their order, as the memory
-// keeps those before one that it does not have the place for, and what others
-// have between them. Where they are is in a file, not in the code, which does
-// not grow with their number.
+// segments, which are at locs in blob: one by one, as the memory keeps what
+// others have between them. Where they are is in a file, not in the code, which
+// does not grow with their number.
 func (t *translator) linkData(blob ast.Expr, locs []linkedData) ast.Stmt {
 	const file = "segments.bin"
 	var table []byte

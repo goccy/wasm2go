@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/goccy/wasm2go/internal/codegen"
+	"github.com/goccy/wasm2go/internal/testfixture"
 	"github.com/goccy/wasm2go/transpile"
 )
 
@@ -127,6 +128,46 @@ func main() {
 	}
 }
 `
+
+// A function that the Go compiler would inline runs its override where another
+// function of the module calls it, too. The override gives another result here.
+func TestAsmOverrideOfASmallFunction(t *testing.T) {
+	t.Parallel()
+	bin := testfixture.WasmOf(t, `(module
+  (memory 1)
+  (func $next (export "next") (param $x i32) (result i32) (i32.add (local.get $x) (i32.const 1)))
+  (func (export "twice") (param $x i32) (result i32) (i32.mul (call $next (local.get $x)) (i32.const 2))))`)
+	dir := t.TempDir()
+	for name, text := range map[string]string{
+		"next_arm64.s": "\tMOVWU\tl0+8(FP), R1\n\tADDW\t$100, R1, R1\n\tMOVW\tR1, r0+16(FP)\n\tRET\n",
+		"next_amd64.s": "\tMOVL\tl0+8(FP), SI\n\tADDL\t$100, SI\n\tMOVL\tSI, r0+16(FP)\n\tRET\n",
+		"overrides.json": `{"version": 1, "memory64": false, "functions": [{
+  "export": "next", "params": ["i32"], "result": "i32",
+  "bodies": [
+    {"arch": "arm64", "feature": "neon", "frame": 0, "file": "next_arm64.s"},
+    {"arch": "amd64", "feature": "sse4", "frame": 0, "file": "next_amd64.s"}]}]}`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prog := buildMem64Bin(t, bin, `package main
+
+import (
+	"fmt"
+
+	"m64test/pkg"
+)
+
+func main() {
+	m := pkg.New()
+	fmt.Println(m.Next(5), m.Twice(5))
+}
+`, transpile.Options{AsmOverrides: filepath.Join(dir, "overrides.json")})
+	if got := runMem64(t, prog); got != "105 210" {
+		t.Errorf("got %s, want 105 210", got)
+	}
+}
 
 // TestAsmOverrideEndToEnd transpiles the module twice — lowered, and
 // with the project-supplied bodies — builds both, and requires the

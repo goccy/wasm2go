@@ -166,7 +166,7 @@ func a64FixtureGate(t *testing.T, fixture string) {
 	asmB.WriteString(pool.Emit())
 	asmB.WriteString(jt.EmitAsm("arm64"))
 	declB.WriteString("\n")
-	declB.WriteString(jt.EmitGo("arm64"))
+	declB.WriteString(jumpTablesBesideGo(jt, "arm64"))
 	if len(types.Names) > 0 {
 		t.Skipf("type refs present (%d) — arm64 type-desc wiring TODO", len(types.Names))
 	}

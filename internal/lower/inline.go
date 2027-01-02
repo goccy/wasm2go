@@ -160,6 +160,12 @@ func analyzeModuleForInline(mod *wasm.Module) *inlineAnalysis {
 	return actual.(*inlineAnalysis)
 }
 
+// NoInline reports whether the function at the given global index is an export
+// that SetNoInlineExports pinned.
+func NoInline(mod *wasm.Module, funcIdx uint32) bool {
+	return analyzeModuleForInline(mod).fns[funcIdx].noInline
+}
+
 // scanBodyForInline walks one function body, filling info (leafness,
 // try-presence) and bumping the static-call-site counters of every
 // direct callee it references.

@@ -8,6 +8,7 @@ package gcasm
 // epilogue, and the hard errors for malformed descriptors.
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -315,6 +316,21 @@ func TestA64SpliceFusedScalarChain(t *testing.T) {
 	// rlo=0 with a u32 address cannot go negative: no sign trap.
 	if strings.Contains(body, "TBNZ") {
 		t.Errorf("unexpected sign trap for rlo=0:\n%s", body)
+	}
+}
+
+// Go's assembler puts a large constant of an addition into R27, so a chain
+// keeps no value there.
+func TestA64ScalarChainLeavesR27(t *testing.T) {
+	chain := newA64ScalarChain(&strings.Builder{}, &simdfuse.Tree{}, nil, nil)
+	for {
+		r, err := chain.allocGpr()
+		if errors.Is(err, errFusedCapacity) {
+			return
+		}
+		if err != nil || r == "R27" {
+			t.Fatalf("a chain gets %s (%v)", r, err)
+		}
 	}
 }
 

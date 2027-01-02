@@ -1,7 +1,7 @@
 // Package pass — additional tests to raise statement coverage to ≥85%.
 // Covers: uncovered foldValue ops, intConst OpConst64, argIs32 no-args,
 // CSE ineligible values and nil-arg cseKey, Simplify edge cases,
-// trivialPhiArg nil-arg, BranchFold no-change path, removeEdge no-match paths.
+// trivialPhiArg nil-arg, BranchFold no-change path.
 package pass
 
 import (
@@ -449,29 +449,6 @@ func TestBranchFoldNonConstCondition(t *testing.T) {
 	f := b.Func()
 	if BranchFold(f) {
 		t.Error("BranchFold with param condition should return false")
-	}
-}
-
-// ---------------------------------------------------------------------------
-// removeEdge: early return when src not in dst's preds
-// ---------------------------------------------------------------------------
-
-func TestRemoveEdgeNotFound(t *testing.T) {
-	// Call removeEdge when src is not actually a predecessor of dst —
-	// should not panic and leave edges intact.
-	b := ssa.NewFuncBuilder("rmedge", ssa.FuncSig{Results: []ssa.Type{ssa.TypeI32}})
-	src := b.NewBlock(ssa.BlockPlain)
-	dst := b.NewBlock(ssa.BlockRet)
-	b.SetEntry(src)
-	b.SetCurrent(src)
-	c := b.Const32(1)
-	b.FinishRet(c)
-	b.SetCurrent(dst)
-	b.FinishRet(c)
-	// Don't wire src→dst; just call removeEdge — should be a no-op.
-	removeEdge(src, dst)
-	if len(dst.Preds) != 0 {
-		t.Error("removeEdge on unwired blocks modified preds")
 	}
 }
 

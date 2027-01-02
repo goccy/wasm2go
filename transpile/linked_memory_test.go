@@ -194,7 +194,7 @@ func main() {
 	// Without the memory of another, the module has one of its own, with the data
 	// that the host has put there and what only the constructor can place.
 	own := other.NewWithMemory(nil, env{}, make([]byte, 2*65536), 2*65536)
-	fmt.Println(other.Grow(own, 0), other.Load(own, 12), other.Load(own, 14))
+	fmt.Println(other.Grow(own, 0), other.Load(own, 12), other.Load(own, 14), other.Load(own, 16))
 	try(func() { other.NewWithMemory(nil, env{}, make([]byte, 65536), 65536) })
 	try(func() { other.NewWithLinkedMemory(nil, env{}, nil) })
 }
@@ -221,7 +221,7 @@ true
 0 2 162
 162
 true
-2 164 0
+2 164 163 0
 trap: wasm: memory access out of bounds
 trap: runtime error: invalid memory address or nil pointer dereference`, transpile.Options{})
 }

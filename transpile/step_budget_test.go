@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"time"
 
@@ -101,6 +102,8 @@ func main() {
 	if m.Count(100) == 100 {
 		fmt.Println("within ok")
 	}
+	m.SetStepLimit(math.MaxUint64)
+	fmt.Println("largest limit:", stopped(func() { m.Count(200000) }))
 	m.SetStepLimit(0)
 
 	// Recursion without a loop is stopped too.
@@ -120,7 +123,7 @@ func main() {
 	// stops an endless loop, while the garbage collector, which has to stop
 	// the loop's goroutine too, still completes.
 	ctx, cancel := context.WithCancel(context.Background())
-	release := context.AfterFunc(ctx, m.Interrupt)
+	release := m.InterruptOn(ctx)
 	go func() {
 		time.Sleep(20 * time.Millisecond)
 		start := time.Now()
@@ -142,6 +145,23 @@ func main() {
 	if m.Count(10) == 10 {
 		fmt.Println("after interrupt ok")
 	}
+	// So is one that comes after the run.
+	ctx, cancel = context.WithCancel(context.Background())
+	release = m.InterruptOn(ctx)
+	m.Count(10)
+	cancel()
+	release()
+	release()
+	fmt.Println("after late interrupt:", stopped(func() { m.Count(200000) }))
+	// Until it is released, every call stops. Others stay, and an Interrupt.
+	outer := m.InterruptOn(ctx)
+	inner := m.InterruptOn(ctx)
+	fmt.Println("calls:", stopped(func() { m.Spin() }), stopped(func() { m.Spin() }))
+	inner()
+	fmt.Println("outer:", stopped(func() { m.Spin() }))
+	m.Interrupt()
+	outer()
+	fmt.Println("Interrupt:", stopped(func() { m.Spin() }), stopped(func() { m.Count(200000) }))
 
 	// A host function reads the steps the code has taken so far, and
 	// can set a limit from inside.
@@ -172,10 +192,15 @@ nested ok
 limit ok
 long limit ok
 within ok
+largest limit: <nil>
 recursion ok
 recursion within ok
 interrupt ok
 after interrupt ok
+after late interrupt: <nil>
+calls: wasm: interrupted wasm: interrupted
+outer: wasm: interrupted
+Interrupt: wasm: interrupted <nil>
 host reads ok
 limit from host ok`
 
@@ -261,6 +286,7 @@ func main() {
 const stopThreadsMain = `package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"runtime"
@@ -293,6 +319,11 @@ func waitForThreads() {
 func main() {
 	time.AfterFunc(time.Minute, func() { panic("a thread that should have ended runs") })
 	interrupt := (*base.Module).Interrupt
+	contextDone := func(m *base.Module) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		m.InterruptOn(ctx)
+	}
 	for _, c := range []struct {
 		name          string
 		before        func(m *base.Module)
@@ -307,6 +338,8 @@ func main() {
 		}},
 		{"wait, interrupted:", nil, func(m *base.Module) { pkg.Join(m) }, 2, interrupt},
 		{"wait, interrupted before the first thread:", interrupt, func(m *base.Module) { pkg.Early(m) }, 1, nil},
+		{"wait, context done:", nil, func(m *base.Module) { pkg.Join(m) }, 2, contextDone},
+		{"wait, context done before the first thread:", contextDone, func(m *base.Module) { pkg.Early(m) }, 1, nil},
 		{"wait, limited:", func(m *base.Module) { m.SetStepLimit(1 << 20) }, func(m *base.Module) { pkg.Join(m) }, 2, nil},
 	} {
 		h := host{make(chan bool)}
@@ -353,6 +386,10 @@ wait, interrupted: true false
 later calls: true false true false
 wait, interrupted before the first thread: true false
 later calls: true false true false
+wait, context done: true false
+later calls: true false true false
+wait, context done before the first thread: true false
+later calls: true false true false
 wait, limited: false true
 later calls: false true false true
 alone: true false
@@ -386,6 +423,58 @@ func requireWithStepBudget(t *testing.T, bin []byte, src, want string) {
 				}
 			})
 		}
+	}
+}
+
+// The start function, which the constructor calls, can have a limit. The steps
+// that it leaves are the limit of the calls after it.
+func TestStepBudgetOfTheStartFunction(t *testing.T) {
+	const wat = `(module %s
+		(import "env" "passes" (global $passes i32))
+		%s
+		(func $count (export "count") (param i32) (local i32)
+			(loop $l
+				(local.set 1 (i32.add (local.get 1) (i32.const 1)))
+				(br_if $l (i32.ne (local.get 1) (local.get 0)))))
+		(func $start (call $count (global.get $passes)))
+		(start $start))`
+	const src = `package main
+
+import (
+	"fmt"
+
+	"m64test/pkg"
+	"m64test/pkg/base"
+)
+
+type env int32
+
+func (passes env) Passes(*base.Module) int32 { return int32(passes) }
+
+func try(f func()) {
+	defer func() { fmt.Println(recover()) }()
+	f()
+}
+
+func main() {
+	pkg.New(env(1000))
+	try(func() { pkg.NewWithStepLimit(WASI, env(0), 10000) })
+	m := pkg.NewWithStepLimit(WASI, env(1000), 10000)
+	try(func() { pkg.Count(m, 1000) })
+	try(func() { pkg.Count(m, 10000) })
+	fmt.Println(m.Steps())
+}
+`
+	const want = "wasm: step limit reached\n<nil>\nwasm: step limit reached\n10000"
+	const wasi = `(import "wasi_snapshot_preview1" "sched_yield" (func (result i32)))`
+	for name, c := range map[string]struct{ wasi, memory, arg string }{
+		"memory":          {"", "(memory 1)", ""},
+		"WASI":            {wasi, "", "base.NewWASI(base.WASIConfig{}), "},
+		"WASI and memory": {wasi, "(memory 1)", "base.NewWASI(base.WASIConfig{}), "},
+	} {
+		t.Run(name, func(t *testing.T) {
+			requireWithStepBudget(t, testfixture.WasmOf(t, fmt.Sprintf(wat, c.wasi, c.memory)), strings.ReplaceAll(src, "WASI, ", c.arg), want)
+		})
 	}
 }
 

@@ -3,7 +3,9 @@ package gcasm
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -138,7 +140,7 @@ type constEntry struct {
 }
 
 func (p *ConstPool) add(width, bits string) string {
-	name := "gcf" + width + "_" + bits
+	name := "gcf" + width + "_" + bits + "<>"
 	if p.seen == nil {
 		p.seen = map[string]constEntry{}
 	}
@@ -157,7 +159,7 @@ func (p *ConstPool) add(width, bits string) string {
 // literals from different packages/functions share one symbol) and
 // returns the pool-local name to reference it by.
 func (p *ConstPool) addBlob(blob []byte) string {
-	name := fmt.Sprintf("gcb%d_%x", len(blob), blob)
+	name := fmt.Sprintf("gcb%d_%x<>", len(blob), blob)
 	if p.seen == nil {
 		p.seen = map[string]constEntry{}
 	}
@@ -569,7 +571,8 @@ func requireOwnLoads(insns []Insn, sites map[int]*jtSite, indirect, branch *rege
 		}
 		jumps[site.jmpIdx] = true
 	}
-	for _, site := range sites {
+	for _, idx := range slices.Sorted(maps.Keys(sites)) {
+		site := sites[idx]
 		for _, in := range insns[site.idx+1 : site.jmpIdx+1] {
 			if targets[in.Off] {
 				return fmt.Errorf("%w: a branch to %q at +%d passes the load of the table", errUnsupportedJumpTable, in.Text, in.Off)

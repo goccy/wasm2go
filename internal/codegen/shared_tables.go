@@ -156,7 +156,11 @@ func (t *translator) makeTables() []ast.Stmt {
 			out = append(out, &ast.AssignStmt{Tok: token.ASSIGN, Lhs: []ast.Expr{t.fieldRef(field)}, Rhs: []ast.Expr{val}})
 		}
 		if idx >= t.mod.NumImportedTables {
-			elems := &ast.CallExpr{Fun: newID("make"), Args: []ast.Expr{&ast.ArrayType{Elt: newID("any")}, uintLit(tab.Limits.Min)}}
+			size := ast.Expr(uintLit(tab.Limits.Min))
+			if tab.Limits.Min > math.MaxInt32 {
+				size = t.constsIndexExpr(tab.Limits.Min) // no constant size on a 32-bit host
+			}
+			elems := &ast.CallExpr{Fun: newID("make"), Args: []ast.Expr{&ast.ArrayType{Elt: newID("any")}, size}}
 			set(newTable(tab, elems, uintLit(maxElems(tab.Limits))))
 			return
 		}

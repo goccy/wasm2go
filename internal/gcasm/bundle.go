@@ -41,7 +41,6 @@ import (
 // and the decls files (see writeDecls) per package.
 type BuildStats struct {
 	Transformed int
-	Fallback    int
 	JumpTables  int
 	// AsmOverrides counts functions whose feature bodies came from
 	// the project's assembly-override manifest (see asmoverride.go).
@@ -262,7 +261,7 @@ func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importP
 	for i, spec := range archSpecs {
 		ac := caps[spec.name]
 		// stats accumulate across arches; count only the first
-		// so Transformed/Fallback reflect the fn set, not 2×.
+		// so Transformed reflects the fn set, not 2×.
 		archStats := stats
 		if i > 0 {
 			archStats = &BuildStats{}
@@ -752,6 +751,12 @@ func buildPkg(
 	// cover the whole capture — the invariant the post-loop check below
 	// enforces.
 	textNames := map[string]bool{}
+	// tooManyArgs reports whether assembly cannot call the Go body of the
+	// function: no wrapper of the compiler can hold its arguments.
+	tooManyArgs := func(name string) bool {
+		idx, err := strconv.ParseUint(fnSymRe.FindStringSubmatch(name)[1], 10, 32)
+		return err == nil && abi0ArgBytes(mod.FuncTypeOf(uint32(idx))) > vecasm.MaxArgs
+	}
 	pool := &ConstPool{}
 	types := &TypeTable{}
 	jt := &JTTable{}
@@ -972,7 +977,6 @@ func buildPkg(
 				jt.Drop(sym)
 			}
 			goBodies[name] = name
-			stats.Fallback++
 			if ov != nil {
 				fmt.Fprintf(os.Stderr, "wasm2go: assembly override %s (%s) is not used: the function has no lowered assembly body to go with it\n", ov.Export, arch.name)
 			}
@@ -1245,10 +1249,11 @@ func buildPkg(
 	// wrappers for every cross-chunk call, so no direct reference to a
 	// fallback fn is ever made and the anchor would be pure dead
 	// weight — skip it there, and in the root package, which has
-	// functions only if it is the only package.
+	// functions only if it is the only package. Nor does asm call a function
+	// with too many arguments.
 	var names []string
 	for n, body := range goBodies {
-		if n == body {
+		if n == body && !tooManyArgs(n) {
 			names = append(names, n)
 		}
 	}
@@ -1321,13 +1326,14 @@ func buildPkg(
 			// unspellable owner path keeps the bodyless //go:linkname
 			// pull: no asm reference can be spelled there, so the pull
 			// is the sole reference and the wrapper it induces is the
-			// sole ABI0 definition.
+			// sole ABI0 definition. So does a function with too many
+			// arguments, which only Go calls.
 			for _, tok := range fnTokRe.FindAllString(body, -1) {
 				owner, known := fnOwner[tok]
 				if !known || owner == selfPath {
 					continue
 				}
-				if asmhost.Plan9AsmPathSafe(owner) {
+				if asmhost.Plan9AsmPathSafe(owner) && !tooManyArgs(tok) {
 					remoteTramp[tok] = owner
 					continue
 				}
@@ -1532,10 +1538,12 @@ func buildPkg(
 	// register-assign).
 	decls = append(decls, fallbackBodies...)
 
-	// O(1) jump-table support: table vars + the init that fills them
-	// by scanning for the pad signatures (see jumppad.go).
+	// O(1) jump-table support: table vars + the variable whose initialization
+	// fills them by scanning for the pad signatures (see jumppad.go).
 	if jtGo := jt.EmitGo(arch.name); jtGo != "" {
 		decls = append(decls, declPart{key: "gcasmJT", text: "\n// Jump-table dispatch tables, filled at init by signature scan.\n\n" + jtGo})
+	} else if !multi {
+		decls = append(decls, declPart{key: "gcasmJT", text: asmhost.NoJumpTables})
 	}
 
 	// The build tag pins GOARCH explicitly: the bundle uses bare

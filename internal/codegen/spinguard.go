@@ -1,6 +1,8 @@
 package codegen
 
 import (
+	"slices"
+
 	"github.com/goccy/wasm2go/internal/ssa"
 )
 
@@ -52,6 +54,49 @@ import (
 // iteration checks every few hundred — either way the budget lands in
 // the tens-to-low-hundreds of microseconds of spinning.
 func spinGuardHeaders(f *ssa.Func) map[ssa.BlockID]int {
+	var headers map[ssa.BlockID]int
+	for h, body := range loopBodies(f) {
+		if loads, calls, _ := scanLoop(body); !loads || calls {
+			continue
+		}
+		bodyValues := 0
+		for blk := range body {
+			bodyValues += len(blk.Values)
+		}
+		if headers == nil {
+			headers = map[ssa.BlockID]int{}
+		}
+		headers[h.ID] = spinGuardMask(bodyValues)
+	}
+	return headers
+}
+
+// relaxEndlessLoops puts a call of spinRelax into each loop that no branch
+// leaves, as the `loop {}` of a Rust panic handler: Go could not preempt the
+// assembly of such a loop either. Without a call Go also drops the loop's stores,
+// as nothing reads memory after it, and one past the end of memory would not
+// trap. Loops that have a call or a guard stay as they are, and so do all with a
+// step budget, which has calls of its own in them. How long the call takes does
+// not matter to code that never ends, and assembly of vectors, which has no
+// guards, can have it. f has been compacted: a removed phi between others would
+// hide those after it.
+func relaxEndlessLoops(f *ssa.Func) {
+	bodies := loopBodies(f)
+	for _, h := range f.Blocks {
+		body := bodies[h]
+		if loads, calls, exits := scanLoop(body); body == nil || loads || calls || exits {
+			continue
+		}
+		at := slices.IndexFunc(h.Values, func(v *ssa.Value) bool { return v.Op != ssa.OpPhi })
+		if at < 0 {
+			at = len(h.Values)
+		}
+		h.NewValueBefore(f, at, ssa.OpHelperCall, ssa.TypeMem, 0, "spinRelax")
+	}
+}
+
+// loopBodies returns the blocks of each loop of f, by its header.
+func loopBodies(f *ssa.Func) map[*ssa.Block]map[*ssa.Block]bool {
 	if f == nil || f.Entry == nil {
 		return nil
 	}
@@ -97,48 +142,35 @@ func spinGuardHeaders(f *ssa.Func) map[ssa.BlockID]int {
 			}
 		}
 	}
-	if len(bodies) == 0 {
-		return nil
-	}
+	return bodies
+}
 
-	var headers map[ssa.BlockID]int
-	for h, body := range bodies {
-		sawAtomicLoad := false
-		sawCall := false
-		bodyValues := 0
-	scan:
-		for blk := range body {
-			bodyValues += len(blk.Values)
-			for _, v := range blk.Values {
-				switch v.Op {
-				case ssa.OpCallDirect, ssa.OpCallIndirect, ssa.OpCallImport:
-					sawCall = true
-					break scan
-				case ssa.OpAtomicCall:
-					name, _ := v.Aux.(string)
-					if spec, ok := atomicInlineSpecs[name]; ok {
-						// A load, or a read-modify-write, whose
-						// helper inlines (and reads the location).
-						if !spec.isStore {
-							sawAtomicLoad = true
-						}
-					} else {
-						// Helper-form atomic (wait/notify, sub-word
-						// load/store, fence): a real //go:noinline call.
-						sawCall = true
-						break scan
-					}
+// scanLoop reports whether the loop has an inline atomic load, whether it has a
+// call that survives to machine code, and whether a branch goes out of it.
+func scanLoop(body map[*ssa.Block]bool) (loads, calls, exits bool) {
+	for blk := range body {
+		for _, e := range blk.Succs {
+			exits = exits || !body[e.Block]
+		}
+		for _, v := range blk.Values {
+			switch v.Op {
+			case ssa.OpCallDirect, ssa.OpCallIndirect, ssa.OpCallImport:
+				calls = true
+			case ssa.OpAtomicCall:
+				name, _ := v.Aux.(string)
+				if spec, ok := atomicInlineSpecs[name]; !ok {
+					// Helper-form atomic (wait/notify, sub-word
+					// load/store, fence): a real //go:noinline call.
+					calls = true
+				} else if !spec.isStore {
+					// A load, or a read-modify-write, whose
+					// helper inlines (and reads the location).
+					loads = true
 				}
 			}
 		}
-		if sawAtomicLoad && !sawCall {
-			if headers == nil {
-				headers = map[ssa.BlockID]int{}
-			}
-			headers[h.ID] = spinGuardMask(bodyValues)
-		}
 	}
-	return headers
+	return loads, calls, exits
 }
 
 // Spin-guard interval policy. The single tunable is a stop-the-world

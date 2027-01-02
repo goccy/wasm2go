@@ -78,7 +78,7 @@ func TestX64FusedShuffleConstStaysInScratch(t *testing.T) {
 		t.Fatalf("spliced=%v err=%v", spliced, err)
 	}
 	body := b.String()
-	shuf := regexp.MustCompile(`(?s)MOVOU ·gcb16_[0-9a-f]+\(SB\), X2.*?POR X1, X0`).FindString(body)
+	shuf := regexp.MustCompile(`(?s)MOVOU ·gcb16_[0-9a-f]+<>\(SB\), X2.*?POR X1, X0`).FindString(body)
 	if shuf == "" {
 		t.Fatalf("no shuffle-const emulation in body:\n%s", body)
 	}

@@ -108,10 +108,9 @@ func (t *translator) linearMemoryLimitFile(pkg string) string {
 const linearMemoryGuardBytes = 1<<32 + 1<<16
 
 // memReserveMax64 is the largest limit a memory64 reservation may have:
-// half the 48-bit address space the 64-bit hosts give a process (Linux
-// and macOS on amd64 and arm64 give it 2^47 bytes, which this would fill;
-// a request the host cannot place fails when it is mapped).
-const memReserveMax64 = 1 << 47
+// half the 2^47 bytes of addresses that Linux and macOS on amd64 and arm64 give
+// a process. A request the host cannot place fails when it is mapped.
+const memReserveMax64 = 1 << 46
 
 // linearMemoryLimit is the most bytes the module's linear memory may grow
 // to, the limit of its reservation. A wasm32 memory's is 4 GiB, which its
@@ -149,7 +148,7 @@ func validateMemory64Limit(mod *wasm.Module) error {
 	}
 	l := mod.MemorySpace()[0].Limits
 	if limit := memory64Limit(mod); l.Min > limit>>16 {
-		return fmt.Errorf("wasm2go: the memory64 memory's minimum of %d pages exceeds its limit of %d bytes (the limit is the maximum the memory declares, or 4 GiB if it declares none of at most 2^47 bytes)", l.Min, limit)
+		return fmt.Errorf("wasm2go: the memory64 memory's minimum of %d pages exceeds its limit of %d bytes (the limit is the maximum the memory declares, or 4 GiB if it declares none of at most 2^46 bytes)", l.Min, limit)
 	}
 	return nil
 }
