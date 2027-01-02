@@ -22,11 +22,11 @@ import (
 
 // commandsRun is how many commands TestCommands runs. The others need a module
 // that is not translated (see knownModules), or are of a kind that is left out.
-const commandsRun = 59008
+const commandsRun = 59016
 
 // commandsRunBigEndian is commandsRun for a big-endian CPU, without the modules
 // that errByteOrder is about.
-const commandsRunBigEndian = 58027
+const commandsRunBigEndian = 58035
 
 // errByteOrder is the error for a module that does not run right on a big-endian
 // CPU yet.

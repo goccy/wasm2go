@@ -12,7 +12,8 @@ func leavesOfTables(mod *wasm.Module, callees [][]uint32) map[uint32]bool {
 	leaves := map[uint32]bool{}
 	for _, seg := range mod.Elements {
 		for _, fi := range seg.FuncIdxs {
-			if fi != wasm.NullElem && fi >= mod.NumImportedFuncs && len(callees[fi-mod.NumImportedFuncs]) == 0 {
+			// Not below the number of functions for an element that is none of them.
+			if local := fi - mod.NumImportedFuncs; local < uint32(len(callees)) && len(callees[local]) == 0 {
 				leaves[fi] = true
 			}
 		}

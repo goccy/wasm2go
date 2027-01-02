@@ -38,11 +38,19 @@ func (v ValType) String() string {
 	case ValExnref:
 		return "exnref"
 	}
+	if v&nonNull != 0 {
+		return fmt.Sprintf("non-null %v", v&^nonNull)
+	}
 	return fmt.Sprintf("0x%02x", byte(v))
 }
 
 // IsRef reports whether v is the type of a reference.
-func (v ValType) IsRef() bool { return v.isAbstractRef() || v.IsTypedRef() }
+func (v ValType) IsRef() bool { return (v &^ nonNull).isAbstractRef() || v.IsTypedRef() }
+
+// nonNull is the bit that makes the type of a reference that cannot be null,
+// such as (ref func), of the one that can: funcref. Only the validation has such
+// types (see forgetNonNull).
+const nonNull ValType = 0x80
 
 // The other types of references. The translation does not support a value of
 // them, but a valid module can have them where it needs none.
@@ -68,14 +76,24 @@ func (v ValType) isNumber() bool { return ValV128 <= v && v <= ValI32 }
 // of the module.
 func (v ValType) isAbstractRef() bool { return ValExnref <= v && v <= valNullexnref }
 
-// IsTypedRef reports whether v is the type of a typed reference, of which it is
-// only the kind.
+// IsTypedRef reports whether v is the type of a typed reference, one to a type
+// of the module, of which it is only the kind.
 func (v ValType) IsTypedRef() bool { return v == valRef || v == valRefNull }
+
+// hasDefault reports whether a local of the type v has a value from the start.
+func (v ValType) hasDefault() bool { return v != valRef && v&nonNull == 0 }
 
 // isSubtypeOf reports whether a value of the type v is one of the type t, which
 // is not known for a typed reference: any reference may be one.
 func (v ValType) isSubtypeOf(t ValType) bool {
-	if v == t || v.IsTypedRef() && t.IsRef() || t.IsTypedRef() && v.IsRef() {
+	if v.IsTypedRef() && t.IsRef() || t.IsTypedRef() && v.IsRef() {
+		return true
+	}
+	if t&nonNull > v&nonNull {
+		return false
+	}
+	v, t = v&^nonNull, t&^nonNull
+	if v == t {
 		return true
 	}
 	switch t {
@@ -99,6 +117,16 @@ func (v ValType) isSubtypeOf(t ValType) bool {
 type FuncType struct {
 	Params  []ValType
 	Results []ValType
+}
+
+// key returns what is the same only for types that are the same but for the given
+// bits of their parameters and results.
+func (ft FuncType) key(except ValType) string {
+	var b []byte
+	for _, t := range slices.Concat(ft.Params, []ValType{0}, ft.Results) {
+		b = append(b, byte(t&^except))
+	}
+	return string(b)
 }
 
 // Limits describes table or memory limits.
@@ -267,6 +295,17 @@ func constFunc(expr []byte) (uint32, bool) {
 	return idx, err == nil
 }
 
+// constGlobal returns the index of the global whose value is that of the
+// constant expression expr, if it is no other value.
+func constGlobal(expr []byte) (uint32, bool) {
+	r := NewInstrReader(expr)
+	if op, err := r.ReadByte(); err != nil || op != OpGlobalGet {
+		return 0, false
+	}
+	idx, err := r.ReadU32()
+	return idx, err == nil && r.Pos() == len(expr)-1
+}
+
 // ReadsGlobal reports whether the constant expression expr of a module, or none,
 // reads a global: one that is imported, or that is defined with an expression
 // that reads one. Its value is not known then, and otherwise it is a single
@@ -299,7 +338,7 @@ type ElementSegment struct {
 	TableIdx uint32   // of a segment with an offset
 	Offset   []byte   // raw const-expr including terminating 0x0b, or nil
 	ElemType ValType  // of its elements
-	FuncIdxs []uint32 // the functions its elements refer to; NullElem for null
+	FuncIdxs []uint32 // the functions its elements refer to; NullElem for null, or a global (see ElemGlobal)
 }
 
 // Late reports whether the constructor copies the passive segment s.
@@ -307,6 +346,26 @@ func (s ElementSegment) Late() bool { return s.Passive && s.Offset != nil }
 
 // NullElem stands for a null reference in ElementSegment.FuncIdxs.
 const NullElem = ^uint32(0)
+
+// firstGlobalElem stands for the reference in the global 0 in
+// ElementSegment.FuncIdxs, and the numbers after it for those in the next ones.
+// A section has no room for as many functions or globals.
+const firstGlobalElem = 1 << 31
+
+// ElemGlobal returns the index of the global whose value the element elem of
+// ElementSegment.FuncIdxs is, if it is one. That value is not known before the
+// module is instantiated.
+func ElemGlobal(elem uint32) (idx uint32, ok bool) {
+	return elem - firstGlobalElem, elem >= firstGlobalElem && elem != NullElem
+}
+
+// ReadsGlobals reports whether an element of s is the value of a global.
+func (s ElementSegment) ReadsGlobals() bool {
+	return slices.ContainsFunc(s.FuncIdxs, func(elem uint32) bool {
+		_, ok := ElemGlobal(elem)
+		return ok
+	})
+}
 
 // ForInit returns the elements that table.init finds in the segment until
 // elem.drop, like FuncIdxs.
@@ -377,6 +436,15 @@ func (m *Module) FuncImport(idx uint32) (imp Import, ok bool) {
 // is false when the index is not an imported global's.
 func (m *Module) GlobalImport(idx uint32) (imp Import, ok bool) {
 	return m.importAt(ImportGlobal, idx)
+}
+
+// globalType returns the type of the global at the given global index, which the
+// module has.
+func (m *Module) globalType(idx uint32) GlobalType {
+	if imp, ok := m.GlobalImport(idx); ok {
+		return imp.Global
+	}
+	return m.Globals[idx-m.NumImportedGlobals].Type
 }
 
 // TableImport returns the import of the table at the given table index; ok is

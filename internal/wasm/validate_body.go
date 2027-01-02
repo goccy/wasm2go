@@ -14,16 +14,35 @@ import (
 // specification refuses and that do no harm: a function that ref.func refers to
 // and that nothing outside the functions names, segments of data without their
 // count, integers of more bytes than they may have, a typed reference in the
-// place of another reference (see isSubtypeOf), and a local that has a typed
-// reference and is read before it is set.
+// place of another reference (see isSubtypeOf), and the value of a global that can
+// be null, but is not, for one that cannot. And it refuses an indirect call that
+// the translation cannot make (see typesOfFunctions).
 type bodyValidator struct {
 	m      *validator
 	r      *InstrReader
-	mem    ValType // of an address of the memory; 0 without a memory
+	mem    ValType           // of an address of the memory; 0 without a memory
+	funcs  map[string]string // see typesOfFunctions
 	locals []localRun
-	stack  []ValType // unknown for an operand of any type
+	isSet  map[uint32]bool // the locals without a default that have a value
+	stack  []ValType       // unknown for an operand of any type
 	frames []frame
 	err    error // the first one: what follows it has no meaning
+}
+
+// typesOfFunctions returns the key of the types that the functions of m have, by
+// the key without nonNull. It is "" where the types of two functions differ only
+// in which references can be null. Go has one type for both (see forgetNonNull),
+// so that an indirect call of the one as the other would not trap.
+func (m *validator) typesOfFunctions() map[string]string {
+	types := map[string]string{}
+	for _, idx := range m.funcs {
+		k, exact := m.Types[idx].key(nonNull), m.Types[idx].key(0)
+		if other, ok := types[k]; ok && other != exact {
+			exact = ""
+		}
+		types[k] = exact
+	}
+	return types
 }
 
 // localRun is a run of locals of the same type, which ends before end.
@@ -36,8 +55,9 @@ type localRun struct {
 type frame struct {
 	op          byte // that opened it, or the clause of it; OpCall for the function, OpGlobalGet for a constant expression
 	block       FuncType
-	height      int  // of the stack below its operands
-	unreachable bool // the code after a branch, whose operands may be any
+	height      int      // of the stack below its operands
+	unreachable bool     // the code after a branch, whose operands may be any
+	set         []uint32 // the locals in isSet that it added: after its end they may have no value
 }
 
 // unknown is the type of an operand that code after a branch takes from
@@ -47,7 +67,7 @@ const unknown ValType = 0
 // validateBodies returns an error if the body of a function is not valid. The
 // declarations of the module are.
 func (m *validator) validateBodies() error {
-	v := bodyValidator{m: m}
+	v := bodyValidator{m: m, funcs: m.typesOfFunctions(), isSet: map[uint32]bool{}}
 	if len(m.mems) > 0 {
 		v.mem = m.mems[0].Limits.addrType()
 	}
@@ -63,8 +83,8 @@ func (v *bodyValidator) validate(fn Function) error {
 	ft := v.m.Types[fn.TypeIdx]
 	v.r = NewInstrReader(fn.Body)
 	v.locals, v.stack, v.frames = v.locals[:0], v.stack[:0], v.frames[:0]
-	v.readLocals(ft.Params)
 	v.open(OpCall, FuncType{Results: ft.Results})
+	v.readLocals(ft.Params)
 	return v.run()
 }
 
@@ -113,8 +133,9 @@ func (v *bodyValidator) readLocals(params []ValType) {
 		}
 		v.locals = append(v.locals, localRun{end, t})
 	}
-	for _, t := range params {
+	for i, t := range params {
 		add(1, t)
+		v.noteSet(uint32(i), t)
 	}
 	for n := v.u32(); n > 0 && v.err == nil; n-- {
 		add(v.u32(), v.valType())
@@ -127,14 +148,33 @@ func (v *bodyValidator) valType() ValType {
 	return t
 }
 
-func (v *bodyValidator) local() ValType {
-	idx := uint64(v.u32())
-	i := sort.Search(len(v.locals), func(i int) bool { return v.locals[i].end > idx })
+func (v *bodyValidator) local() (uint32, ValType) {
+	idx := v.u32()
+	i := sort.Search(len(v.locals), func(i int) bool { return v.locals[i].end > uint64(idx) })
 	if i == len(v.locals) {
 		v.failf("the function has no local %d", idx)
-		return unknown
+		return idx, unknown
 	}
-	return v.locals[i].typ
+	return idx, v.locals[i].typ
+}
+
+// setLocal takes the value of a local from the stack, and returns its type.
+func (v *bodyValidator) setLocal() ValType {
+	idx, t := v.local()
+	v.popType(t)
+	v.noteSet(idx, t)
+	return t
+}
+
+// noteSet notes that the local idx, which has the type t, has a value up to the
+// end of the innermost block.
+func (v *bodyValidator) noteSet(idx uint32, t ValType) {
+	if t.hasDefault() || v.isSet[idx] {
+		return
+	}
+	v.isSet[idx] = true
+	f := &v.frames[len(v.frames)-1]
+	f.set = append(f.set, idx)
 }
 
 func (v *bodyValidator) push(types ...ValType) { v.stack = append(v.stack, types...) }
@@ -189,6 +229,9 @@ func (v *bodyValidator) close() frame {
 	if len(v.stack) != f.height {
 		v.failf("%d operands are left at the end of a block", len(v.stack)-f.height)
 	}
+	for _, idx := range f.set {
+		delete(v.isSet, idx)
+	}
 	v.frames = v.frames[:len(v.frames)-1]
 	return f
 }
@@ -228,12 +271,12 @@ func (v *bodyValidator) blockType() FuncType {
 		return at(v, "type", uint32(n), v.m.Types)
 	}
 	t := ValType(n & 0x7f)
-	if t.IsTypedRef() {
-		_, err := v.m.readHeapType(v.r)
-		v.fail(err)
-	}
 	if n < -0x40 || !t.isNumber() && !t.IsRef() {
 		v.failf("unknown block type %d", n)
+	}
+	if t.IsTypedRef() {
+		t, err = v.m.readRefType(v.r, t)
+		v.fail(err)
 	}
 	return FuncType{Results: []ValType{t}}
 }
@@ -290,10 +333,14 @@ func (v *bodyValidator) call(ft FuncType, returns bool) {
 }
 
 func (v *bodyValidator) callIndirect() FuncType {
-	ft := at(v, "type", v.u32(), v.m.Types)
+	idx := v.u32()
+	ft := at(v, "type", idx, v.m.Types)
 	tab := v.tableAt(v.u32())
 	if !tab.ElemType.isSubtypeOf(ValFuncref) {
 		v.failf("a call through a table of %v", tab.ElemType)
+	}
+	if exact, ok := v.funcs[ft.key(nonNull)]; ok && exact != ft.key(0) {
+		v.failf("an indirect call of type %d is not supported: the type of a function differs from it only in which references can be null", idx)
 	}
 	v.popType(tab.Limits.addrType())
 	return ft
@@ -325,7 +372,7 @@ func (v *bodyValidator) instr(op byte) {
 				got = v.tagAt(c.Tag)
 			}
 			if c.Ref {
-				got = append(slices.Clone(got), ValExnref)
+				got = append(slices.Clone(got), ValExnref|nonNull)
 			}
 			if want := v.labelTypes(c.Label); !areSubtypes(got, want) {
 				v.failf("a catch clause gives %v to a label that takes %v", got, want)
@@ -409,13 +456,15 @@ func (v *bodyValidator) instr(op byte) {
 		v.popType(t, t, ValI32)
 		v.push(t)
 	case OpLocalGet:
-		v.push(v.local())
-	case OpLocalSet:
-		v.popType(v.local())
-	case OpLocalTee:
-		t := v.local()
-		v.popType(t)
+		idx, t := v.local()
+		if !t.hasDefault() && !v.isSet[idx] {
+			v.failf("the local %d, which cannot be null, is not set", idx)
+		}
 		v.push(t)
+	case OpLocalSet:
+		v.setLocal()
+	case OpLocalTee:
+		v.push(v.setLocal())
 	case OpGlobalGet:
 		g := at(v, "global", v.u32(), v.m.globals)
 		if g.Mutable && v.frames[0].op == OpGlobalGet {
@@ -459,7 +508,7 @@ func (v *bodyValidator) instr(op byte) {
 		v.fail(err)
 		v.push(ValF64)
 	case OpRefNull:
-		t, err := v.m.readHeapType(v.r)
+		t, _, err := v.m.readHeapType(v.r)
 		v.fail(err)
 		v.push(t)
 	case OpRefIsNull:
@@ -469,7 +518,7 @@ func (v *bodyValidator) instr(op byte) {
 		v.push(ValI32)
 	case OpRefFunc:
 		v.funcAt(v.u32())
-		v.push(ValFuncref)
+		v.push(ValFuncref | nonNull)
 	case OpPrefixFC:
 		v.extended(v.u32())
 	case OpPrefixFD:

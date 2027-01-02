@@ -3755,8 +3755,9 @@ func shardInitElemName(chunkIdx, batch int) string {
 // element-segment init helpers and attaches the helpers to their owning
 // chunk's file. Each helper writes only slots whose underlying funcIdx is
 // owned by the same chunk — bare Fn<idx> references inside the helper need
-// no linkname forwards. Slots of imported functions (see funcRef) and null
-// ones are written by helpers of the main package, initElemImports_<b>.
+// no linkname forwards. Slots of imported functions (see funcRef), of values of
+// globals and null ones are written by helpers of the main package,
+// initElemImports_<b>.
 //
 // initBody is the statement list of New()'s body; helper-call statements
 // are appended in chunk-order, batch-order.
@@ -3798,7 +3799,7 @@ func (t *translator) emitShardedElementInit(initBody *ast.BlockStmt, defsEmitted
 			continue // the chunks do not write in the segments' order
 		}
 		ck, ok := t.plan.FuncToChunk[w.funcIdx]
-		if w.funcIdx < t.mod.NumImportedFuncs || w.funcIdx == wasm.NullElem {
+		if w.funcIdx-t.mod.NumImportedFuncs >= uint32(len(t.mod.Functions)) { // none of the module's own
 			ck, ok = chunkMain, true
 		}
 		if !ok {

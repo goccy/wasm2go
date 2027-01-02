@@ -58,6 +58,7 @@ func (ls *lowerState) readSegment(r *wasm.InstrReader) (uint32, error) {
 	return seg, err
 }
 
-// ChangesTables reports whether mod has an instruction that changes a table, or
-// a table that others can change.
+// ChangesTables reports whether a table of mod can have other elements than
+// those that the module states: mod has an instruction that changes a table, a
+// table that others can change, or an element that is the value of a global.
 func ChangesTables(mod *wasm.Module) bool { return analyzeModuleForInline(mod).changesTables }

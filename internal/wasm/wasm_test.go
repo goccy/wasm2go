@@ -1121,8 +1121,9 @@ func TestParseElementExpressions(t *testing.T) {
 	segment := func(imported bool, seg ...byte) []byte {
 		sections := [][]byte{encodeSection(1, []byte{1, 0x60, 0, 0})}
 		if imported {
-			sections = append(sections, encodeSection(2, []byte{2,
+			sections = append(sections, encodeSection(2, []byte{3,
 				1, 'e', 1, 'g', 0x03, 0x70, 0, // global 0
+				1, 'e', 1, 'v', 0x03, 0x70, 1, // global 1, mutable
 				1, 'e', 1, 'f', 0x00, 0})) // function 0
 		}
 		return buildModule(append(sections,
@@ -1142,14 +1143,30 @@ func TestParseElementExpressions(t *testing.T) {
 	if got, want := m.Elements[0].FuncIdxs, []uint32{2}; !slices.Equal(got, want) {
 		t.Errorf("elements with an imported function: got %v, want %v", got, want)
 	}
+	// The defined global has a known value, and the imported one has none.
+	m = mustParseBytes(t, segment(true, 5, 0x70, 3, 0x23, 2, 0x0b, 0xd0, 0x70, 0x0b, 0x23, 0, 0x0b))
+	elems := m.Elements[0].FuncIdxs
+	if want := []uint32{1, wasm.NullElem}; !slices.Equal(elems[:2], want) {
+		t.Errorf("elements before that of an imported global: got %v, want %v", elems[:2], want)
+	}
+	for i, want := range []bool{false, false, true} {
+		if global, ok := wasm.ElemGlobal(elems[i]); ok != want || ok && global != 0 {
+			t.Errorf("element %d is the value of the global %d: %v, want %v", i, global, ok, want)
+		}
+	}
 	for _, tt := range []struct {
 		name string
 		bin  []byte
 		want string
 	}{
-		{"imported global", segment(true, 5, 0x70, 1, 0x23, 0, 0x0b), "a reference of an imported global is not supported"},
+		{"global of another type", segment(true, 5, 0x6f, 1, 0x23, 0, 0x0b), "a reference of the type funcref, not externref"},
+		{"global of another type that is declared", segment(true, 7, 0x6f, 1, 0x23, 0, 0x0b), "a reference of the type funcref, not externref"},
+		{"global that is not defined", segment(true, 5, 0x70, 1, 0x23, 3, 0x0b), "global 3 is not an immutable one"},
+		{"mutable global", segment(true, 5, 0x70, 1, 0x23, 1, 0x0b), "the global 1 is mutable"},
 		{"number", segment(false, 5, 0x70, 1, 0x41, 0, 0x0b), "opcode 0x41 does not give a reference"},
-		{"number from an imported global", segment(true, 5, 0x70, 1, 0x41, 1, 0x23, 0, 0x6a, 0x0b), "a reference of an imported global is not supported"},
+		{"number from an imported global", segment(true, 5, 0x70, 1, 0x41, 1, 0x23, 0, 0x6a, 0x0b), "the result of an operator is no reference"},
+		{"sum with an imported global first", segment(true, 5, 0x70, 1, 0x23, 0, 0x41, 1, 0x6a, 0x0b), "the result of an operator is no reference"},
+		{"sum with a null first", segment(true, 5, 0x70, 1, 0xd0, 0x70, 0x23, 0, 0x6a, 0x0b), "the result of an operator is no reference"},
 		{"type of the elements", segment(false, 5, 0x7f, 0), "unsupported kind of elements 0x7f"},
 		{"kind of the elements", segment(false, 1, 0x70, 0), "unsupported kind of elements 0x70"},
 		{"flags", segment(false, 8), "unsupported flags 0x08"},

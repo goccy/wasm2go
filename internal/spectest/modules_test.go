@@ -118,8 +118,8 @@ var knownModules = outcomes{
 		lines: map[string][]int{
 			"core/br_on_non_null": {1, 57, 65}, "core/br_on_null": {1, 38, 46}, "core/br_table": {3},
 			"core/call_ref": {1, 129, 138, 151}, "core/elem": {336},
-			"core/linking": {96, 443, 451, 468, 472, 632, 642, 656, 679}, "core/local_init": {3, 66},
-			"core/ref_as_non_null": {1, 41}, "core/ref_is_null": {1}, "core/ref_null": {1, 23},
+			"core/linking": {96, 443, 451, 468, 472, 632, 642, 656, 679}, "core/ref_as_non_null": {1, 41},
+			"core/ref_is_null": {1}, "core/ref_null": {1, 23},
 			"core/return_call_indirect": {3}, "core/return_call_ref": {3, 213, 299, 308, 321},
 			"core/table": {14, 86}, "core/table-sub": {1}, "core/try_table": {511},
 			"core/type-equivalence": {107, 195, 208}, "core/unreached-valid": {1, 96},
@@ -131,10 +131,6 @@ var knownModules = outcomes{
 			"core/elem":   {87, 469, 474, 486, 491, 503, 508, 520, 525, 560, 565, 577, 582, 594, 599},
 			"core/global": {634}, "core/instance": {3, 109}, "core/table": {19, 20, 21, 93},
 		},
-	},
-	{
-		reason: "refused: an element that is the reference in an imported global",
-		lines:  map[string][]int{"core/elem": {1083}},
 	},
 	{
 		reason: "refused: a memory of 2^48 pages, a table of 2^64-1 elements, which no host has room for",
@@ -159,11 +155,9 @@ var knownModules = outcomes{
 		lines:  map[string][]int{"threads/imports": {310, 314, 318}},
 	},
 	{
-		reason: "translated: a funcref where a typed reference is expected, and a local that cannot be null and " +
-			"is read before it is set",
+		reason: "translated: a funcref where a typed reference is expected",
 		lines: map[string][]int{
-			"core/br_if": {668}, "core/func": {677}, "core/local_init": {26, 30, 53}, "core/local_tee": {613},
-			"core/return_call": {175}, "core/return_call_indirect": {460},
+			"core/br_if": {668}, "core/local_tee": {613}, "core/return_call": {175}, "core/return_call_indirect": {460},
 		},
 	},
 	{
