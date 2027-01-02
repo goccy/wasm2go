@@ -15,22 +15,13 @@ func TestMemorySize(t *testing.T) {
 	}
 }
 
-// TestUnsignedDivRemSignedAdapters covers the i*_div/rem_u_s wrappers
-// the SSA emitter uses: signed-input / signed-output wrappers around
-// the existing uint-arg helpers.
-func TestUnsignedDivRemSignedAdapters(t *testing.T) {
-	if got := i32_div_u_s(10, 3); got != 3 {
-		t.Errorf("i32_div_u_s(10,3)=%d want 3", got)
-	}
+// TestUnsignedRemSignedAdapters covers the i*_rem_u_s wrappers the SSA
+// emitter uses: signed-input / signed-output wrappers around the
+// existing uint-arg helpers.
+func TestUnsignedRemSignedAdapters(t *testing.T) {
 	// -1 as int32 = MaxUint32 as uint32.
-	if got := i32_div_u_s(-1, 2); got != int32(math.MaxUint32/2) {
-		t.Errorf("i32_div_u_s(-1,2)=%d want %d", got, int32(math.MaxUint32/2))
-	}
-	if got := i32_rem_u_s(10, 3); got != 1 {
-		t.Errorf("i32_rem_u_s(10,3)=%d want 1", got)
-	}
-	if got := i64_div_u_s(100, 7); got != 14 {
-		t.Errorf("i64_div_u_s(100,7)=%d", got)
+	if got := i32_rem_u_s(-1, 16); got != 15 {
+		t.Errorf("i32_rem_u_s(-1,16)=%d want 15", got)
 	}
 	if got := i64_rem_u_s(100, 7); got != 2 {
 		t.Errorf("i64_rem_u_s(100,7)=%d", got)

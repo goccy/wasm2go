@@ -19,7 +19,8 @@ import (
 //
 // In a package of function bodies (multi-package output) the names are free:
 // the emitters give no other thing a name of one letter except m, the
-// parameter, and shortenNames, which does, comes after them. The package of a
+// parameter, and x and y, the operands of emitInPlace, and shortenNames, which
+// does, comes after them. The package of a
 // single-package output is also the user's: there each name begins with an
 // underscore (*_I(_p.Add(a, _u(b)+4))), which shortenNames gives no local.
 

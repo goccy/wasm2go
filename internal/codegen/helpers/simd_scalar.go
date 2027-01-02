@@ -398,8 +398,7 @@ func simd_v128_bitselect_scalar(a, b, c [2]uint64) [2]uint64 {
 // four f32 lanes into one little-endian u64 (16 bits per lane).
 // Round-to-nearest-even, NaN forced to sign|0x7E00 — exactly the
 // software fp32->fp16 idiom this op replaces (and what arm64 FCVTN
-// plus the NaN blend computes). The body inlines the proven
-// f32_to_f16_bits algorithm so this file stays self-contained.
+// plus the NaN blend computes).
 func simd_f16x4_cvt_bits_scalar(a [2]uint64) int64 {
 	var out uint64
 	for i := 0; i < 4; i++ {

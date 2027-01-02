@@ -77,10 +77,10 @@ Tools that work on Go source then see only declarations:
 | `go build`, cold cache | 14.3 s | **8.1 s** |
 
 A function the rewrite cannot carry keeps its Go body, one function at
-a time. So does one without loops and SIMD that is only called through a
-table and calls no function of the module directly, such as a comparison
-for a sort: a call through a table passes arguments in registers,
-which assembly takes from the stack. `-pure` emits Go bodies only, for every
+a time. So does one without SIMD that is only called through a table and
+calls no function of the module directly, such as a comparison for a
+sort: a call through a table passes arguments in registers, which
+assembly takes from the stack. `-pure` emits Go bodies only, for every
 target.
 
 Go has no vector type, so the compiler's output for a function that uses

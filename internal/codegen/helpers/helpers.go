@@ -128,11 +128,8 @@ func f64(x float64) float64 { runtime.KeepAlive(&x); return x }
 
 // ----- Wasm trap helpers (panic with the exact spec-mandated message) ----
 //
-// Used by the inline asm emit for div/rem/trunc-trap paths. The pure-Go
-// path panics directly inside i32_div_s / i32_trunc_f32_s / etc.; the
-// inline asm short-circuits to one of these helpers via `CALL ·name(SB)`
-// so the resulting panic message matches what the pure-Go path produces.
-// They never return — the runtime turns the panic into a fatal error.
+// Called by the function bodies and by the helpers for div, rem and trunc.
+// They never return, which Go's compiler does not know.
 
 //go:noinline
 func wasm_trap_div_zero() { panic("wasm: integer divide by zero") }
@@ -280,38 +277,29 @@ var (
 
 // ----- Integer division with overflow / divide-by-zero traps --------------
 
-func i32_div_s(x, y int32) int32 {
-	if y == -1 && x == math.MinInt32 {
+// A signed division by the divisors with which it can trap. The generated code
+// has the division by all others itself.
+
+//go:noinline
+func i32_div_s_by_0_or_neg1(x, y int32) int32 {
+	if y == 0 {
+		wasm_trap_div_zero()
+	}
+	if x == math.MinInt32 {
 		wasm_trap_int_overflow()
 	}
+	return -x
+}
+
+//go:noinline
+func i64_div_s_by_0_or_neg1(x, y int64) int64 {
 	if y == 0 {
 		wasm_trap_div_zero()
 	}
-	return x / y
-}
-
-func i64_div_s(x, y int64) int64 {
-	if y == -1 && x == math.MinInt64 {
+	if x == math.MinInt64 {
 		wasm_trap_int_overflow()
 	}
-	if y == 0 {
-		wasm_trap_div_zero()
-	}
-	return x / y
-}
-
-func i32_div_u(x, y uint32) uint32 {
-	if y == 0 {
-		wasm_trap_div_zero()
-	}
-	return x / y
-}
-
-func i64_div_u(x, y uint64) uint64 {
-	if y == 0 {
-		wasm_trap_div_zero()
-	}
-	return x / y
+	return -x
 }
 
 func i32_rem_s(x, y int32) int32 {
@@ -1180,13 +1168,11 @@ func accessMemory(m *Module, f func(mem []byte)) {
 
 // ----- Signed-arg adapters for the unsigned int helpers -----------------
 //
-// The generated Go uses int32/int64 throughout; the unsigned div/rem
+// The generated Go uses int32/int64 throughout; the unsigned rem
 // helpers take uint32/uint64. These adapters do the cast at the call
 // site so the SSA emitter doesn't have to special-case them.
 
-func i32_div_u_s(x, y int32) int32 { return int32(i32_div_u(uint32(x), uint32(y))) }
 func i32_rem_u_s(x, y int32) int32 { return int32(i32_rem_u(uint32(x), uint32(y))) }
-func i64_div_u_s(x, y int64) int64 { return int64(i64_div_u(uint64(x), uint64(y))) }
 func i64_rem_u_s(x, y int64) int64 { return int64(i64_rem_u(uint64(x), uint64(y))) }
 
 // ----- Float arithmetic adapters ----------------------------------------
@@ -1355,32 +1341,6 @@ func i32_reinterpret_f32(x float32) int32 { return int32(math.Float32bits(x)) }
 func i64_reinterpret_f64(x float64) int64 { return int64(math.Float64bits(x)) }
 func f32_reinterpret_i32(x int32) float32 { return math.Float32frombits(uint32(x)) }
 func f64_reinterpret_i64(x int64) float64 { return math.Float64frombits(uint64(x)) }
-
-// f32_to_f16_bits converts a float32 to IEEE binary16 bits with
-// round-to-nearest-even. It agrees with the hardware convert
-// instruction (arm64 FCVT h,s) on every non-NaN input, denormals and
-// infinity included; NaN maps to sign|0x7E00. Injected by the SSA
-// pass that recognizes the software fp32→fp16 rounding idiom — at
-// those sites the NaN case is handled by the surrounding branch, so
-// only the non-NaN agreement is load-bearing. The asm backend
-// splices this call into the native convert.
-func f32_to_f16_bits(x float32) int32 {
-	w := math.Float32bits(x)
-	shl1w := w + w
-	sign := w & 0x80000000
-	if shl1w > 0xFF000000 { // NaN
-		return int32((sign >> 16) | 0x7E00)
-	}
-	bias := shl1w & 0xFF000000
-	if bias < 0x71000000 {
-		bias = 0x71000000
-	}
-	f := math.Float32frombits(w&0x7FFFFFFF) * 0x1p+112 * 0x1p-110
-	f += math.Float32frombits((bias >> 1) + 0x07800000)
-	fbits := math.Float32bits(f)
-	nonsign := (fbits>>13)&0x7C00 + fbits&0xFFF
-	return int32((sign >> 16) | nonsign)
-}
 
 // ----- Sign-extension (wasm 1.0 extension) -------------------------------
 

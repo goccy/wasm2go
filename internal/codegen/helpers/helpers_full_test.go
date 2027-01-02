@@ -141,59 +141,17 @@ func TestIdentityHelpers(t *testing.T) {
 
 // ---- Integer division -------------------------------------------------------
 
-func TestI32DivS(t *testing.T) {
-	cases := []struct {
-		x, y int32
-		want int32
-	}{
-		{10, 3, 3},
-		{-10, 3, -3},
-		{10, -3, -3},
-		{-10, -3, 3},
-		{math.MinInt32 + 1, -1, math.MaxInt32},
+func TestDivSBy0OrNeg1(t *testing.T) {
+	if got := i32_div_s_by_0_or_neg1(math.MinInt32+1, -1); got != math.MaxInt32 {
+		t.Errorf("i32_div_s_by_0_or_neg1(%d, -1) = %d", math.MinInt32+1, got)
 	}
-	for _, c := range cases {
-		if got := i32_div_s(c.x, c.y); got != c.want {
-			t.Errorf("i32_div_s(%d, %d) = %d, want %d", c.x, c.y, got, c.want)
-		}
+	mustPanic(t, "wasm: integer overflow", func() { i32_div_s_by_0_or_neg1(math.MinInt32, -1) })
+	mustPanic(t, "wasm: integer divide by zero", func() { i32_div_s_by_0_or_neg1(1, 0) })
+	if got := i64_div_s_by_0_or_neg1(math.MinInt64+1, -1); got != math.MaxInt64 {
+		t.Errorf("i64_div_s_by_0_or_neg1(%d, -1) = %d", math.MinInt64+1, got)
 	}
-	mustPanic(t, "wasm: integer overflow", func() { i32_div_s(math.MinInt32, -1) })
-	mustPanic(t, "wasm: integer divide by zero", func() { i32_div_s(1, 0) })
-}
-
-func TestI64DivS(t *testing.T) {
-	cases := []struct {
-		x, y int64
-		want int64
-	}{
-		{10, 3, 3},
-		{-10, -5, 2},
-		{math.MinInt64 + 1, -1, math.MaxInt64},
-	}
-	for _, c := range cases {
-		if got := i64_div_s(c.x, c.y); got != c.want {
-			t.Errorf("i64_div_s(%d, %d) = %d, want %d", c.x, c.y, got, c.want)
-		}
-	}
-	mustPanic(t, "wasm: integer overflow", func() { i64_div_s(math.MinInt64, -1) })
-	mustPanic(t, "wasm: integer divide by zero", func() { i64_div_s(5, 0) })
-}
-
-func TestI32DivU(t *testing.T) {
-	if got := i32_div_u(10, 3); got != 3 {
-		t.Errorf("i32_div_u(10,3) = %d", got)
-	}
-	if got := i32_div_u(math.MaxUint32, 2); got != math.MaxUint32/2 {
-		t.Errorf("i32_div_u MaxUint32/2 = %d", got)
-	}
-	mustPanic(t, "wasm: integer divide by zero", func() { i32_div_u(1, 0) })
-}
-
-func TestI64DivU(t *testing.T) {
-	if got := i64_div_u(100, 7); got != 14 {
-		t.Errorf("i64_div_u(100,7) = %d", got)
-	}
-	mustPanic(t, "wasm: integer divide by zero", func() { i64_div_u(1, 0) })
+	mustPanic(t, "wasm: integer overflow", func() { i64_div_s_by_0_or_neg1(math.MinInt64, -1) })
+	mustPanic(t, "wasm: integer divide by zero", func() { i64_div_s_by_0_or_neg1(5, 0) })
 }
 
 // ---- Integer remainder ------------------------------------------------------

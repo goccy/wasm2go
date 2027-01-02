@@ -605,6 +605,7 @@ var pureHelperNames = map[string]bool{
 	"i64_extend8_s":       true,
 	"i64_extend16_s":      true,
 	"i64_extend32_s":      true,
+	"f32_to_f16_bits":     true,
 	"i32_trunc_sat_f32_s": true,
 	"i32_trunc_sat_f32_u": true,
 	"i32_trunc_sat_f64_s": true,

@@ -4,6 +4,54 @@ import (
 	"github.com/goccy/wasm2go/internal/ssa"
 )
 
+// ConvertToF16 puts one call of f32_to_f16_bits in place of each software
+// conversion of an f32 to the bits of an f16. DCE and FoldEmptyDiamonds remove
+// what is left of it.
+func ConvertToF16(f *ssa.Func) bool {
+	changed := false
+	for _, b := range f.Blocks {
+		for i := 0; i < len(b.Values); i++ {
+			v := b.Values[i]
+			if v.Op != ssa.OpOr32 {
+				continue
+			}
+			x, w, ok := matchF16IdiomBits(v.Args[0], v.Args[1])
+			if !ok {
+				x, w, ok = matchF16IdiomBits(v.Args[1], v.Args[0])
+			}
+			if !ok {
+				continue
+			}
+			if x == nil {
+				x = b.NewValueBefore(f, i, ssa.OpHelperCall, ssa.TypeF32, 0, "f32_reinterpret_i32", w)
+				i++
+			}
+			v.Op, v.Aux, v.Args = ssa.OpHelperCall, "f32_to_f16_bits", []*ssa.Value{x}
+			changed = true
+		}
+	}
+	return changed
+}
+
+// takenAbove reports whether phi, which has two arguments, is the one at index i
+// if the u32 x is greater than limit, and the other one if it is not.
+func takenAbove(phi *ssa.Value, i int, x *ssa.Value, limit uint32) bool {
+	head, way := maskDiamondHead(phi.Block, i)
+	other, _ := maskDiamondHead(phi.Block, 1-i)
+	if head == nil || head != other || len(head.Control.Args) != 2 {
+		return false
+	}
+	is := func(v *ssa.Value, c uint32) bool { return v.Op == ssa.OpConst32 && uint32(v.AuxInt) == c }
+	a, b := head.Control.Args[0], head.Control.Args[1]
+	switch head.Control.Op {
+	case ssa.OpLtU32:
+		return b == x && is(a, limit) && way == 0 || a == x && is(b, limit+1) && way == 1
+	case ssa.OpLeU32:
+		return b == x && is(a, limit+1) && way == 0 || a == x && is(b, limit) && way == 1
+	}
+	return false
+}
+
 // matchF16IdiomBits is the general matcher: the sign chain's source w
 // is either i32_reinterpret_f32(f) — then fv = f — or the raw i32
 // bits value itself (the wasm commonly extracts float lanes as i32
@@ -106,14 +154,16 @@ func matchF16IdiomBits(phi, signChain *ssa.Value) (fvOut, wOut *ssa.Value, ok bo
 		if bias.Op != ssa.OpPhi || len(bias.Args) != 2 {
 			return false
 		}
-		var shl1 *ssa.Value
-		for i := 0; i < 2; i++ {
-			if isConst32(bias.Args[i], 0x71000000) {
-				shl1 = bias.Args[1-i]
-			}
+		i := 0
+		if bias.Args[1].Op == ssa.OpShl32 {
+			i = 1
 		}
-		return shl1 != nil && shl1.Op == ssa.OpShl32 && len(shl1.Args) == 2 &&
-			shl1.Args[0] == w && isConst32(shl1.Args[1], 1)
+		shl1 := bias.Args[i]
+		return isConst32(bias.Args[1-i], 0x71000000) && shl1.Op == ssa.OpShl32 && len(shl1.Args) == 2 &&
+			shl1.Args[0] == w && isConst32(shl1.Args[1], 1) &&
+			// bias is the greater of the two, and the phi a NaN's bits where w is one.
+			(takenAbove(bias, i, shl1, 0x71000000) || takenAbove(bias, i, shl1, 0x71000000-1)) &&
+			takenAbove(phi, nanIdx, shl1, 0xFF000000)
 	}
 	m0, m1 := base.Args[0], base.Args[1]
 	matched := (okMul(m0) && okBias(m1)) || (okMul(m1) && okBias(m0))

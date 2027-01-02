@@ -6,8 +6,8 @@ import (
 
 // RecognizeF16Store vectorizes the f16 STORE side of the conversion kernels:
 // four lanes of an f32x4 each run the software fp32->fp16 rounding
-// idiom (the same one RecognizeF32ToF16 matches) and are stored with
-// i32.store16. The four conversions collapse into one packed op,
+// idiom and are stored with i32.store16. The four conversions collapse
+// into one packed op,
 //
 //	bits = f16x4_cvt_bits(W)   // u64: 16 bits per lane, LE
 //

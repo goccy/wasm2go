@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 )
 
@@ -83,13 +82,6 @@ func TransformARM64(fn *Fn, opts TransformOptions) (string, error) {
 		}
 		return nil, false, 0, "", false
 	}
-	fnResultReg := ""
-	if opts.HasResult {
-		if _, r0 := assignARM64(nil, true, opts.Result); r0 != nil {
-			fnResultReg = r0.Reg
-		}
-	}
-	insns = a64F16Peephole(insns, resolveCallee, fnResultReg)
 
 	// Outgoing ABI0 argument scratch: max over marshalled callees.
 	maxOut := 0
@@ -366,49 +358,6 @@ func TransformARM64(fn *Fn, opts TransformOptions) (string, error) {
 						continue
 					}
 				}
-				// Software fp32→fp16 conversion: this helper is only
-				// injected where the SSA idiom pass proved the NaN
-				// case is handled by a surrounding branch, so the
-				// whole marshalled call collapses to one native
-				// convert. Writing the H view zeroes the rest of the
-				// vector register, so the S-view move reads the
-				// zero-extended binary16 bits.
-				if a64F16CvtOp(m[1]) && hasRes && len(cargs) == 1 &&
-					cargs[0].Reg != "" && cres.Reg != "" {
-					fmt.Fprintf(&b, "\tFCVTSH %s, %s\n", cargs[0].Reg, cargs[0].Reg)
-					fmt.Fprintf(&b, "\tFMOVS %s, %s\n", cargs[0].Reg, cres.Reg)
-					continue
-				}
-				// Wasm integer division: the marshalled helper call
-				// (spill args, ABI0 wrapper, reload result) costs tens of
-				// cycles for a one-instruction operation. Emit the divide
-				// inline and keep the helper call as the slow path for
-				// the inputs that need the trap checks (divisor 0, and
-				// -1 for the signed overflow case). Kernel index math hits
-				// the fast path essentially always.
-				divSpliced := false
-				if dk, isDiv := a64DivOp(m[1]); isDiv && hasRes &&
-					len(cargs) == 2 && cargs[0].Reg != "" && cargs[1].Reg != "" && cres.Reg != "" {
-					site := strconv.Itoa(in.Off)
-					x, y := cargs[0].Reg, cargs[1].Reg
-					cbz, cmn, div := "CBZW", "CMNW", "UDIVW"
-					if dk.wide {
-						cbz, cmn, div = "CBZ", "CMN", "UDIV"
-					}
-					fmt.Fprintf(&b, "\t%s %s, gcasmdivs%s\n", cbz, y, site)
-					if dk.signed {
-						div = "SDIVW"
-						if dk.wide {
-							div = "SDIV"
-						}
-						fmt.Fprintf(&b, "\t%s $1, %s\n", cmn, y)
-						fmt.Fprintf(&b, "\tBEQ gcasmdivs%s\n", site)
-					}
-					fmt.Fprintf(&b, "\t%s %s, %s, %s\n", div, y, x, cres.Reg)
-					fmt.Fprintf(&b, "\tB gcasmdivd%s\n", site)
-					fmt.Fprintf(&b, "gcasmdivs%s:\n", site)
-					divSpliced = true
-				}
 				for k := 0; k < len(cargs); k++ {
 					ca := cargs[k]
 					if ca.Kind == ArgV128 {
@@ -446,9 +395,6 @@ func TransformARM64(fn *Fn, opts TransformOptions) (string, error) {
 					} else {
 						fmt.Fprintf(&b, "\t%s %d(RSP), %s\n", loadForARM64(cres.Kind), cres.StackOf+8, cres.Reg)
 					}
-				}
-				if divSpliced {
-					fmt.Fprintf(&b, "gcasmdivd%d:\n", in.Off)
 				}
 				continue
 			}
@@ -715,44 +661,4 @@ func a64StorePair(lo, hi RegAssignment, base int) (pair string, ok bool) {
 		return "", false
 	}
 	return pair, true
-}
-
-// a64DivKind describes an inlineable wasm integer division helper.
-type a64DivKind struct {
-	signed bool
-	wide   bool
-}
-
-// a64DivOp matches the base-package division helpers whose calls the
-// transform inlines with a fast sdiv/udiv path (see the call site).
-// Remainder ops stay marshalled: they never show up hot.
-func a64DivOp(sym string) (a64DivKind, bool) {
-	i := strings.LastIndex(sym, ".")
-	if i < 0 || !strings.HasSuffix(sym[:i], "/base") && !strings.HasSuffix(sym[:i], ".base") {
-		return a64DivKind{}, false
-	}
-	switch sym[i+1:] {
-	case "I32_div_s":
-		return a64DivKind{signed: true}, true
-	case "I64_div_s":
-		return a64DivKind{signed: true, wide: true}, true
-	case "I32_div_u":
-		return a64DivKind{}, true
-	case "I64_div_u":
-		return a64DivKind{wide: true}, true
-	}
-	return a64DivKind{}, false
-}
-
-// a64F16CvtOp matches the base-package fp32→fp16 conversion helper
-// whose call the transform replaces entirely with a native FCVT (see
-// the call site). The helper's NaN convention differs from FCVT's
-// payload propagation, but every injection site guards NaN out before
-// the call, so the fast path is bit-exact where its result is live.
-func a64F16CvtOp(sym string) bool {
-	i := strings.LastIndex(sym, ".")
-	if i < 0 || !strings.HasSuffix(sym[:i], "/base") && !strings.HasSuffix(sym[:i], ".base") {
-		return false
-	}
-	return sym[i+1:] == "F32_to_f16_bits"
 }
