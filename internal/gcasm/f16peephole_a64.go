@@ -2,7 +2,9 @@ package gcasm
 
 import (
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -555,9 +557,10 @@ func f16SiteSafe(insns []Insn, s f16Site, resolve func(string) ([]ArgKind, bool,
 	}
 	// Every register whose ledger tag is "dyn" (an intermediate of
 	// the deleted arithmetic, the float scratch included) must be
-	// provably dead; all other finals are reproduced exactly.
-	for reg, tag := range s.lastWrite {
-		if tag != "" {
+	// provably dead; all other finals are reproduced exactly. The
+	// registers go in order: resolve numbers the callees as it meets them.
+	for _, reg := range slices.Sorted(maps.Keys(s.lastWrite)) {
+		if s.lastWrite[reg] != "" {
 			continue
 		}
 		if !f16DeadAfter(insns, last, reg, resolve, resultReg) {

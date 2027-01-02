@@ -140,6 +140,31 @@ func TestF16PeepholeKeepsSiteWhenScratchLive(t *testing.T) {
 	}
 }
 
+// TestF16PeepholeResolvesInOrder asks for the callees after a site, where F1 is
+// written again on the way to the first call, and F2 is not: what has to be
+// resolved for each of them differs. Build numbers the callees in the order in
+// which they are resolved, so it has to be the same every time.
+func TestF16PeepholeResolvesInOrder(t *testing.T) {
+	post := []string{
+		"CBZW\tR7, " + itoa(4*(len(f16TestSite)+4)),
+		"FMOVS\tR5, F1",
+		"CALL\tp.First(SB)",
+		"RET",
+		"CALL\tp.Second(SB)", // where CBZW jumps to
+		"RET",
+	}
+	for range 20 {
+		var asked []string
+		a64F16Peephole(f16TestInsns(nil, post), func(sym string) ([]ArgKind, bool, ArgKind, string, bool) {
+			asked = append(asked, sym)
+			return nil, false, 0, sym, true
+		}, "")
+		if got, want := strings.Join(asked, " "), "p.Second p.First p.Second"; got != want {
+			t.Fatalf("resolved %s, want %s", got, want)
+		}
+	}
+}
+
 func TestF16PeepholeKeepsSiteOnInboundBranch(t *testing.T) {
 	// A branch from outside targeting the region interior must veto
 	// the rewrite (the interior instructions disappear).
