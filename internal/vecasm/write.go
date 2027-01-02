@@ -131,9 +131,11 @@ type instructions interface {
 	constant(c constant, d reg)
 	// add writes what adds off to n, for an address.
 	add(d, n reg, off uint64)
-	// table goes to the block of to that x, an i32, counts, or to def if there is
-	// none.
-	table(x reg, to []*block, def *block)
+	// from goes to the label if x, an i32 without a sign, is n or more.
+	from(n int, x reg, label string)
+	// list does what table does, by way of a list with an entry for each of to. It
+	// may use temp.
+	list(x, temp reg, to []*block, def *block)
 }
 
 // writer writes the instructions of a function.
@@ -221,6 +223,54 @@ func (w *writer) jump(b *block) {
 	if b = w.goal(b); b != w.next {
 		w.op("JMP", w.label(b))
 	}
+}
+
+// table goes to the block of to that x, an i32, counts, or to def if there is none.
+// It may use temp.
+func (w *writer) table(x, temp reg, to []*block, def *block) {
+	// Each of these is for the numbers from that one on, up to the next one.
+	type span struct {
+		from int
+		to   *block
+	}
+	var spans []span
+	cases := 0
+	for i, b := range append(to[:len(to):len(to)], def) {
+		if b = w.goal(b); len(spans) == 0 || spans[len(spans)-1].to != b {
+			spans = append(spans, span{i, b})
+			if b != w.goal(def) {
+				cases++
+			}
+		}
+	}
+	// The Go compiler, too, makes a list only for so many cases, and not one with
+	// more entries than that for each. See tryJumpTable of
+	// cmd/compile/internal/walk.
+	const minCases, minDensity = 8, 4
+	if cases >= minCases && len(to) <= minDensity*cases {
+		w.list(x, temp, to, def)
+		return
+	}
+	// find looks for the span of x by halves, and returns the block for the one that
+	// is left.
+	var find func(spans []span) *block
+	find = func(spans []span) *block {
+		for len(spans) > 1 {
+			half := len(spans) / 2
+			if half == len(spans)-1 {
+				w.from(spans[half].from, x, w.label(spans[half].to))
+				spans = spans[:half]
+				continue
+			}
+			upper := w.local()
+			w.from(spans[half].from, x, upper)
+			w.op("JMP", w.label(find(spans[:half])))
+			w.text(upper + ":\n")
+			spans = spans[half:]
+		}
+		return spans[0].to
+	}
+	w.jump(find(spans))
 }
 
 // trap returns the label of a call of the helper, which does not return.

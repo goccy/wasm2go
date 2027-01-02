@@ -71,17 +71,14 @@ func pfNum(s string) int {
 	return n
 }
 
-// findVreg reports a V register other than skip currently holding the
-// (lo, hi) value pair.
+// findVreg reports the first V register other than skip currently holding
+// the (lo, hi) value pair.
 func (p *pairFwd) findVreg(lo, hi, skip int) (int, bool) {
 	if lo == 0 || hi == 0 {
 		return 0, false
 	}
-	for k, v := range p.vlo {
-		if k < 0 {
-			continue // overflow sentinel: not a real register
-		}
-		if k != skip && v == lo && p.vhi[k] == hi {
+	for k := range 32 {
+		if k != skip && p.vlo[k] == lo && p.vhi[k] == hi {
 			return k, true
 		}
 	}

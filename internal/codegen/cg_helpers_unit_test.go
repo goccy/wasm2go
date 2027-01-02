@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"go/ast"
 	"go/token"
-	"math"
 	"testing"
 
 	"github.com/goccy/wasm2go/internal/testfixture"
@@ -155,30 +154,6 @@ func TestImportShortName(t *testing.T) {
 	}
 }
 
-// TestEvalConstExprFloat covers the f32/f64 const-expr decoder used for
-// float global initializers.
-func TestEvalConstExprFloat(t *testing.T) {
-	// f32.const 1.5 — opcode 0x43, then 4 LE bytes of float32 bits.
-	f32Bits := []byte{0x43, 0x00, 0x00, 0xc0, 0x3f, 0x0b} // 1.5
-	if v, err := evalConstExprFloat(f32Bits); err != nil || v != 1.5 {
-		t.Errorf("evalConstExprFloat(f32 1.5)=(%v,%v)", v, err)
-	}
-	// f64.const 2.5 — opcode 0x44, then 8 LE bytes.
-	f64Bits := []byte{0x44, 0, 0, 0, 0, 0, 0, 0x04, 0x40, 0x0b} // 2.5
-	if v, err := evalConstExprFloat(f64Bits); err != nil || v != 2.5 {
-		t.Errorf("evalConstExprFloat(f64 2.5)=(%v,%v)", v, err)
-	}
-	if _, err := evalConstExprFloat(nil); err == nil {
-		t.Error("evalConstExprFloat(nil) should error")
-	}
-	if _, err := evalConstExprFloat([]byte{0x41, 0x00}); err == nil {
-		t.Error("evalConstExprFloat should reject an i32.const opcode")
-	}
-	if _, err := evalConstExprFloat([]byte{0x43, 0x00}); err == nil {
-		t.Error("evalConstExprFloat should reject a truncated f32.const")
-	}
-}
-
 // TestGoTypeOf covers the wasm-valtype → Go-type AST mapping.
 func TestGoTypeOf(t *testing.T) {
 	cases := []struct {
@@ -305,35 +280,6 @@ func TestEvalConstExprI64(t *testing.T) {
 	// f32.const opcode is not an integer const-expr.
 	if _, err := evalConstExprI64([]byte{0x43, 0, 0, 0, 0, 0x0b}, nil); err == nil {
 		t.Error("evalConstExprI64 should reject a float const-expr")
-	}
-}
-
-// TestFloatInitExpr covers the float-global-initializer expression builder
-// for finite and special (NaN/Inf) values, f32 and f64.
-func TestFloatInitExpr(t *testing.T) {
-	// Finite f32 → float32(<lit>).
-	e := floatInitExpr(1.5, true)
-	call, ok := e.(*ast.CallExpr)
-	if !ok {
-		t.Fatalf("floatInitExpr(1.5,f32) returned %T", e)
-	}
-	if id, ok := call.Fun.(*ast.Ident); !ok || id.Name != "float32" {
-		t.Errorf("finite f32 init should cast via float32(), got %v", call.Fun)
-	}
-	// Finite f64 → float64(<lit>).
-	e2 := floatInitExpr(2.5, false)
-	if id, ok := e2.(*ast.CallExpr).Fun.(*ast.Ident); !ok || id.Name != "float64" {
-		t.Errorf("finite f64 init should cast via float64()")
-	}
-	// +Inf f32 → math.Float32frombits(...).
-	einf := floatInitExpr(math.Inf(1), true)
-	if sel, ok := einf.(*ast.CallExpr).Fun.(*ast.SelectorExpr); !ok || sel.Sel.Name != "Float32frombits" {
-		t.Errorf("Inf f32 init should route through math.Float32frombits")
-	}
-	// NaN f64 → math.Float64frombits(...).
-	enan := floatInitExpr(math.NaN(), false)
-	if sel, ok := enan.(*ast.CallExpr).Fun.(*ast.SelectorExpr); !ok || sel.Sel.Name != "Float64frombits" {
-		t.Errorf("NaN f64 init should route through math.Float64frombits")
 	}
 }
 

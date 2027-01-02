@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -171,6 +173,20 @@ var asmDefineRe = regexp.MustCompile(`^#define (\S+) (.+)$`)
 // of an identifier, as part of it (cmd/asm/internal/lex's isIdentRune).
 func IsAsmIdentRune(r rune, i int) bool {
 	return unicode.IsLetter(r) || r == '_' || r == '·' || r == '∕' || (i > 0 && unicode.IsDigit(r))
+}
+
+// AsmText returns what the assembly file name of a translation includes of the
+// translation's own files: its macros, functions and data.
+func AsmText(files map[string][]byte, name string) string {
+	var text strings.Builder
+	for line := range strings.Lines(string(files[name])) {
+		if include, ok := strings.CutPrefix(line, "#include "); ok {
+			if file, err := strconv.Unquote(strings.TrimSpace(include)); err == nil {
+				text.Write(files[path.Join(path.Dir(name), file)])
+			}
+		}
+	}
+	return text.String()
 }
 
 // ExpandAsmMacros returns the text src of a generated assembly file as the

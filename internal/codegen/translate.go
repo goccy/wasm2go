@@ -156,8 +156,8 @@ type Options struct {
 	// A non-nil list also limits the per-export wrappers to the named
 	// exports and the fork child export; bulk-dispatch exports are not
 	// affected. An exported global the list names gets an accessor that
-	// returns its value, and a table one that returns what an instance that
-	// imports it takes.
+	// returns its value, and a table or an unshared memory one that returns
+	// what an instance that imports it takes.
 	EntryExports []string
 	// Memory64Max is the most bytes a memory64 linear memory that declares
 	// no maximum, or one above 2^47 bytes, may grow to; 0 is 4 GiB. Rounded
@@ -705,7 +705,11 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	for _, aux := range []map[string][]byte{shared, platform, steps} {
+	linked, err := t.linkedMemoryRuntime(opts.Package)
+	if err != nil {
+		return Result{}, err
+	}
+	for _, aux := range []map[string][]byte{shared, platform, steps, linked} {
 		for name, content := range aux {
 			if t.auxFiles == nil {
 				t.auxFiles = map[string][]byte{}
@@ -2145,6 +2149,10 @@ func (t *translator) emitModuleStruct() ast.Decl {
 			&ast.Field{Names: []*ast.Ident{newID(t.fieldName("stepsShared"))}, Type: &ast.StarExpr{X: t.stepBudgetType()}},
 		)
 	}
+	// memLink is the memory once instances of several modules have it.
+	if t.linksMemory() {
+		fields = append(fields, &ast.Field{Names: []*ast.Ident{newID(t.fieldName("memLink"))}, Type: t.linkedMemoryType()})
+	}
 
 	return &ast.GenDecl{
 		Tok: token.TYPE,
@@ -2426,11 +2434,14 @@ func memLenExpr() ast.Expr {
 	}
 }
 
-// emitNewFuncsMode builds the constructors. With memFromArg, it emits ONLY
-// NewWithMemory: the same body, except the linear memory (and the size the
-// guest sees) come from parameters.
+// emitNewFuncsMode builds the constructors of mode: New and those that call it,
+// or the ones that take the linear memory (and the size the guest sees) from
+// parameters, with the same body otherwise.
 func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 	memFromArg := mode != newAlloc
+	// NewWithMemory and NewWithLinkedMemory are one body, newWithMemory, which
+	// has the linked memory as a parameter: nil with the one of the caller.
+	linkable := mode == newFromMemory && t.importsLinkedMemory()
 	primaryName := "New"
 	emitNativeWASIWrapper := false
 	if t.wasmImportsWasi() {
@@ -2487,6 +2498,10 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 				params = append(params, &ast.Field{Names: []*ast.Ident{newID("limit")}, Type: newID("uint64")})
 			}
 		}
+		if linkable {
+			primaryName = "newWithMemory"
+			params = append(params, &ast.Field{Names: []*ast.Ident{newID("linked")}, Type: t.linkedMemoryType()})
+		}
 	} else if emitReserve {
 		params = append(append([]*ast.Field{}, params...), &ast.Field{
 			Names: []*ast.Ident{newID("reserveBytes")},
@@ -2525,16 +2540,13 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 	var defaultReserveCap uint64
 
 	// Memory init.
+	memoryInit := len(body.List)
 	if len(t.mod.MemorySpace()) > 0 {
 		mem := t.mod.MemorySpace()[0]
 		// The minimum is at most the memory's limit (see
-		// validateMemory64Limit); the maximum, in bytes, may be more than a
-		// uint64 holds.
+		// validateMemory64Limit).
 		minBytesU := mem.Limits.Min * 65536
-		maxBytes := t.linearMemoryLimit()
-		if mem.Limits.HasMax {
-			maxBytes = min(mem.Limits.Max, maxBytes>>16) << 16
-		}
+		maxBytes := t.memoryMax()
 		defaultReserveCap = minBytesU + minBytesU/4
 		// Choose the make() capacity arg. NewWithWASIReserve uses the caller's
 		// reserveBytes clamped up to minBytes (make panics if cap < len);
@@ -2816,12 +2828,14 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 		})
 		t.use("unsafe")
 	}
+	if linkable {
+		own := &ast.BlockStmt{List: slices.Clone(body.List[memoryInit:])}
+		body.List = append(body.List[:memoryInit], ifLinked(t.linkMemory(), own))
+	}
 
 	body.List = append(body.List, t.makeTables()...)
 
 	// Initialize defined globals from their constant init expressions.
-	// Integer and float globals decode through distinct const-expr
-	// evaluators, chosen by the declared type of the global.
 	for i, g := range t.mod.Globals {
 		gIdx := int(t.mod.NumImportedGlobals) + i
 		if wasm.ReadsGlobal(g.Init) {
@@ -2848,24 +2862,30 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 			} else {
 				rhs = &ast.CallExpr{Fun: newID("int64"), Args: []ast.Expr{intLit(v)}}
 			}
-		case wasm.ValF32, wasm.ValF64:
-			fv, err := evalConstExprFloat(g.Init)
+		case wasm.ValF32:
+			v, err := wasm.NewInstrReader(g.Init[1:]).ReadF32() // after the opcode of f32.const
 			if err != nil {
 				return nil, fmt.Errorf("wasm2go: global %d: %w", gIdx, err)
 			}
-			if fv == 0 && !math.Signbit(fv) {
-				continue // zero value already correct (-0 == 0, but is not it)
+			if math.Float32bits(v) == 0 {
+				continue // zero value already correct
 			}
-			// NaN/Inf/-0 initializers route through math.Float*frombits, so
-			// the math import must be registered for the emitted file.
-			if floatNeedsBitsEmission(fv) {
+			if floatNeedsBitsEmission(float64(v)) {
 				t.use("math")
 			}
-			if g.Type.Type == wasm.ValF32 {
-				rhs = floatInitExpr(float64(float32(fv)), true)
-			} else {
-				rhs = floatInitExpr(fv, false)
+			rhs = goConstF32(v)
+		case wasm.ValF64:
+			v, err := wasm.NewInstrReader(g.Init[1:]).ReadF64() // after the opcode of f64.const
+			if err != nil {
+				return nil, fmt.Errorf("wasm2go: global %d: %w", gIdx, err)
 			}
+			if math.Float64bits(v) == 0 {
+				continue // zero value already correct
+			}
+			if floatNeedsBitsEmission(v) {
+				t.use("math")
+			}
+			rhs = goConstF64(v)
 		case wasm.ValFuncref:
 			fn, ok := g.InitFunc()
 			if !ok {
@@ -2969,6 +2989,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 	// installCalls collects the calls of the copies for InstallDataSegments,
 	// emitted with the allocating constructors.
 	var installCalls []ast.Stmt
+	var linkData []ast.Stmt // the copies into a linked memory
 	if len(t.mod.Datas) > 0 && len(t.mod.MemorySpace()) > 0 {
 		// A C++→wasm build commonly emits one data segment per symbol —
 		// modules can carry tens of thousands. Emitting one copy() per
@@ -2983,6 +3004,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 		type rawSeg struct {
 			memOff uint64
 			bytes  []byte
+			order  int // among the active segments
 		}
 		raws := make([]rawSeg, 0, len(t.mod.Datas))
 		for i, ds := range t.mod.Datas {
@@ -3000,7 +3022,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 			// An offset past every memory stays one as the least of them,
 			// which is an index on a 64-bit host and does not wrap with the
 			// length.
-			raws = append(raws, rawSeg{memOff: min(memOff, 1<<48+1), bytes: ds.Bytes})
+			raws = append(raws, rawSeg{memOff: min(memOff, 1<<48+1), bytes: ds.Bytes, order: len(raws)})
 		}
 		// Seed dataEnd with the active segments' extent. Passive segments are
 		// added by memoryInit when the start section installs them; an active
@@ -3027,7 +3049,14 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 						Body: &ast.BlockStmt{List: []ast.Stmt{&ast.ExprStmt{X: &ast.CallExpr{Fun: t.helperRef("wasm_trap_memory_oob")}}}},
 					}
 				}
-				body.List = append(body.List, trapIfShort(&ast.CallExpr{Fun: &ast.SelectorExpr{X: t.fieldRef("memSize"), Sel: newID("Load")}}))
+				trap := trapIfShort(&ast.CallExpr{Fun: &ast.SelectorExpr{X: t.fieldRef("memSize"), Sel: newID("Load")}})
+				if linkable { // the copies into a linked memory trap
+					trap = &ast.IfStmt{
+						Cond: &ast.BinaryExpr{X: newID("linked"), Op: token.EQL, Y: newID("nil")},
+						Body: &ast.BlockStmt{List: []ast.Stmt{trap}},
+					}
+				}
+				body.List = append(body.List, trap)
 				installCalls = append(installCalls, trapIfShort(memLenExpr()))
 			}
 		}
@@ -3054,9 +3083,11 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 			length int
 		}
 		var segs []segLoc
+		linked := make([]linkedData, len(raws))
 		for i := 0; i < len(raws); {
 			spanMemOff := raws[i].memOff
 			spanStart := len(concat)
+			linked[raws[i].order] = linkedData{raws[i].memOff, blobSpan{len(concat), len(raws[i].bytes)}}
 			concat = append(concat, raws[i].bytes...)
 			spanEnd := raws[i].memOff + uint64(len(raws[i].bytes))
 			j := i + 1
@@ -3067,6 +3098,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 						break
 					}
 					concat = append(concat, make([]byte, gap)...)
+					linked[raws[j].order] = linkedData{raws[j].memOff, blobSpan{len(concat), len(raws[j].bytes)}}
 					concat = append(concat, raws[j].bytes...)
 					spanEnd = raws[j].memOff + uint64(len(raws[j].bytes))
 					j++
@@ -3089,6 +3121,9 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 		}
 		t.sidecars["data.bin"] = concat
 		blobIdent := newID("wasm2goData_" + sanitizeFilename("data.bin"))
+		if linkable && len(linked) > 0 {
+			linkData = append(linkData, ifLinked(t.linkData(blobIdent, linked), nil))
+		}
 		const dataChunkSize = 256
 		nChunks := (len(segs) + dataChunkSize - 1) / dataChunkSize
 		for c := 0; c < nChunks; c++ {
@@ -3244,7 +3279,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 		)
 	}
 
-	late, err := t.placeLateSegments(mode)
+	late, err := t.placeLateSegments(mode, linkData)
 	if err != nil {
 		return nil, err
 	}
@@ -3288,23 +3323,39 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 		// NewWithMemory only: the delegators (New / NewWithWASI) exist to
 		// pick an allocation for the caller, and this variant's caller has
 		// already made that choice.
-		if primaryName == "newFromSnapshotLimit" {
-			var fwd []ast.Expr
-			for _, f := range params[:len(params)-1] {
-				fwd = append(fwd, f.Names[0])
+		names := func(params []*ast.Field) []ast.Expr {
+			var out []ast.Expr
+			for _, f := range params {
+				out = append(out, f.Names[0])
 			}
-			fwd = append(fwd, memLenExpr())
-			exported := &ast.FuncDecl{
-				Name: newID("NewFromSnapshot"),
+			return out
+		}
+		// exported returns the constructor name, which calls the primary one.
+		exported := func(name string, params []*ast.Field, args []ast.Expr) ast.Decl {
+			return &ast.FuncDecl{
+				Name: newID(name),
 				Type: &ast.FuncType{
-					Params:  &ast.FieldList{List: params[:len(params)-1]},
+					Params:  &ast.FieldList{List: params},
 					Results: &ast.FieldList{List: []*ast.Field{{Type: t.moduleType()}}},
 				},
 				Body: &ast.BlockStmt{List: []ast.Stmt{&ast.ReturnStmt{Results: []ast.Expr{
-					&ast.CallExpr{Fun: newID("newFromSnapshotLimit"), Args: fwd},
+					&ast.CallExpr{Fun: newID(primaryName), Args: args},
 				}}}},
 			}
-			return []ast.Decl{primary, exported}, nil
+		}
+		given := params[:len(params)-1]
+		switch {
+		case primaryName == "newFromSnapshotLimit":
+			return []ast.Decl{primary, exported("NewFromSnapshot", given, append(names(given), memLenExpr()))}, nil
+		case linkable:
+			return []ast.Decl{
+				primary,
+				exported("NewWithMemory", given, append(names(given), newID("nil"))),
+				// The size, which newWithMemory does not use then, makes a nil
+				// memory panic.
+				exported("NewWithLinkedMemory", append(slices.Clone(modParams), params[len(given)]),
+					append(names(modParams), newID("nil"), &ast.SelectorExpr{X: newID("linked"), Sel: newID("Max")}, newID("linked"))),
+			}, nil
 		}
 		return []ast.Decl{primary}, nil
 	}
@@ -4306,10 +4357,22 @@ func (t *translator) emitExportWrappers() ([]exportFunc, []ast.Decl, error) {
 			}},
 		})
 
-		pagesType := "int32"
-		if t.mod.Memory64() {
-			pagesType = "int64"
+		if t.exportsLinkedMemory() {
+			out = append(out, &ast.FuncDecl{
+				Doc: &ast.CommentGroup{List: []*ast.Comment{
+					{Text: "// LinkedMemory returns the linear memory for an instance of another module"},
+					{Text: "// that imports it: the argument of the module's NewWithLinkedMemory."},
+				}},
+				Recv: recv,
+				Name: newID("LinkedMemory"),
+				Type: &ast.FuncType{Params: params, Results: &ast.FieldList{List: []*ast.Field{{Type: t.linkedMemoryType()}}}},
+				Body: &ast.BlockStmt{List: []ast.Stmt{&ast.ReturnStmt{Results: []ast.Expr{
+					&ast.CallExpr{Fun: t.helperRef("memoryLink"), Args: []ast.Expr{newID("m")}},
+				}}}},
+			})
 		}
+
+		pagesType := t.pagesType()
 		growParams := &ast.FieldList{List: append(append([]*ast.Field{}, params.List...), &ast.Field{
 			Names: []*ast.Ident{newID("pages")},
 			Type:  newID(pagesType),
@@ -4331,11 +4394,18 @@ func (t *translator) emitExportWrappers() ([]exportFunc, []ast.Decl, error) {
 			},
 			Body: &ast.BlockStmt{List: []ast.Stmt{
 				&ast.ReturnStmt{Results: []ast.Expr{&ast.CallExpr{
-					Fun:  t.helperRef(t.memoryGrowHelper()),
+					Fun:  t.memoryGrowRef(),
 					Args: []ast.Expr{newID("m"), newID("pages")},
 				}}},
 			}},
 		})
+		release := []ast.Stmt{
+			&ast.ExprStmt{X: &ast.CallExpr{Fun: t.helperRef("releaseMemory"), Args: []ast.Expr{newID("m")}}},
+		}
+		if t.linksMemory() {
+			// The others that have the memory are without one too.
+			release = append(release, &ast.ExprStmt{X: &ast.CallExpr{Fun: t.memoryGrowRef(), Args: []ast.Expr{newID("m"), intLit(0)}}})
+		}
 		out = append(out, &ast.FuncDecl{
 			Doc: &ast.CommentGroup{List: []*ast.Comment{
 				{Text: "// ReleaseMemory gives back now the address space the runtime reserved for"},
@@ -4350,9 +4420,7 @@ func (t *translator) emitExportWrappers() ([]exportFunc, []ast.Decl, error) {
 			Recv: recv,
 			Name: newID("ReleaseMemory"),
 			Type: &ast.FuncType{Params: params},
-			Body: &ast.BlockStmt{List: []ast.Stmt{
-				&ast.ExprStmt{X: &ast.CallExpr{Fun: t.helperRef("releaseMemory"), Args: []ast.Expr{newID("m")}}},
-			}},
+			Body: &ast.BlockStmt{List: release},
 		})
 	}
 
@@ -4402,6 +4470,24 @@ func (t *translator) memoryGrowHelper() string {
 		return "memoryGrow64"
 	}
 	return "memoryGrow"
+}
+
+// pagesType is the Go type of a number of the memory's pages.
+func (t *translator) pagesType() string {
+	if t.mod.Memory64() {
+		return "int64"
+	}
+	return "int32"
+}
+
+// memoryMax is the most bytes that the module's memory can have. The declared
+// maximum may be more of them than a uint64 holds.
+func (t *translator) memoryMax() uint64 {
+	limit := t.linearMemoryLimit()
+	if l := t.mod.MemorySpace()[0].Limits; l.HasMax {
+		return min(l.Max, limit>>16) << 16
+	}
+	return limit
 }
 
 // helpersSrc is the embedded helpers.go source.

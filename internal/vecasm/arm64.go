@@ -109,18 +109,26 @@ func (w a64Writer) move(kind ssa.Type, d, s reg) {
 	}
 }
 
-// table: the jump to a register leads to one of the jumps that follow it, each of
-// which is one instruction.
-func (w a64Writer) table(x reg, to []*block, def *block) {
-	n := imm(uint64(len(to)))
-	if len(to) >= 1<<12 {
-		w.op("MOVD", n, scratch.String())
-		n = scratch.String()
+func (w a64Writer) from(n int, x reg, label string) {
+	k := imm(uint64(n))
+	if n >= 1<<12 {
+		w.op("MOVD", k, scratch.String())
+		k = scratch.String()
 	}
-	w.op("CMPW", n, x.String())
-	w.op("BHS", w.label(w.goal(def)))
-	w.word(0x10000060, scratch, 0, 0) // ADR: the address of the third instruction from here
+	w.op("CMPW", k, x.String())
+	w.op("BHS", label)
+}
+
+// list: a list of jumps follows, each of which is one instruction. None of them is
+// ever done: the jump to a register goes where the one for x would, whose lower 26
+// bits say how many instructions away that is.
+func (w a64Writer) list(x, temp reg, to []*block, def *block) {
+	w.from(len(to), x, w.label(w.goal(def)))
+	w.word(0x100000c0, scratch, 0, 0) // ADR: the address of the sixth instruction from here
 	w.op("ADD", x.String()+"<<2", scratch.String(), scratch.String())
+	w.op("MOVWU", "("+scratch.String()+")", temp.String())
+	w.op("SBFIZ", "$2", temp.String(), "$26", temp.String())
+	w.op("ADD", temp.String(), scratch.String(), scratch.String())
 	w.op("JMP", "("+scratch.String()+")")
 	for _, b := range to {
 		w.op("JMP", w.label(w.goal(b)))

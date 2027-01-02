@@ -1,6 +1,7 @@
 package gcasm
 
 import (
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -52,6 +53,82 @@ func TestWriteDecls(t *testing.T) {
 			if strings.Contains(src, s) {
 				t.Errorf("%s: holds %q:\n%s", name, s, src)
 			}
+		}
+	}
+}
+
+// TestWriteAsm: what both architectures define alike is in macros.h, if that
+// makes the files shorter, and what one of them defines is in its own file.
+func TestWriteAsm(t *testing.T) {
+	const head = "//go:build p\n\n"
+	long := strings.Repeat("x", 100)
+	for name, tc := range map[string]struct {
+		amd64, arm64 asmMacros
+		want         map[string]string
+	}{
+		"shared": {
+			asmMacros{"Fn1": "a·" + long, "A": "MOVQ", "Ty0": "·a"},
+			asmMacros{"Fn1": "a·" + long, "A": "MOVD", "Lse": "b"},
+			map[string]string{
+				"p1/macros.h": "#define Fn1 a·" + long + "\n\n",
+				"p1/amd64.s":  head + "#include \"macros.h\"\n#include \"amd64.h\"\n",
+				"p1/amd64.h":  "#define A MOVQ\n#define Ty0 ·a\n\ntext",
+				"p1/arm64.s":  head + "#include \"macros.h\"\n#include \"arm64.h\"\n",
+				"p1/arm64.h":  "#define A MOVD\n#define Lse b\n\ntext",
+			},
+		},
+		"too short": {
+			asmMacros{"Fn1": "a·Fn1"},
+			asmMacros{"Fn1": "a·Fn1"},
+			map[string]string{
+				"p1/amd64.s": head + "#include \"amd64.h\"\n",
+				"p1/amd64.h": "#define Fn1 a·Fn1\n\ntext",
+				"p1/arm64.s": head + "#include \"arm64.h\"\n",
+				"p1/arm64.h": "#define Fn1 a·Fn1\n\ntext",
+			},
+		},
+		"one architecture": {
+			asmMacros{"Fn1": "a·" + long},
+			nil,
+			map[string]string{
+				"p1/amd64.s": head + "#include \"amd64.h\"\n",
+				"p1/amd64.h": "#define Fn1 a·" + long + "\n\ntext",
+			},
+		},
+	} {
+		byArch := map[string]*pkgAsm{"amd64": {head: head, text: "text", macros: tc.amd64}}
+		if tc.arm64 != nil {
+			byArch["arm64"] = &pkgAsm{head: head, text: "text", macros: tc.arm64}
+		}
+		out := map[string][]byte{}
+		writeAsm(out, "p1/", byArch)
+		got := map[string]string{}
+		for file, data := range out {
+			got[file] = string(data)
+		}
+		if !maps.Equal(got, tc.want) {
+			t.Errorf("%s: got %q, want %q", name, got, tc.want)
+		}
+	}
+
+	// A package that is alone has no macros.h; where others have it, their
+	// files are shorter for it.
+	for n := range 100 {
+		macros := asmMacros{"Fn1": strings.Repeat("x", n)}
+		size := func(prefix string) (size int, shared bool) {
+			out := map[string][]byte{}
+			writeAsm(out, prefix, map[string]*pkgAsm{"amd64": {head: head, macros: macros}, "arm64": {head: head, macros: macros}})
+			for _, data := range out {
+				size += len(data)
+			}
+			return size, out[prefix+"macros.h"] != nil
+		}
+		alone, sharedAlone := size("")
+		if sharedAlone {
+			t.Errorf("a symbol of %d bytes: a package that is alone has macros.h", n)
+		}
+		if got, shared := size("p1/"); got > alone || shared != (got < alone) {
+			t.Errorf("a symbol of %d bytes: %d bytes (macros.h: %v), %d without macros.h", n, got, shared, alone)
 		}
 	}
 }

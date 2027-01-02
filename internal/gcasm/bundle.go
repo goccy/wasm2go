@@ -37,8 +37,8 @@ import (
 // OutputImportPath. Output: a file map to MERGE over the translated
 // tree — it leaves the pure files under their constraint
 // (asmhost.GoConstraint), drops the own-backend .s/decls files (returning empty content marks deletion:
-// callers skip writing empties), and adds amd64.s, arm64.s and the decls
-// files (see writeDecls) per package.
+// callers skip writing empties), and adds the assembly files (see writeAsm)
+// and the decls files (see writeDecls) per package.
 type BuildStats struct {
 	Transformed int
 	Fallback    int
@@ -265,9 +265,10 @@ func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importP
 		}
 	}
 
-	// declsByPkg holds, by package and architecture, what the package's
-	// decls files declare; they are written once every architecture is
-	// built (see writeDecls).
+	// asmByPkg and declsByPkg hold, by package and architecture, the
+	// package's assembly and what its decls files declare; the files are
+	// written once every architecture is built (see writeAsm, writeDecls).
+	asmByPkg := map[string]map[string]*pkgAsm{}
 	declsByPkg := map[string]map[string]*pkgDecls{}
 	for i, spec := range archSpecs {
 		ac := caps[spec.name]
@@ -291,16 +292,17 @@ func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importP
 			if len(pfns) == 0 {
 				continue
 			}
-			files, pd, err := buildPkg(mod, importPath, rel, pfns, ac.dm, pkgSigs, fnKinds, isFallbackSig, fnOwnerByArch[spec.name], pure, archStats, spec, modOffs, fused, fusedLoops, outlined[rel], synth, ovr, cfg)
+			asm, pd, err := buildPkg(mod, importPath, rel, pfns, ac.dm, pkgSigs, fnKinds, isFallbackSig, fnOwnerByArch[spec.name], pure, archStats, spec, modOffs, fused, fusedLoops, outlined[rel], synth, ovr, cfg)
 			if err != nil {
 				return nil, nil, fmt.Errorf("gcasm bundle %s/%s: %w", pkgOrRoot(rel), spec.name, err)
 			}
-			for k, v := range files {
-				out[k] = v
+			if asmByPkg[rel] == nil {
+				asmByPkg[rel] = map[string]*pkgAsm{}
 			}
 			if declsByPkg[rel] == nil {
 				declsByPkg[rel] = map[string]*pkgDecls{}
 			}
+			asmByPkg[rel][spec.name] = asm
 			declsByPkg[rel][spec.name] = pd
 			helpers = append(helpers, pd.helpers...)
 		}
@@ -330,6 +332,7 @@ func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importP
 		if rel != "" {
 			prefix = rel + "/"
 		}
+		writeAsm(out, prefix, asmByPkg[rel])
 		writeDecls(out, prefix, byArch)
 	}
 
@@ -713,8 +716,8 @@ func declSig(rel, name string, declParams, declResults []wasm.ValType, synth map
 }
 
 // buildPkg transforms one package's functions for one architecture: it
-// returns the package's <arch>.s and what its decls files declare (see
-// writeDecls).
+// returns the package's assembly and what its decls files declare (see
+// writeAsm and writeDecls).
 func buildPkg(
 	mod *wasm.Module,
 	importPath, rel string,
@@ -734,7 +737,7 @@ func buildPkg(
 	synth map[string]SynthSig,
 	ovr map[string]*AsmOverride,
 	cfg Config,
-) (map[string][]byte, *pkgDecls, error) {
+) (*pkgAsm, *pkgDecls, error) {
 	selfPath := importPath
 	if rel != "" {
 		selfPath = importPath + "/" + rel
@@ -1585,39 +1588,76 @@ func buildPkg(
 		decls = append(decls, declPart{key: "gcasmJT", text: "\n// Jump-table dispatch tables, filled at init by signature scan.\n\n" + jtGo})
 	}
 
-	prefix := ""
-	if rel != "" {
-		prefix = rel + "/"
-	}
 	// The build tag pins GOARCH explicitly: the bundle uses bare
 	// arch filenames (amd64.s/arm64.s), which — having no prefix
 	// before the arch — get NO implicit GOARCH constraint from the
 	// name (Go 1.4+ only auto-tags files with a non-empty prefix).
 	// The tag matches the plain `//go:build <arch>` one on the decls and
-	// keepalive files below. The file's body, with the macros before
-	// the text that uses them, goes into the file it includes (see
-	// asmhost.Stub).
+	// keepalive files below.
 	constraint := asmhost.AsmConstraint(mod, arch.name)
-	// The text is compacted first: that names what its instructions
-	// repeat by macros, which the header then defines with the others.
-	text := compactAsm(asmB.String(), macros)
 	head := "//go:build " + constraint + "\n\n#include \"textflag.h\"\n#include \"funcdata.h\"\n"
 	if len(fieldConsts) > 0 {
 		head += "#include \"go_asm.h\"\n"
 	}
-	asmName := prefix + arch.name + ".s"
-	files := map[string][]byte{asmName: []byte(head)}
-	// A package without a body of its own has the head alone, and no
-	// file to include: a writer may leave an empty file out.
-	if body := macros.defines() + text; body != "" {
-		files[asmName] = []byte(asmhost.Stub(asmName, head))
-		files[asmhost.BodyFile(asmName)] = []byte(body)
-	}
+	// compactAsm adds the macros that name what the instructions repeat.
+	asm := &pkgAsm{head: head, text: compactAsm(asmB.String(), macros), macros: macros}
 	pd := &pkgDecls{constraint: constraint, pkgName: pkgNameOf(rel, pure), parts: decls, helpers: slices.Collect(maps.Keys(helperNums))}
 	if multi && rel != "base" {
 		pd.baseImport = importPath + "/base"
 	}
-	return files, pd, nil
+	return asm, pd, nil
+}
+
+// pkgAsm is the assembly of one package for one architecture: the head of
+// <arch>.s, and the text with the macros it uses, for the file that <arch>.s
+// includes (see asmhost.Stub).
+type pkgAsm struct {
+	head, text string
+	macros     asmMacros
+}
+
+// writeAsm adds to out the assembly files of one package, whose files are
+// named with prefix. The macros that every architecture defines alike go
+// once into macros.h, where that makes the files shorter; the others go
+// before the text that uses them. A package that is alone (no prefix) gets
+// no such file: without the paths of other packages in its symbols, it would
+// save a few bytes.
+func writeAsm(out map[string][]byte, prefix string, byArch map[string]*pkgAsm) {
+	type define struct{ macro, sym string }
+	archs := map[define]int{}
+	for _, asm := range byArch {
+		for macro, sym := range asm.macros {
+			archs[define{macro, sym}]++
+		}
+	}
+	shared := asmMacros{}
+	for d, n := range archs {
+		if n == len(byArch) {
+			shared[d.macro] = d.sym
+		}
+	}
+	const include = "#include \"macros.h\"\n"
+	// Each file may keep the line that is blank after its macros.
+	defines := shared.defines()
+	share := prefix != "" && (len(byArch)-1)*len(defines) > len(byArch)*(len(include)+1)
+	if share {
+		out[prefix+"macros.h"] = []byte(defines)
+	}
+	for arch, asm := range byArch {
+		name, head, macros := prefix+arch+".s", asm.head, asm.macros
+		if share {
+			head += include
+			macros = maps.Clone(macros)
+			maps.DeleteFunc(macros, func(macro, _ string) bool { _, ok := shared[macro]; return ok })
+		}
+		// A package without a body of its own has the head alone, and no
+		// file to include: a writer may leave an empty file out.
+		if body := macros.defines() + asm.text; body != "" {
+			out[asmhost.BodyFile(name)] = []byte(body)
+			head = asmhost.Stub(name, head)
+		}
+		out[name] = []byte(head)
+	}
 }
 
 // declPart is one declaration of a package's decls file. key names what it

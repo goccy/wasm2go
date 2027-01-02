@@ -253,7 +253,7 @@ type machine struct {
 	next  uint64
 	value []uint64 // by value: what it is
 	regs  [numRegs]uint64
-	stack map[int]uint64 // by offset, 8 bytes each
+	stack map[int]uint64 // by offset, 4 bytes each
 }
 
 // fresh returns something that was nowhere before.
@@ -263,26 +263,35 @@ func (m *machine) fresh() uint64 {
 }
 
 func (m *machine) store(v *value, s uint64) error {
-	off := m.got.slots[v.id]
-	size := 8
-	if v.kind == ssa.TypeV128 {
-		size = 16
-	}
-	if off%size != 0 || off+size > m.got.size {
+	off, size := m.got.slots[v.id], kindBytes(v.kind)
+	if align := max(size, 8); off%align != 0 || off+align > m.got.size {
 		return fmt.Errorf("%v has %d bytes at %d of %d", v, size, off, m.got.size)
 	}
-	for i := range size / 8 {
-		m.stack[off+8*i] = s + uint64(i)<<32
+	for i := 0; i < size; i += 4 {
+		m.stack[off+i] = s + uint64(i)<<32
 	}
 	return nil
 }
 
 func (m *machine) load(v *value) (uint64, error) {
 	off := m.got.slots[v.id]
-	if v.kind == ssa.TypeV128 && m.stack[off+8] != m.stack[off]+1<<32 {
-		return 0, fmt.Errorf("the halves of the slot of %v are of two values", v)
+	for i := 4; i < kindBytes(v.kind); i += 4 {
+		if m.stack[off+i] != m.stack[off]+uint64(i)<<32 {
+			return 0, fmt.Errorf("the slot of %v has parts of two values", v)
+		}
 	}
 	return m.stack[off], nil
+}
+
+// kindBytes returns how many bytes of its slot a value of the kind has.
+func kindBytes(kind ssa.Type) int {
+	switch kind {
+	case ssa.TypeI32, ssa.TypeF32:
+		return 4
+	case ssa.TypeV128:
+		return 16
+	}
+	return 8
 }
 
 func (m *machine) inst(s step) error {
@@ -665,9 +674,16 @@ func TestAllocateSlots(t *testing.T) {
 			t.Parallel()
 			f := graph(nil)
 			b := f.blocks[0]
+			// The order of the ids is not that of the code.
+			values := make([]*value, len(c.kinds))
+			for i, kind := range slices.Backward(c.kinds) {
+				values[i] = f.newValue(kind)
+			}
 			var uses []*inst
-			for _, kind := range c.kinds {
-				uses = append(uses, &inst{args: []*value{f.define(b, kind, &inst{})}})
+			for _, v := range values {
+				v.def = &inst{dst: v}
+				b.insts = append(b.insts, v.def)
+				uses = append(uses, &inst{args: []*value{v}})
 				if c.apart {
 					b.insts = append(b.insts, &inst{call: true}, uses[len(uses)-1])
 				}
@@ -682,10 +698,74 @@ func TestAllocateSlots(t *testing.T) {
 			if got.size != c.want {
 				t.Errorf("the slots take %d bytes, not %d:\n%s", got.size, c.want, describe(f, got))
 			}
-			for i, kind := range c.kinds {
-				if kind == ssa.TypeV128 && got.slots[i]%16 != 0 {
-					t.Errorf("a vector is at %d:\n%s", got.slots[i], describe(f, got))
+			for _, v := range values {
+				if v.kind == ssa.TypeV128 && got.slots[v.id]%16 != 0 {
+					t.Errorf("a vector is at %d:\n%s", got.slots[v.id], describe(f, got))
 				}
+			}
+		})
+	}
+}
+
+// TestAllocateSlotsOfPhis counts the loads and copies with which the two ways
+// through a loop bring its variables x and y to their slots. The only register has
+// a value that every block uses.
+func TestAllocateSlotsOfPhis(t *testing.T) {
+	t.Parallel()
+	const x, y, other, fresh = 0, 1, 2, 3
+	for name, c := range map[string]struct {
+		next  [2]int // what x and y get in the second way; they stay what they are in the first
+		want  int
+		slots int
+	}{
+		"as they are":   {[2]int{x, y}, 0, 3},
+		"another value": {[2]int{x, other}, 2, 3},
+		// The second way defines it while it still needs x: it is in the slot of
+		// y, and x gets a copy. The value in the register has to make room, and
+		// is loaded again, as x is for its use.
+		"one value for both": {[2]int{fresh, fresh}, 4, 4},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := graph([]int{1}, []int{2, 3}, []int{4}, []int{4}, []int{5, 6}, []int{1}, nil)
+			blocks := slices.Clone(f.blocks)
+			before, header, both, after := blocks[0], blocks[1], blocks[4], blocks[6]
+			values := make([]*value, 3)
+			for i := range values {
+				values[i] = f.define(before, ssa.TypeI64, &inst{})
+			}
+			held := f.define(before, ssa.TypeI64, &inst{})
+			for i := range c.next {
+				values[i] = f.join(header, ssa.TypeI64, values[i])
+			}
+			last := slices.Clone(values)
+			if slices.Contains(c.next[:], fresh) {
+				values = append(values, f.define(blocks[3], ssa.TypeI64, &inst{}))
+				blocks[3].insts = append(blocks[3].insts, &inst{args: []*value{values[x]}})
+			}
+			for i, next := range c.next {
+				last[i] = f.join(both, ssa.TypeI64, values[i], values[next])
+				values[i].phi.args = append(values[i].phi.args, last[i])
+			}
+			for _, b := range blocks[1:] {
+				b.insts = append(b.insts, &inst{args: []*value{held}})
+			}
+			for _, v := range last {
+				after.insts = append(after.insts, &inst{args: []*value{v}})
+			}
+			got, err := allocate(f, testTarget(1, 1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			n := 0
+			for _, b := range blocks[:6] {
+				n += got.count(b, stepLoad) + got.count(b, stepCopy)
+			}
+			if n != c.want {
+				t.Errorf("%d loads and copies, not %d:\n%s", n, c.want, describe(f, got))
+			}
+			if want := 8 * c.slots; got.size != want {
+				t.Errorf("the slots take %d bytes, not %d:\n%s", got.size, want, describe(f, got))
 			}
 		})
 	}

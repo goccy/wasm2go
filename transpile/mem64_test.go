@@ -39,14 +39,26 @@ func buildMem64Main(t *testing.T, fixture, mainSrc string, opts transpile.Option
 // buildMem64Bin is buildMem64Main with the module itself.
 func buildMem64Bin(t *testing.T, bin []byte, mainSrc string, opts transpile.Options) string {
 	t.Helper()
+	dir := t.TempDir()
+	addTranslated(t, dir, "pkg", bin, opts)
+	for name, src := range map[string]string{"go.mod": "module m64test\n\ngo 1.25.0\n", "main.go": mainSrc} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+// addTranslated adds the module bin to the program in dir as its package pkg.
+func addTranslated(t *testing.T, dir, pkg string, bin []byte, opts transpile.Options) {
+	t.Helper()
 	var buf bytes.Buffer
-	opts.Package, opts.OutputImportPath = "pkg", "m64test/pkg"
+	opts.Package, opts.OutputImportPath = pkg, "m64test/"+pkg
 	res, err := transpile.Transpile(bytes.NewReader(bin), &buf, opts)
 	if err != nil {
 		t.Fatalf("translate: %v", err)
 	}
 	requireAmd64Baseline(t, res.Files)
-	dir := t.TempDir()
 	w := func(rel string, data []byte) {
 		p := filepath.Join(dir, rel)
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
@@ -56,20 +68,17 @@ func buildMem64Bin(t *testing.T, bin []byte, mainSrc string, opts transpile.Opti
 			t.Fatal(err)
 		}
 	}
-	w("go.mod", []byte("module m64test\n\ngo 1.25.0\n"))
 	if buf.Len() > 0 {
-		w("pkg/gen.go", buf.Bytes())
+		w(pkg+"/gen.go", buf.Bytes())
 	}
 	for _, set := range []map[string][]byte{res.Files, res.Sidecars, res.AuxFiles} {
 		for name, data := range set {
 			if len(data) == 0 {
 				continue
 			}
-			w("pkg/"+name, data)
+			w(pkg+"/"+name, data)
 		}
 	}
-	w("main.go", []byte(mainSrc))
-	return dir
 }
 
 func runMem64(t *testing.T, dir string) string {
