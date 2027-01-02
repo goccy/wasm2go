@@ -223,19 +223,6 @@ func TestStepBudgetOffEmitsNothing(t *testing.T) {
 	}
 }
 
-// Fused loops have no Go code to take steps: the option is refused with the
-// budget.
-func TestStepBudgetRefusesLoopsWithoutGoCode(t *testing.T) {
-	m, err := transpile.Parse(bytes.NewReader(testfixture.Wasm(t, "cg_step_budget.wasm")))
-	if err != nil {
-		t.Fatal(err)
-	}
-	opts := transpile.Options{Package: "pkg", OutputImportPath: "m64test/pkg", StepBudget: true, FuseLoops: true}
-	if _, err := transpile.Translate(&bytes.Buffer{}, m, opts); err == nil {
-		t.Errorf("%+v: translated", opts)
-	}
-}
-
 // Threads count their own steps and share the instance's budget: a
 // mutex handed between agents 100000 times gives the same result with
 // the budget, and the steps of every agent are counted.

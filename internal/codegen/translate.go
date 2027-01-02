@@ -188,9 +188,8 @@ type Options struct {
 	// pass through a place every loop of a function goes through, or a
 	// call (see steps.go.txt). The count lives in a local variable of the
 	// running function and is tested where a step is taken; when it is
-	// off, nothing of it is emitted. Not available with FuseLoops, whose
-	// loops are emitted without the Go code that takes the steps; a
-	// function an AsmOverrides body replaces takes none.
+	// off, nothing of it is emitted. A function an AsmOverrides body
+	// replaces takes none.
 	StepBudget bool
 	// KeepDeadFuncs disables whole-function dead-code elimination.
 	// Useful for diffing / debugging.
@@ -213,8 +212,7 @@ type Options struct {
 	// in the traces of a panic, in a profile and in a debugger. The module
 	// must have been read with ParseDWARF. It costs speed: it implies
 	// PureOnly, and no memory accesses and no SIMD instructions of several
-	// statements are merged, so SIMDUnroll, FuseLoops and F16Table have no
-	// effect.
+	// statements are merged, so SIMDUnroll and F16Table have no effect.
 	DWARFLines bool
 
 	// OutlineMinValues enables outlining of large loops into their own
@@ -226,11 +224,6 @@ type Options struct {
 	// SIMDUnroll unrolls eligible SIMD loops by this factor before
 	// scalarization, with exact trip routing. 0 disables.
 	SIMDUnroll int
-	// FuseLoops fuses whole countdown loops around fused SIMD regions
-	// into single asm splices; FuseLoopUnroll adds an in-splice unroll
-	// lane by that factor (0 = no in-splice unroll).
-	FuseLoops      bool
-	FuseLoopUnroll int
 	// F16Table opts in to the f16-table-keyed rewrites, which replace
 	// the reads of a module's f16->f32 lookup table with the conversion
 	// instruction. They give the conversion, not what the table holds
@@ -242,14 +235,6 @@ type Options struct {
 	// writes whole), but it cannot know what the memory holds when the
 	// module runs, so it never assumes it.
 	F16Table bool
-	// FastMath opts asm splice synthesis out of wasm bit-exactness:
-	// SDOT lane grouping without the TBL permutation, fused
-	// multiply-adds, dual accumulators, and the SMMLA tile kernel for
-	// paired q8_0 rows. The output no longer matches the wasm program
-	// bit for bit (like a native build vs the wasm), so integrators
-	// gate it and validate with token-level equivalence instead of
-	// byte-equality probes.
-	FastMath bool
 	// AsmOverrides is the path of an assembly-override manifest: asm
 	// bodies the project that produced the wasm supplies for exported
 	// leaf functions, wrapped by the asm bundle in a fixed ABI and
@@ -262,10 +247,6 @@ type Options struct {
 	// an inlined copy would leave that replacement unreachable. The
 	// transpile package fills it from the manifest.
 	NoInlineExports []string
-	// FuseDebug prints SIMD fusion diagnostics to stderr: failed
-	// window-trial refusals and loop-upgrade rejections, tagged by
-	// the refusing check. Diagnosis only; no effect on output.
-	FuseDebug bool
 	// multiPackageThreshold is set by WithMultiPackageThreshold.
 	multiPackageThreshold *int
 }
@@ -290,9 +271,6 @@ type Result struct {
 	// files do not have them yet: the caller adds them once nothing changes
 	// the files any more.
 	Lines map[string][]SourceLine
-	// FusedLoops maps synthetic fused-LOOP helper names to their loop
-	// descriptors.
-	FusedLoops map[string]*simdfuse.Loop
 	// FusedSimd maps synthetic fused-SIMD helper names to their region
 	// descriptors, for the gcasm backend to synthesize inline bodies
 	// from. Nil when the scalarizer fused nothing. See internal/simdfuse.
@@ -337,7 +315,6 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	if opts.Package == "" {
 		return Result{}, fmt.Errorf("wasm2go: Options.Package is required")
 	}
-	fuseDebugEnabled.Store(opts.FuseDebug)
 	lower.SetNoInlineExports(m, opts.NoInlineExports)
 	// Auto-derive the multi-package decision from the total wasm
 	// function-body byte size. Anything strictly above the threshold
@@ -379,9 +356,6 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 		// The WASI implementation works on the memory of the guest. One
 		// without a memory gets an empty one, which no address is in.
 		m.Memories = []wasm.MemoryType{{Limits: wasm.Limits{HasMax: true}}}
-	}
-	if opts.StepBudget && opts.FuseLoops {
-		return Result{}, fmt.Errorf("wasm2go: StepBudget cannot be combined with FuseLoops: its loops are emitted without the code that takes the steps")
 	}
 	if err := t.setUpLines(); err != nil {
 		return Result{}, err
@@ -724,7 +698,6 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 		return Result{}, err
 	}
 	res.FusedSimd = t.FusedTrees()
-	res.FusedLoops = t.FusedLoops()
 	res.Outlined = t.outlinedByChunk
 	res.OutlinedSigs = t.outlinedSigs
 	res.GoBodies = t.goBodies
@@ -1075,7 +1048,6 @@ type translator struct {
 	// fusedShapes interns the fused SIMD regions the scalarizer
 	// creates; see simd_fuse.go and internal/simdfuse.
 	fusedShapes *fusedShapeState
-	fusedLoops  *fusedLoopState
 	// segPlacements caches passiveSegmentPlacements' result (nil until
 	// first use; empty map = scanned, nothing found).
 	segPlacements map[int]int64
@@ -1758,11 +1730,9 @@ const wasmMemHardCapBytes = (1 << 32) - (1 << 17)
 
 // simdBoundsMemOK reports whether the module's memory can never exceed
 // wasmMemHardCapBytes, which the coalesced SIMD bounds check requires
-// for exactness, and a fused loop to take an address that goes a
-// little past 2^32 for one past the end of memory. Growth is capped by
-// memoryGrow and the memFromArg constructor rejects oversized images,
-// so only a declared MINIMUM past the cap (65535/65536 pages)
-// disqualifies a module.
+// for exactness. Growth is capped by memoryGrow and the memFromArg
+// constructor rejects oversized images, so only a declared MINIMUM
+// past the cap (65535/65536 pages) disqualifies a module.
 func (t *translator) simdBoundsMemOK() bool {
 	if t.mod.Memory64() {
 		// Linear memory is capped at 2^48 (mem64HardCap, enforced by

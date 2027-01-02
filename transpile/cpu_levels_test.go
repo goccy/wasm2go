@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -175,12 +174,10 @@ func requireSameAsPureInOnePackage(t *testing.T, bin []byte, opts transpile.Opti
 	return asm
 }
 
-// pureOutput returns the output of the program with the pure Go bodies, whose
-// loops are the module's own: the bodies of fused loops share the rewrite with
-// the assembly.
+// pureOutput returns the output of the program with the pure Go bodies.
 func pureOutput(t *testing.T, bin []byte, opts transpile.Options, mainSrc string) string {
 	t.Helper()
-	opts.PureOnly, opts.FuseLoops = true, false
+	opts.PureOnly = true
 	dir, _ := writeProgram(t, bin, opts, false, mainSrc)
 	return goRunAtCPULevels(t, dir)["host"]
 }
@@ -195,10 +192,3 @@ func requireOutput(t *testing.T, dir, want string) {
 		}
 	}
 }
-
-// fusedLoops counts the loops that the assembly fuses.
-func fusedLoops(asm map[string]string) int {
-	return len(fusedLoopLabel.FindAllString(asm[runtime.GOARCH+".s"], -1))
-}
-
-var fusedLoopLabel = regexp.MustCompile(`gcasmfxlm?[0-9]+:`)

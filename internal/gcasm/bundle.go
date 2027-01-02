@@ -72,7 +72,7 @@ type SynthSig struct {
 	Packed bool
 }
 
-func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importPath string, fused map[string]*simdfuse.Tree, fusedLoops map[string]*simdfuse.Loop, outlined map[string][]string, synth map[string]SynthSig, cfg Config) (map[string][]byte, *BuildStats, error) {
+func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importPath string, fused map[string]*simdfuse.Tree, outlined map[string][]string, synth map[string]SynthSig, cfg Config) (map[string][]byte, *BuildStats, error) {
 	all := map[string][]byte{}
 	if len(mainSrc) > 0 {
 		all["gen.go"] = mainSrc
@@ -282,15 +282,12 @@ func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importP
 		// capture — a module with no SIMD) keeps memory ops on the
 		// marshalled path.
 		modOffs := FindModuleOffsets(ac.fns, spec.name)
-		if modOffs != nil {
-			modOffs.Cfg = cfg
-		}
 		for _, rel := range pkgList {
 			pfns := ac.byPkg[rel]
 			if len(pfns) == 0 {
 				continue
 			}
-			files, pd, err := buildPkg(mod, importPath, rel, pfns, ac.dm, pkgSigs, fnKinds, isFallbackSig, fnOwnerByArch[spec.name], pure, archStats, spec, modOffs, fused, fusedLoops, outlined[rel], synth, ovr, cfg)
+			files, pd, err := buildPkg(mod, importPath, rel, pfns, ac.dm, pkgSigs, fnKinds, isFallbackSig, fnOwnerByArch[spec.name], pure, archStats, spec, modOffs, fused, outlined[rel], synth, ovr, cfg)
 			if err != nil {
 				return nil, nil, fmt.Errorf("gcasm bundle %s/%s: %w", pkgOrRoot(rel), spec.name, err)
 			}
@@ -709,7 +706,6 @@ func buildPkg(
 	arch archSpec,
 	modOffs *ModuleOffsets,
 	fused map[string]*simdfuse.Tree,
-	fusedLoops map[string]*simdfuse.Loop,
 	outlinedNames []string,
 	synth map[string]SynthSig,
 	ovr map[string]*AsmOverride,
@@ -1054,7 +1050,6 @@ func buildPkg(
 				SpliceStats:  &st,
 				ModOffsets:   modOffs,
 				FusedSimd:    fused,
-				FusedLoops:   fusedLoops,
 				PortableSIMD: portable,
 			}
 			if calls {

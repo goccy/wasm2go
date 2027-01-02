@@ -1,4 +1,4 @@
-;; cg_loop_varying.wat — vector loops that use, besides the pointer they
+;; cg_vector_loop_varying.wat — vector loops that use, besides the pointer they
 ;; advance, a value computed from what the loop changes: the value of each
 ;; iteration, not of the first one.
 (module
@@ -61,7 +61,7 @@
       (local.set $i (i32.add (local.get $i) (i32.const 16)))
       (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
     (i32x4.extract_lane 0 (local.get $acc)))
-  ;; plain — every address advances by a constant, so the loop is fused.
+  ;; plain — every address advances by a constant.
   (func (export "plain") (param $p i32) (param $q i32) (param $n i32) (result i32)
     (local $acc v128)
     (loop $l

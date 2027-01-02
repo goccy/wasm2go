@@ -75,8 +75,6 @@ type TransformOptions struct {
 	// simdsplice_fuse files). A fused call with no entry here is a
 	// build error, like any pair-table miss.
 	FusedSimd map[string]*simdfuse.Tree
-	// FusedLoops resolves synthetic fused-LOOP helper names.
-	FusedLoops map[string]*simdfuse.Loop
 	// PortableSIMD restricts splice synthesis to the architecture's
 	// baseline instruction set (no FEAT_DotProd on arm64). Build uses
 	// it to emit the portable twin of a feature-gated body; the
@@ -927,22 +925,13 @@ func Transform(fn *Fn, opts TransformOptions) (string, error) {
 			if pop, addr64, isPair := a64SplicePairOp(m[1]); isPair {
 				var spliced, wantsTrap bool
 				var perr error
-				if lp, isLoop := opts.FusedLoops["simd_p_"+pop]; isLoop && !addr64 {
+				if tree, isFused := opts.FusedSimd["simd_p_"+pop]; isFused && !addr64 {
 					var fbuf strings.Builder
-					spliced, wantsTrap, perr = x64SpliceLoop(&fbuf, lp, pool, opts.ModOffsets, fmt.Sprintf("%d", in.Off), opts.PortableSIMD, maxOut)
+					spliced, wantsTrap, perr = x64SpliceFused(&fbuf, tree, pool, opts.ModOffsets, opts.PortableSIMD, maxOut)
 					if errors.Is(perr, errFusedCapacity) {
 						// Over-budget window: a body that splices has no
 						// calls of pair-form helpers, so the whole
 						// function keeps its pure Go body instead.
-						spliced, perr = false, errSimdPairUnspliced
-					}
-					if spliced {
-						b.WriteString(fbuf.String())
-					}
-				} else if tree, isFused := opts.FusedSimd["simd_p_"+pop]; isFused && !addr64 {
-					var fbuf strings.Builder
-					spliced, wantsTrap, perr = x64SpliceFused(&fbuf, tree, pool, opts.ModOffsets, opts.PortableSIMD, maxOut)
-					if errors.Is(perr, errFusedCapacity) {
 						spliced, perr = false, errSimdPairUnspliced
 					}
 					if spliced {

@@ -24,8 +24,8 @@ import (
 // eligible dot nodes become synthetic ops (a64OpDot8Low/High) reading
 // the byte sources directly, and the extend nodes they absorbed are
 // replaced by no-op placeholders so node indices stay stable for
-// roots and loop-carried bookkeeping. The Go fallback body and the
-// amd64 splicer keep the original shape.
+// roots. The Go fallback body and the amd64 splicer keep the original
+// shape.
 const (
 	a64OpDot8Low  = "i32x4_dot8_low_s"
 	a64OpDot8High = "i32x4_dot8_high_s"
@@ -53,18 +53,14 @@ const (
 	// Raw (unpermuted) SDOT: natural per-4-byte-group lanes. Selected
 	// ONLY by the cross-chain rewrite, whose matched even/odd lane
 	// combine proves the consumer wants exactly SDOT's grouping — so
-	// no TBL and bit-exact regardless of fast-math.
+	// no TBL.
 	a64OpSdotRaw    = "i32x4_sdot16_raw"     // movi #0 + sdot
 	a64OpSdotRawAcc = "i32x4_sdot16_raw_acc" // sdot (accumulating)
 	// FMUL by element: multiplies a vector by lane 0 of a scalar
 	// source register, absorbing a single-use f32x4_splat. IEEE
 	// multiply per lane, identical to dup + vector fmul.
 	a64OpMulLane = "f32x4_mul_lane0"
-	// FMLA by element (fast-math only): acc += vec * scalar.s[0] with
-	// a single rounding — what the native kernels use. Fuses a
-	// single-use a64OpMulLane into its consuming f32x4_add.
-	a64OpFmlaLane = "f32x4_fmla_lane0"
-	a64OpElided   = "fused_elided"
+	a64OpElided  = "fused_elided"
 )
 
 // a64Dot8Src reports whether an extend input can feed the synthetic
@@ -77,7 +73,7 @@ func a64Dot8Src(a simdfuse.Arg) bool {
 // collapsed into synthetic 8-bit dot ops, or the tree itself when
 // nothing matches (or the rewrite is disabled). portable suppresses
 // the SDOT upgrade (baseline-ISA twin bodies).
-func a64Dot8Rewrite(tree *simdfuse.Tree, portable, fastMath bool) *simdfuse.Tree {
+func a64Dot8Rewrite(tree *simdfuse.Tree, portable bool) *simdfuse.Tree {
 	uses := make([]int, len(tree.Nodes))
 	for _, n := range tree.Nodes {
 		for _, a := range n.Args {
@@ -137,63 +133,9 @@ func a64Dot8Rewrite(tree *simdfuse.Tree, portable, fastMath bool) *simdfuse.Tree
 			a64CrossSdotRewrite(nodes, isRoot, tree.ConstPairs)
 		}
 	}
-	if rewrote && fastMath {
-		// Scope the fast-math accumulate to the dot kernels (trees the
-		// 8-bit dot rewrite touched): the measured win lives there, and
-		// blanket application churned other trees' pools for a loss.
-		a64FmlaRewrite(nodes, uses, isRoot)
-	}
 	rt := *tree
 	rt.Nodes = nodes
 	return &rt
-}
-
-// a64FmlaRewrite (fast-math only) fuses a single-use mul-by-lane into
-// its consuming f32x4_add: add(acc, mul_lane0(x, s)) becomes
-// fmla_lane0(acc, x, s) — one rounding instead of two, exactly the
-// native kernels' accumulate.
-func a64FmlaRewrite(nodes []simdfuse.Node, uses []int, isRoot []bool) bool {
-	rewrote := false
-	for i := range nodes {
-		n := &nodes[i]
-		if n.Op != "f32x4_add" || len(n.Args) != 2 {
-			continue
-		}
-		for k := 0; k < 2; k++ {
-			ma := n.Args[k]
-			if ma.Kind != simdfuse.ArgNode {
-				continue
-			}
-			m := &nodes[ma.Index]
-			if m.Op != a64OpMulLane || len(m.Args) != 2 ||
-				uses[ma.Index] != 1 || isRoot[ma.Index] {
-				continue
-			}
-			acc := n.Args[1-k]
-			if acc.Kind != simdfuse.ArgNode && acc.Kind != simdfuse.ArgPairIn {
-				continue
-			}
-			n.Op = a64OpFmlaLane
-			n.Args = []simdfuse.Arg{acc, m.Args[0], m.Args[1]}
-			nodes[ma.Index] = simdfuse.Node{Op: a64OpElided}
-			rewrote = true
-			break
-		}
-	}
-	return rewrote
-}
-
-// a64TreeHasSdot reports whether splicing tree will emit SDOT ops
-// (used by loop callers to hoist the TBL index constant). The dot
-// rewrite is deterministic and idempotent, so probing a rewritten
-// copy always agrees with the splice-time rewrite.
-func a64TreeHasSdot(tree *simdfuse.Tree, portable, fastMath bool) bool {
-	for _, n := range a64Dot8Rewrite(tree, portable, fastMath).Nodes {
-		if n.Op == a64OpSdot16 || n.Op == a64OpSdotAcc {
-			return true
-		}
-	}
-	return false
 }
 
 // a64SdotRewrite upgrades the flattened sadalp chains to SDOT: each
@@ -343,7 +285,7 @@ func crossSelKind(nodes []simdfuse.Node, constPairs map[int][2]uint64, i int) (x
 // over the chains' common leaf sequence. Every step is exact integer
 // arithmetic, so replacing the two chains, both shuffles and the add
 // with sdot accumulations over the raw 16-byte sources is
-// bit-identical — no TBL permutation, independent of fast-math.
+// bit-identical — no TBL permutation.
 //
 // Interleaved-layout kernels (ggml's q8_0x4 repack gemv/gemm) hit
 // this shape structurally: the 4-column interleave forces columns 0/1
@@ -645,17 +587,4 @@ func sortInts(s []int) {
 			s[j], s[j-1] = s[j-1], s[j]
 		}
 	}
-}
-
-// a64TreeFmlaCount reports how many fused multiply-adds splicing tree
-// will emit (fast math only; zero otherwise). Deterministic like
-// a64TreeHasSdot.
-func a64TreeFmlaCount(tree *simdfuse.Tree, portable, fastMath bool) int {
-	n := 0
-	for _, nd := range a64Dot8Rewrite(tree, portable, fastMath).Nodes {
-		if nd.Op == a64OpFmlaLane {
-			n++
-		}
-	}
-	return n
 }

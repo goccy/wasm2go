@@ -44,10 +44,7 @@ runtime) is derived from the input.
 | `-dwarf-lines` | Place the generated code on the lines of the source the wasm was compiled from, so that panics, profiles and debuggers show those. The module must have DWARF line numbers. Implies `-pure`, and SIMD and memory64 code is slower than with that alone. See [Source lines](#source-lines). |
 | `-outline` | Outline loops of at least this many SSA values into their own functions (0 disables). |
 | `-simd-unroll` | Unroll eligible SIMD loops by this factor (2..8; 0 disables). |
-| `-fuse-loops` | Fuse countdown loops around fused SIMD regions into single assembly splices. On amd64, such a loop of a memory64 module that would leave memory traps before its first iteration, so the stores of its earlier iterations are not done. |
-| `-fuse-loop-unroll` | In-splice unroll factor for fused loops (2..8; 0 disables). |
 | `-f16-table` | Replace the reads of the module's f16->f32 lookup table (found from the module) with the conversion instruction. Only for a module whose table holds the IEEE conversion whenever it is read: the translator cannot know what memory holds at run time. |
-| `-fast-math` | Allow assembly splices that trade wasm bit-exactness for native-style rounding. |
 | `-asm-overrides` | Path of an [assembly-override](asm-overrides.md) manifest. |
 
 ## Imports
@@ -152,7 +149,6 @@ in an imported table cannot fork.
 | Flag | Description |
 |---|---|
 | `-promotion-report` | Write the memory-promotion report (JSON) to this path, and a summary to stderr. |
-| `-fuse-debug` | Print SIMD fusion diagnostics to stderr. |
 
 ## Source lines
 
@@ -184,7 +180,7 @@ The directives make the generated source larger. The code compiled from it is
 that of `-pure`, except that the translator does not merge memory accesses, nor
 test several at once, nor merge the SIMD instructions of several statements,
 since a statement has one line only. So SIMD code and memory64 loops are
-slower, and `-simd-unroll`, `-fuse-loops` and `-f16-table` have no effect.
+slower, and `-simd-unroll` and `-f16-table` have no effect.
 
 The Go compiler may still make one access of several to neighbouring
 addresses, leave out a store that a later one hides or a load whose value is

@@ -296,21 +296,12 @@ func TransformARM64(fn *Fn, opts TransformOptions) (string, error) {
 			if pop, addr64, isPair := a64SplicePairOp(m[1]); isPair {
 				var spliced, wantsTrap bool
 				var perr error
-				if lp, isLoop := opts.FusedLoops["simd_p_"+pop]; isLoop && !addr64 {
-					var fbuf strings.Builder
-					spliced, wantsTrap, perr = a64SpliceLoop(&fbuf, lp, pool, opts.ModOffsets, fmt.Sprintf("%d", in.Off), opts.PortableSIMD)
-					if errors.Is(perr, errFusedCapacity) {
-						// Over-budget signature: keep the helper CALL —
-						// the captured helper body is always correct.
-						spliced, perr = false, nil
-					}
-					if spliced {
-						b.WriteString(fbuf.String())
-					}
-				} else if tree, isFused := opts.FusedSimd["simd_p_"+pop]; isFused && !addr64 {
+				if tree, isFused := opts.FusedSimd["simd_p_"+pop]; isFused && !addr64 {
 					var fbuf strings.Builder
 					spliced, wantsTrap, perr = a64SpliceFused(&fbuf, tree, pool, opts.ModOffsets, opts.PortableSIMD)
 					if errors.Is(perr, errFusedCapacity) {
+						// Over-budget signature: keep the helper CALL —
+						// the captured helper body is always correct.
 						spliced, perr = false, nil
 					}
 					if spliced {
