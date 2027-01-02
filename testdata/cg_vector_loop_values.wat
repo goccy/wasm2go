@@ -1,7 +1,5 @@
 ;; cg_vector_loop_values.wat — vector loops with values that are read after the loop,
-;; that a loop which does not run leaves alone, or that change in the loop. The
-;; loops of cg_loop_values.wat, whose bodies can be copied, run at least once,
-;; store nothing and lie in no other loop; most of these do.
+;; that a loop which does not run leaves alone, or that change in the loop.
 (module
   (type $loop (func (param i32 i32 i32 i32 i32) (result i64)))
   (memory (export "memory") 1 1)

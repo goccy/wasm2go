@@ -403,10 +403,10 @@ func asmOverrideText(arch, sym, trapSym string, offs *ModuleOffsets, body AsmOve
 // function with a body per CPU level: one predicted branch per level, most
 // specific first, then the baseline target. levels pairs each mirror var
 // with the body symbol it selects. It touches no argument and keeps the
-// caller's frame, so a body sees the original call.
-func dispatchStub(arch, sym string, levels [][2]string, baseSym, argBytes string) string {
+// caller's frame, so a body sees the original call. entry is what it does first.
+func dispatchStub(arch, sym, entry string, levels [][2]string, baseSym, argBytes string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "TEXT ·%s(SB), NOSPLIT, $0-%s\n", sym, argBytes)
+	fmt.Fprintf(&b, "TEXT ·%s(SB), NOSPLIT, $0-%s\n%s", sym, argBytes, entry)
 	for _, l := range levels {
 		mirror, target := l[0], l[1]
 		if arch == "amd64" {

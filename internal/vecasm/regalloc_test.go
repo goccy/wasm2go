@@ -98,6 +98,7 @@ func randomFunction(r *rand.Rand, t *target) *function {
 	}
 
 	var constants []*value
+	var taken regSet // by what is in a register at the start
 	for range r.IntN(4) {
 		v := f.newValue(kinds[r.IntN(len(kinds))])
 		v.remake = remade
@@ -105,6 +106,11 @@ func randomFunction(r *rand.Rand, t *target) *function {
 			v.origin = constants[r.IntN(len(constants))]
 		}
 		constants = append(constants, v)
+		if free := v.class() & t.regs &^ taken; r.IntN(2) == 0 {
+			r := free.first()
+			f.entry = append(f.entry, place{r, v})
+			taken |= 1 << r
+		}
 	}
 	defined := map[*block][]*value{} // by block: also those of its dominators
 	some := func(b *block, class regSet) *value {
@@ -390,6 +396,12 @@ func (m *machine) walk(r *rand.Rand, n int) error {
 		if m.value[i] = 0; v.remake != nil {
 			m.value[i] = m.fresh()
 		}
+	}
+	for _, pl := range m.got.entry {
+		if !slices.Contains(m.f.entry, pl) {
+			return fmt.Errorf("%v is not in register %d at the start", pl.v, pl.r)
+		}
+		m.regs[pl.r] = m.value[pl.v.id]
 	}
 	for b := m.f.blocks[0]; n > 0; n-- {
 		for i, s := range m.got.steps[b.id] {
@@ -1123,6 +1135,33 @@ func TestAllocateRefuses(t *testing.T) {
 		},
 		"predecessor of the entry": {
 			func() *function { return graph([]int{0}) }, "the entry has predecessors",
+		},
+		"result in a register at the start": {
+			func() *function {
+				f := graph(nil)
+				f.entry = []place{{0, f.define(f.blocks[0], i32, &inst{})}}
+				return f
+			}, "cannot be in register 0 at the start",
+		},
+		"vector in an integer register at the start": {
+			func() *function {
+				f := graph(nil)
+				v := f.newValue(v128)
+				v.remake = remade
+				f.entry = []place{{0, v}}
+				return f
+			}, "cannot be in register 0 at the start",
+		},
+		"two values in one register at the start": {
+			func() *function {
+				f := graph(nil)
+				for range 2 {
+					v := f.newValue(i32)
+					v.remake = remade
+					f.entry = append(f.entry, place{1, v})
+				}
+				return f
+			}, "cannot be in register 1 at the start",
 		},
 		"edge without a place for moves": {
 			func() *function { return graph([]int{1, 2}, []int{2}, nil) }, "has several successors",

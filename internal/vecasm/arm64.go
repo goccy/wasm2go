@@ -23,6 +23,7 @@ const (
 var arm64 = architecture{
 	target:  target{regs: (1<<27-1)&^(1<<18) | (1<<30-1)<<vec0, via: vec0 + 30, parked: vecScratch},
 	scratch: scratch, stackPointer: "RSP",
+	instance: 26, arguments: 1<<16 - 1 | (1<<16-1)<<vec0,
 	outArgs:      8, // after the return address
 	lowering:     func(s *selector) lowering { return a64{s} },
 	instructions: func(w *writer) instructions { return a64Writer{w} },
@@ -108,6 +109,8 @@ func (w a64Writer) move(kind ssa.Type, d, s reg) {
 		w.op("MOVD", s.String(), d.String())
 	}
 }
+
+func (w a64Writer) ifZero(r reg, label string) { w.op("CBZ", r.String(), label) }
 
 func (w a64Writer) from(n int, x reg, label string) {
 	k := imm(uint64(n))

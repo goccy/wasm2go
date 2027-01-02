@@ -32,6 +32,7 @@ func (t *translator) findImports() error {
 	if err := t.findImportedGlobals(globals); err != nil {
 		return err
 	}
+	t.shareTags()
 	return t.shareTables(tables)
 }
 

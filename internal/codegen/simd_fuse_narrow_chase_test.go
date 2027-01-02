@@ -166,7 +166,7 @@ func TestChaseConstTableRead(t *testing.T) {
 		{true, "uint64(v)+uint64(_consts[3])", "int64"},
 		{false, "uint32(v)+_consts[3]", "int32"},
 	} {
-		fb := &fusedTreeBuilder{sc: &simdScalarizer{em: &ssaEmitter{mem64: c.mem64}}, addr64: c.mem64}
+		fb := &fusedTreeBuilder{sc: &simdScalarizer{em: &ssaEmitter{mem64: c.mem64}}}
 		if _, ok := fb.chaseAddr(parseExprT(t, c.addr)); !ok {
 			t.Fatalf("%s: not chased", c.addr)
 		}

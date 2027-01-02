@@ -18,7 +18,7 @@ TOOL     := GOTOOLCHAIN=go$(TOOLS_GO)+auto go tool -n -modfile=tools/go.mod
 # coverage of the live codegen.
 COVERAGE_THRESHOLD ?= 83
 
-.PHONY: build test test-race test-cover test-spec benchmark lint vet release release/check install/wat2wasm clean
+.PHONY: build test test-race test-cover test-spec test-spec-big-endian benchmark lint vet release release/check install/wat2wasm clean
 
 # build compiles the wasm2go CLI into ./bin.
 build: | $(BIN)
@@ -68,6 +68,14 @@ test-cover:
 # download into bin/spec-suite if it is not there.
 test-spec:
 	WASM2GO_SPEC_SUITE=$(BIN)/spec-suite go test -count=1 ./internal/spectest
+
+# test-spec-big-endian runs the commands of the suite on a big-endian CPU: the
+# tests translate here and build their programs for s390x, which the kernel
+# starts in an emulator (the package qemu-user-binfmt of Debian and Ubuntu).
+# Without one they fail.
+test-spec-big-endian:
+	WASM2GO_SPEC_SUITE=$(BIN)/spec-suite go test -count=1 -exec 'env GOOS=linux GOARCH=s390x' \
+		-run '^(TestCommands|TestMemoryIsLittleEndian)$$' ./internal/spectest ./transpile
 
 # benchmark compares the speed of a translated module that computes with and
 # without vectors with that of wazero and wasmtime. Each engine has processes of

@@ -24,18 +24,19 @@ import (
 // underscore (*_I(_p.Add(a, _u(b)+4))), which shortenNames gives no local.
 
 // bodyTypes are the types with a short name, one for the type and one for the
-// pointer to it.
-var bodyTypes = []struct{ typ, short, pointer string }{
-	{"int32", "i", "I"},
-	{"uint32", "u", "U"},
-	{"int64", "j", "J"},
-	{"uint64", "v", "V"},
-	{"uint8", "b", "B"},
-	{"int8", "s", "S"},
-	{"uint16", "h", "H"},
-	{"int16", "t", "T"},
-	{"float32", "f", "F"},
-	{"float64", "d", "D"},
+// pointer to it. Those with several bytes that the memory is read or written as
+// have a name for that, too (see emit_byteorder.go).
+var bodyTypes = []struct{ typ, short, pointer, load, value string }{
+	{"int32", "i", "I", "L", "M"},
+	{"uint32", "u", "U", "K", "X"},
+	{"int64", "j", "J", "N", "Y"},
+	{"uint64", "v", "V", "", ""},
+	{"uint8", "b", "B", "", ""},
+	{"int8", "s", "S", "", ""},
+	{"uint16", "h", "H", "G", "W"},
+	{"int16", "t", "T", "E", ""},
+	{"float32", "f", "F", "P", "Q"},
+	{"float64", "d", "D", "R", "Z"},
 }
 
 const (
@@ -56,6 +57,7 @@ func (t *translator) nameLocals(fd *ast.FuncDecl) {
 		shortenNames(fd)
 		return
 	}
+	littleEndianAccesses(fd.Body, "")
 	short := map[string]string{"unsafe": bodyUnsafe, "_consts": bodyConsts}
 	pointer := map[string]string{}
 	for _, t := range bodyTypes {
@@ -77,6 +79,7 @@ func nameInBodies(decls []ast.Decl) []ast.Decl {
 	for _, d := range decls {
 		if fd, ok := d.(*ast.FuncDecl); ok && fd.Body != nil {
 			bodies = append(bodies, fd.Body)
+			littleEndianAccesses(fd.Body, "_")
 			inspectPointerConversions(fd.Body, func(_ *ast.CallExpr, typ string) { pointerUses[typ]++ })
 			inspectVarIdents(fd.Body, func(id *ast.Ident) { uses[id.Name]++ })
 		}
@@ -117,16 +120,24 @@ func nameInBodies(decls []ast.Decl) []ast.Decl {
 func inspectPointerConversions(body *ast.BlockStmt, f func(conversion *ast.CallExpr, typ string)) {
 	ast.Inspect(body, func(n ast.Node) bool {
 		if call, ok := n.(*ast.CallExpr); ok {
-			if paren, ok := call.Fun.(*ast.ParenExpr); ok {
-				if star, ok := paren.X.(*ast.StarExpr); ok {
-					if id, ok := star.X.(*ast.Ident); ok {
-						f(call, id.Name)
-					}
-				}
+			if typ := pointedType(call); typ != "" {
+				f(call, typ)
 			}
 		}
 		return true
 	})
+}
+
+// pointedType returns typ if call is a conversion (*typ)(x), else "".
+func pointedType(call *ast.CallExpr) string {
+	if paren, ok := call.Fun.(*ast.ParenExpr); ok {
+		if star, ok := paren.X.(*ast.StarExpr); ok {
+			if id, ok := star.X.(*ast.Ident); ok {
+				return id.Name
+			}
+		}
+	}
+	return ""
 }
 
 // useBodyNames puts names into body: short has them by the name they stand

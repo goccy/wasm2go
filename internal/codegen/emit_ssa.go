@@ -27,10 +27,6 @@ type ssaEmitter struct {
 	// are, which only holds in the assembly that is made from the SSA form
 	// (testAccesses). In Go bodies their helpers test them.
 	vectorTests bool
-	// packedPrologue, when set, holds the packed-boundary unpack
-	// statements of an outlined function; emitFuncBody prepends them
-	// BEFORE scalarization and clears the field.
-	packedPrologue []ast.Stmt
 	// memBaseHoisted is set (per function) when the function contains
 	// wasm memory loads/stores: memBasePtrExpr then resolves to the
 	// hoisted `mBase` local instead of the `m.M` field, and the
@@ -254,15 +250,10 @@ func (em *ssaEmitter) emitFuncBody(f *ssa.Func) (*ast.BlockStmt, error) {
 	// see simd_scalarize.go. Function parameters of v128 type (fallback
 	// functions only) stay arrays and are bridged at each use.
 	paramsV128 := map[string]bool{}
-	if em.packedPrologue == nil {
-		for i, p := range f.Sig.Params {
-			if p == ssa.TypeV128 {
-				paramsV128[fmt.Sprintf("l%d", i)] = true
-			}
+	for i, p := range f.Sig.Params {
+		if p == ssa.TypeV128 {
+			paramsV128[fmt.Sprintf("l%d", i)] = true
 		}
-	} else {
-		body.List = append(append([]ast.Stmt{}, em.packedPrologue...), body.List...)
-		em.packedPrologue = nil
 	}
 	em.scalarizeSimd(body, paramsV128)
 	shareVars(body)
@@ -1109,12 +1100,13 @@ func (em *ssaEmitter) emitOp(v *ssa.Value, emit func(*ssa.Value) (ast.Expr, erro
 		return em.emitCallIndirect(v, emit)
 	case ssa.OpHelperCall:
 		return em.emitHelperCall(v, emit)
-	case ssa.OpAtomicCall:
+	case ssa.OpAtomicCall, ssa.OpTagCall:
 		// Module-aware helper: helper(m, args...). The helpers live with
-		// memoryCopy et al and go through useHelper/helperRef.
+		// memoryCopy et al and go through useHelper/helperRef, but those of
+		// OpTagCall are in linkedtags.go.txt.
 		name, ok := v.Aux.(string)
 		if !ok || name == "" {
-			return nil, fmt.Errorf("ssa emit: OpAtomicCall without name aux")
+			return nil, fmt.Errorf("ssa emit: %s without name aux", v.Op)
 		}
 		// Full-width loads/stores and every read-modify-write skip the
 		// helper chain and are emitted in line; see emit_memops.go.
@@ -1123,7 +1115,9 @@ func (em *ssaEmitter) emitOp(v *ssa.Value, emit func(*ssa.Value) (ast.Expr, erro
 		} else if done {
 			return expr, nil
 		}
-		em.useHelper(name)
+		if v.Op == ssa.OpAtomicCall {
+			em.useHelper(name)
+		}
 		args := []ast.Expr{newID("m")}
 		for _, a := range v.Args {
 			e, err := emit(a)
@@ -1344,10 +1338,7 @@ func (em *ssaEmitter) emitSideEffectStmt(v *ssa.Value, emit func(*ssa.Value) (as
 		}
 		return &ast.BlockStmt{List: em.recordTailCall(uint32(v.AuxInt), v.Args, args)}, nil
 	case ssa.OpUnreachable:
-		// Same out-of-line trap shape as BlockUnreachable above.
-		return &ast.ExprStmt{X: &ast.CallExpr{
-			Fun: em.helperRef("wasm_trap_unreachable"),
-		}}, nil
+		return em.unreachable(), nil
 	case ssa.OpMemGrow:
 		// memory.grow value typically discarded; still emit as expr stmt.
 		expr, err := em.emitOp(v, emit)
@@ -1516,14 +1507,6 @@ func (em *ssaEmitter) fieldRef(field string) ast.Expr {
 // emitCallDirect produces a call expression `Fn<N>(m, args...)` for a
 // direct call to a defined wasm function.
 func (em *ssaEmitter) emitCallDirect(v *ssa.Value, emit func(*ssa.Value) (ast.Expr, error)) (ast.Expr, error) {
-	// A synthetic callee (an outlined loop) with a packed boundary
-	// reads its arguments from the per-module scratch slots that
-	// valuePrelude filled right before this statement; the call itself
-	// carries only the module pointer.
-	synthName, _ := v.Aux.(string)
-	if synthName != "" && em.t != nil && em.t.outlinedSigs[synthName].Packed {
-		return &ast.CallExpr{Fun: newID(synthName), Args: []ast.Expr{newID("m")}}, nil
-	}
 	args := []ast.Expr{newID("m")}
 	for _, a := range v.Args {
 		ae, err := emit(a)
@@ -1534,11 +1517,7 @@ func (em *ssaEmitter) emitCallDirect(v *ssa.Value, emit func(*ssa.Value) (ast.Ex
 		args = append(args, em.untypedInt(a, ae))
 	}
 	var fun ast.Expr
-	if synthName != "" {
-		// Same package, called by name; AuxInt carries no function
-		// index then.
-		fun = newID(synthName)
-	} else if em.t != nil {
+	if em.t != nil {
 		fun = em.t.funcRef(uint32(v.AuxInt))
 	} else {
 		fun = newID(fmt.Sprintf("Fn%d", v.AuxInt))
@@ -1548,50 +1527,15 @@ func (em *ssaEmitter) emitCallDirect(v *ssa.Value, emit func(*ssa.Value) (ast.Ex
 
 // valuePrelude returns the statements a value's emission must be
 // preceded by: a memory64 access's bounds check (see memAccessGuard),
-// an inline atomic's test of the alignment (see atomicAlignmentGuard),
-// and the boundary values a packed outlined call fills the per-module
-// scratch slots with, immediately before the call statement, so nothing
-// can overwrite them in between.
+// and an inline atomic's test of the alignment (see
+// atomicAlignmentGuard).
 func (em *ssaEmitter) valuePrelude(v *ssa.Value, emit func(*ssa.Value) (ast.Expr, error)) ([]ast.Stmt, error) {
 	guard, err := em.memAccessGuard(v, emit)
 	if err != nil {
 		return nil, err
 	}
-	if v.Op != ssa.OpCallDirect || em.t == nil {
-		alignment, err := em.atomicAlignmentGuard(v, emit)
-		return append(guard, alignment...), err
-	}
-	name, _ := v.Aux.(string)
-	if name == "" || !em.t.outlinedSigs[name].Packed {
-		return nil, nil
-	}
-	var fills []ast.Stmt
-	slot := 0
-	for _, a := range v.Args {
-		ae, err := emit(a)
-		if err != nil {
-			return nil, err
-		}
-		if a.Type == ssa.TypeV128 {
-			for half := 0; half < 2; half++ {
-				fills = append(fills, &ast.AssignStmt{
-					Tok: token.ASSIGN,
-					Lhs: []ast.Expr{em.t.packSlot(slot)},
-					Rhs: []ast.Expr{&ast.IndexExpr{X: ae, Index: &ast.BasicLit{
-						Kind: token.INT, Value: strconv.Itoa(half)}}},
-				})
-				slot++
-			}
-			continue
-		}
-		fills = append(fills, &ast.AssignStmt{
-			Tok: token.ASSIGN,
-			Lhs: []ast.Expr{em.t.packSlot(slot)},
-			Rhs: []ast.Expr{em.t.packSlotWrite(ae, a.Type)},
-		})
-		slot++
-	}
-	return fills, nil
+	alignment, err := em.atomicAlignmentGuard(v, emit)
+	return append(guard, alignment...), err
 }
 
 // emitCallImport produces `m.<modField>.<MethodName>(m, args...)` for
@@ -1883,7 +1827,7 @@ func runtimeValue(v *ssa.Value) bool {
 	switch v.Op {
 	case ssa.OpParam, ssa.OpPhi, ssa.OpLocalGet, ssa.OpGlobalGet,
 		ssa.OpCallDirect, ssa.OpCallImport, ssa.OpCallIndirect,
-		ssa.OpHelperCall, ssa.OpAtomicCall, ssa.OpMemSize, ssa.OpMemGrow,
+		ssa.OpHelperCall, ssa.OpAtomicCall, ssa.OpTagCall, ssa.OpMemSize, ssa.OpMemGrow,
 		// Comparisons are emitted as b2i32 calls, and the unsigned
 		// right shift converts a constant operand with a helper call.
 		ssa.OpEq32, ssa.OpEq64, ssa.OpNe32, ssa.OpNe64,

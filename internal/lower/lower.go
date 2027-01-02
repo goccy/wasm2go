@@ -1595,7 +1595,7 @@ func (ls *lowerState) handleThrow(r *wasm.InstrReader) error {
 	operands := make([]*ssa.Value, n)
 	copy(operands, ls.stack[len(ls.stack)-n:])
 	ls.stack = ls.stack[:len(ls.stack)-n]
-	ls.raiseAndGo(ls.b.Const32(int32(tagIdx)), operands...)
+	ls.raiseAndGo(ls.tagNumber(tagIdx), operands...)
 	return nil
 }
 
@@ -1788,8 +1788,8 @@ func (ls *lowerState) handleCall(r *wasm.InstrReader) error {
 	}
 	// A callee that can leave an exception pending needs the check-and-
 	// branch right here, before the result is consumed: on the exception
-	// path the result is undefined. Host imports never raise.
-	if funcIdx >= ls.mod.NumImportedFuncs && ls.mayThrowCall(funcIdx) {
+	// path the result is undefined.
+	if ls.mayThrowCall(funcIdx) {
 		return ls.emitExcCheck()
 	}
 	return nil
