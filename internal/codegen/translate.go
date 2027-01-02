@@ -9,6 +9,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"slices"
@@ -362,19 +363,6 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 		t.helpers["f64"] = true
 	}
 
-	// Asm always-on needs the wasm-trap panic helpers
-	// available because the inline div/rem/trunc emit short-circuits to
-	// them on the trap path. Without these, the asm fails to link
-	// (·wasm_trap_div_zero(SB) etc. resolve to nothing) — or worse,
-	// silently nil-derefs instead of panicking with the spec message.
-	// Register them up front; emitHelpers filters out unused ones.
-	t.helpers["wasm_trap_div_zero"] = true
-	t.helpers["wasm_trap_int_overflow"] = true
-	t.helpers["wasm_trap_invalid_conv"] = true
-	// wasm_trap_unreachable is referenced by fn bodies emitted AFTER
-	// emitHelpers runs (the pure fallback render), so lazy helperRef
-	// registration is too late — pre-register like the others.
-	t.helpers["wasm_trap_unreachable"] = true
 	// wasm_trap_memory_oob is the CALL target of gcasmTrapMemoryOOB,
 	// which every package of an asm bundle defines.
 	t.helpers["wasm_trap_memory_oob"] = true
@@ -387,11 +375,13 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	// module has a memory so the API is uniformly available.
 	if len(m.MemorySpace()) > 0 {
 		t.helpers["accessMemory"] = true
-		// stopAgents ends the waits of the agents when the WASI host's
-		// instance ends.
-		t.helpers["stopAgents"] = true
-		// onAgentEnd tells the WASI host of each agent that ends.
-		t.helpers["onAgentEnd"] = true
+		if t.wasmImportsWasi() {
+			// stopAgents ends the waits of the agents when the WASI host's
+			// instance ends.
+			t.helpers["stopAgents"] = true
+			// onAgentEnd tells the WASI host of each agent that ends.
+			t.helpers["onAgentEnd"] = true
+		}
 		// A shared memory may have agents the host runs: more instances of
 		// the module on it, which the host joins to the first.
 		if t.memoryIsShared() {
@@ -615,6 +605,47 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	t.nameExports(exports, out.Decls)
 	t.resolveImportNames(out.Decls)
 
+	// The package's other files, without what nothing uses.
+	shared, err := t.emitSharedImage(opts.Package)
+	if err != nil {
+		return Result{}, err
+	}
+	platform, err := t.emitWasip1Platform(opts.Package)
+	if err != nil {
+		return Result{}, err
+	}
+	steps, err := t.stepsRuntime(opts.Package)
+	if err != nil {
+		return Result{}, err
+	}
+	linked, err := t.linkedMemoryRuntime(opts.Package)
+	if err != nil {
+		return Result{}, err
+	}
+	tags, err := t.linkedTagsRuntime(opts.Package)
+	if err != nil {
+		return Result{}, err
+	}
+	for _, aux := range []map[string][]byte{shared, platform, steps, linked, tags} {
+		for name, content := range aux {
+			if t.auxFiles == nil {
+				t.auxFiles = map[string][]byte{}
+			}
+			t.auxFiles[name] = content
+		}
+	}
+	simd, memory := map[string][]byte{}, map[string][]byte{}
+	if err := t.appendSimdHelperFiles(simd); err != nil {
+		return Result{}, err
+	}
+	if err := t.appendLinearMemoryFiles(memory); err != nil {
+		return Result{}, err
+	}
+	out.Decls, err = dropUnreached(out.Decls, simd, memory, t.auxFiles)
+	if err != nil {
+		return Result{}, err
+	}
+
 	// Final imports.
 	if len(t.imports) > 0 {
 		paths := make([]string, 0, len(t.imports))
@@ -648,42 +679,13 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	if err := t.reportMemMetrics(); err != nil {
 		return Result{}, err
 	}
-	shared, err := t.emitSharedImage(opts.Package)
-	if err != nil {
-		return Result{}, err
-	}
-	platform, err := t.emitWasip1Platform(opts.Package)
-	if err != nil {
-		return Result{}, err
-	}
-	steps, err := t.stepsRuntime(opts.Package)
-	if err != nil {
-		return Result{}, err
-	}
-	linked, err := t.linkedMemoryRuntime(opts.Package)
-	if err != nil {
-		return Result{}, err
-	}
-	tags, err := t.linkedTagsRuntime(opts.Package)
-	if err != nil {
-		return Result{}, err
-	}
-	for _, aux := range []map[string][]byte{shared, platform, steps, linked, tags} {
-		for name, content := range aux {
-			if t.auxFiles == nil {
-				t.auxFiles = map[string][]byte{}
-			}
-			t.auxFiles[name] = content
-		}
-	}
 	res, err := finalizeSinglePkgWithAsm(m, opts, w, goBuf.Bytes(), t.sidecars, t.auxFiles)
 	if err != nil {
 		return res, err
 	}
-	if err := t.appendSimdHelperFiles(res.Files); err != nil {
-		return Result{}, err
-	}
-	if err := t.appendLinearMemoryFiles(res.Files); err != nil {
+	maps.Copy(res.Files, simd)
+	maps.Copy(res.Files, memory)
+	if err := appendByteOrderFiles(res.Files, "", opts.Package, "_", bodyDecls); err != nil {
 		return Result{}, err
 	}
 	res.FusedSimd = t.FusedTrees()

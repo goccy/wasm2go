@@ -1338,10 +1338,7 @@ func (em *ssaEmitter) emitSideEffectStmt(v *ssa.Value, emit func(*ssa.Value) (as
 		}
 		return &ast.BlockStmt{List: em.recordTailCall(uint32(v.AuxInt), v.Args, args)}, nil
 	case ssa.OpUnreachable:
-		// Same out-of-line trap shape as BlockUnreachable above.
-		return &ast.ExprStmt{X: &ast.CallExpr{
-			Fun: em.helperRef("wasm_trap_unreachable"),
-		}}, nil
+		return em.unreachable(), nil
 	case ssa.OpMemGrow:
 		// memory.grow value typically discarded; still emit as expr stmt.
 		expr, err := em.emitOp(v, emit)
