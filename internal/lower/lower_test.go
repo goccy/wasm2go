@@ -17,7 +17,7 @@ import (
 // testThrowSet gives the lowering the module's real throw analysis, the
 // same one Translate computes.
 func testThrowSet(mod *wasm.Module) *ThrowSet {
-	ts, err := ComputeThrowSet(mod, nil)
+	ts, err := ComputeThrowSet(mod, nil, Others{})
 	if err != nil {
 		panic(err)
 	}

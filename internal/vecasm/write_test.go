@@ -4,6 +4,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/goccy/wasm2go/internal/ssa"
 )
 
 // TestTableByList requires a list, which is an indirect jump, for the tables whose
@@ -48,5 +50,35 @@ func TestTableByList(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestTextPassesRegisters requires that a call puts the instance into the register
+// for it only if the callee is written with registers.
+func TestTextPassesRegisters(t *testing.T) {
+	t.Parallel()
+	sig := ssa.FuncSig{Params: []ssa.Type{ssa.TypeI64}, Results: []ssa.Type{ssa.TypeI64}}
+	env := &Env{Func: func(uint32) (string, ssa.FuncSig) { return "callee", sig }}
+	for name, arch := range architectures {
+		for _, registers := range []bool{false, true} {
+			b := ssa.NewFuncBuilder("caller", sig)
+			entry := b.NewBlock(ssa.BlockPlain)
+			b.SetEntry(entry)
+			b.SetCurrent(entry)
+			b.FinishRet(b.NewValueAuxInt(ssa.OpCallDirect, ssa.TypeI64, 7, b.Param(0, ssa.TypeI64)))
+			f, err := Compile(b.Func(), env, name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			text, _, err := f.Text("caller", false, func(c Callee) (string, bool, error) { return "·" + c.Name, registers, nil }, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := &writer{}
+			w.instructions = arch.instructions(w)
+			if got := strings.Contains(text, w.name(arch.instance)); got != registers {
+				t.Errorf("%s: the callee has registers: %t, the call uses that of the instance: %t\n%s", name, registers, got, text)
+			}
+		}
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/goccy/wasm2go/internal/codegen"
 	"github.com/goccy/wasm2go/transpile"
 )
 
@@ -155,21 +156,20 @@ func TestAsmOverrideEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	restore := transpile.SetMultiPackageThreshold(1 << 30)
-	defer restore()
 
-	run := func(name, manifest string, args ...string) (string, string) {
+	// The program is of one package, or for packageBytes 0 of several.
+	run := func(name, manifest string, packageBytes int, args ...string) (string, string) {
 		t.Helper()
 		m, err := transpile.Parse(bytes.NewReader(bin))
 		if err != nil {
 			t.Fatalf("Parse: %v", err)
 		}
 		var buf bytes.Buffer
-		res, err := transpile.Translate(&buf, m, transpile.Options{
+		res, err := transpile.Translate(&buf, m, codegen.WithMultiPackageThreshold(transpile.Options{
 			Package:          "pkg",
 			OutputImportPath: "ovrtest/pkg",
 			AsmOverrides:     manifest,
-		})
+		}, packageBytes))
 		if err != nil {
 			t.Fatalf("%s: Translate: %v", name, err)
 		}
@@ -184,7 +184,12 @@ func TestAsmOverrideEndToEnd(t *testing.T) {
 			}
 		}
 		w("go.mod", []byte("module ovrtest\n\ngo 1.25.0\n"))
-		w("pkg/gen.go", buf.Bytes())
+		driver := asmOverrideDriver
+		if buf.Len() > 0 {
+			w("pkg/gen.go", buf.Bytes())
+		} else { // the exports are functions
+			driver = strings.NewReplacer("m.Memory()", "pkg.Memory(m)", "m.Sumf(", "pkg.Sumf(m, ").Replace(driver)
+		}
 		var asm strings.Builder
 		for rel, data := range res.Files {
 			w("pkg/"+rel, data)
@@ -195,7 +200,7 @@ func TestAsmOverrideEndToEnd(t *testing.T) {
 		for n, data := range res.Sidecars {
 			w("pkg/"+n, data)
 		}
-		w("main.go", []byte(asmOverrideDriver))
+		w("main.go", []byte(driver))
 		outs := goRunAtCPULevels(t, mod, args...)
 		for level, out := range outs {
 			if out != outs["host"] {
@@ -204,8 +209,13 @@ func TestAsmOverrideEndToEnd(t *testing.T) {
 		}
 		return outs["host"], asm.String()
 	}
-	plain, plainAsm := run("plain", "")
-	over, overAsm := run("override", filepath.Join(dir, "overrides", "overrides.json"), "oob")
+	manifest := filepath.Join(dir, "overrides", "overrides.json")
+	plain, plainAsm := run("plain", "", -1)
+	over, overAsm := run("override", manifest, -1, "oob")
+	several, severalAsm := run("several", manifest, 0, "oob")
+	if several != over {
+		t.Fatalf("output of several packages gives\n%s\nthat of one\n%s", several, over)
+	}
 	overLines := strings.Split(strings.TrimSpace(over), "\n")
 	if len(overLines) != 7 || overLines[6] != "trap" {
 		t.Fatalf("override build: expected six sums and a trap:\n%s", over)
@@ -217,8 +227,13 @@ func TestAsmOverrideEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected sums:\n%s", over)
 	}
 	feature := map[string]string{"arm64": "ovrneon", "amd64": "ovrsse4"}[runtime.GOARCH]
-	if !strings.Contains(overAsm, feature) || !strings.Contains(overAsm, "ovr_oob:") {
-		t.Fatalf("override body not emitted for %s", runtime.GOARCH)
+	for _, asm := range []string{overAsm, severalAsm} {
+		if !strings.Contains(asm, feature) || !strings.Contains(asm, "ovr_oob:") {
+			t.Fatalf("override body not emitted for %s", runtime.GOARCH)
+		}
+	}
+	if !strings.Contains(severalAsm, "\tovrtest∕pkg∕base·Wasm_trap_simd_oob(SB)") {
+		t.Fatal("the override body does not call the trap of base by its name")
 	}
 	if strings.Contains(plainAsm, "ovr_oob:") {
 		t.Fatal("lowered build must not carry override bodies")

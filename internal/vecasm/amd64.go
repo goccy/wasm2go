@@ -13,6 +13,7 @@ const (
 	regAX reg = 0
 	regCX reg = 1
 	regDX reg = 2
+	regBX reg = 3
 	regSP reg = 4
 	regBP reg = 5
 
@@ -30,6 +31,7 @@ const (
 var amd64 = architecture{
 	target:  target{regs: (1<<15-1)&^(1<<regSP|1<<regBP) | (1<<14-1)<<vec0, via: x64Vec0, parked: x64Vec},
 	scratch: x64Scratch, stackPointer: "SP",
+	instance: regDX, arguments: 1<<regAX | 1<<regBX | 0x3f<<6 | (1<<14-1)<<vec0, // neither CX nor R12 to R14
 	lowering:     func(s *selector) lowering { return x64{s} },
 	instructions: func(w *writer) instructions { return x64Writer{w} },
 }
@@ -142,6 +144,11 @@ func (w x64Writer) constant(c constant, d reg) {
 	default:
 		w.with("VMOVDQU", w.both(c.lo, c.hi), d)
 	}
+}
+
+func (w x64Writer) ifZero(r reg, label string) {
+	w.on("TESTQ", r, r)
+	w.op("JEQ", label)
 }
 
 func (w x64Writer) from(n int, x reg, label string) {

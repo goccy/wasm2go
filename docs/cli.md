@@ -24,7 +24,7 @@ runtime) is derived from the input.
 
 | Flag | Description |
 |---|---|
-| `-entry-exports` | Comma-separated exports that are dead-code-elimination roots; `NONE` for none. Also limits the per-export wrappers, and gives a named exported global, table or memory an accessor. |
+| `-entry-exports` | Comma-separated exports that are dead-code-elimination roots; `NONE` for none. Also limits the per-export wrappers, and gives a named exported global, table, memory or tag an accessor. |
 | `-bulk-export-prefix` | Emit exports matching `<prefix><svc>_<mt>` as standalone `Inv_<svc>_<mt>` functions, so the linker drops unused ones. |
 | `-keep-dead-funcs` | Disable dead-code elimination. |
 
@@ -33,8 +33,7 @@ runtime) is derived from the input.
 | Flag | Description |
 |---|---|
 | `-step-budget` | Count steps, for `SetStepLimit`, `Steps` and `Interrupt`. See [Security model](security.md#cpu-limits). |
-| `-memory64-max` | The most bytes a memory64 memory without a declared maximum, or with one above 2^47 bytes, may grow to (default 4 GiB). |
-| `-memory64-instance-limit` | Give each instance of a memory64 module a limit of its own (`NewWithWASIReserve`'s `reserveBytes`, or the length of the memory handed in): its accesses are compared with that limit, loaded from the instance, and it reserves only that much address space plus the guard. A shared memory, which never moves, is reserved at that limit at once and grows no further. Off by default: every instance then reserves the module's limit plus the guard, and accesses are compared with a constant. |
+| `-memory64-instance-limit` | Give each instance of a memory64 module a limit of its own (`NewWithWASIReserve`'s `reserveBytes`, or the length of the memory handed in): its accesses are compared with that limit, loaded from the instance, and it reserves only that much address space plus the guard. A shared memory, which never moves, is reserved at that limit at once and grows no further. Off by default: every instance then reserves the [limit of the module](security.md#memory-confinement) plus the guard, and accesses are compared with a constant. |
 
 ## Code generation
 
@@ -42,8 +41,6 @@ runtime) is derived from the input.
 |---|---|
 | `-pure` | Emit Go bodies only: no assembly, no architecture build constraints. |
 | `-dwarf-lines` | Place the generated code on the lines of the source the wasm was compiled from, so that panics, profiles and debuggers show those. The module must have DWARF line numbers. Implies `-pure`, and SIMD and memory64 code is slower than with that alone. See [Source lines](#source-lines). |
-| `-outline` | Outline loops of at least this many SSA values into their own functions (0 disables). |
-| `-simd-unroll` | Unroll eligible SIMD loops by this factor (2..8; 0 disables). |
 | `-f16-table` | Replace the reads of the module's f16->f32 lookup table (found from the module) with the conversion instruction. Only for a module whose table holds the IEEE conversion whenever it is read: the translator cannot know what memory holds at run time. |
 | `-asm-overrides` | Path of an [assembly-override](asm-overrides.md) manifest. |
 
@@ -178,6 +175,49 @@ The memory of a module that starts threads cannot be linked, nor can a shared
 memory (the threads proposal). Instances of one module can have a shared memory
 together: see [Copy-on-write instances](memory-sharing.md#several-instances-on-one-shared-memory).
 
+## Shared tags
+
+A tag that an instance has together with the host, or with other instances, is
+the address of a variable whose type is a func with the operands as parameters.
+Two tags are the same if their addresses are. An exported tag that
+`-entry-exports` names has an accessor, and a module that imports tags has a
+function `LinkTags` that takes them in the order of their imports, a tag that is
+imported twice only once:
+
+```go
+ma := a.New()                                // translated with -entry-exports failure,...
+mb := b.New(env{})                           // (import "env" "failure" (tag $failure (param i32)))
+mb.LinkTags(ma.Failure())                    // (export "failure" (tag $failure))
+mb.LinkTags(new(func(int32)))                // or a tag that the host makes
+```
+
+Until then, and for an argument that is nil, an imported tag is one of the
+instance alone. Call `LinkTags` before any other function of the instance. The
+`start` function of the module runs before it, in the constructor.
+
+An exception that an instance does not catch leaves it as a panic with an
+`*Exception` of its package, which has the tag and the operands. From the call
+of `LinkTags` on, an instance catches the exceptions of the functions that it
+imports, other than those of WASI, or calls through a table: those with one of
+its tags, and with `catch_all` those with any other one. An instance of a module
+that imports no tag, but exports one that `-entry-exports` names, does so from
+the start. The exceptions can come from an instance of any other such module, or
+from the host, which throws by a panic with an `*Exception`, or with any value
+that has its method `WasmException`. An `exnref` that one such instance gives
+another refers to the same exception there.
+
+Any other instance does not catch what others throw: one whose host never calls
+`LinkTags`, and one of a module that neither imports a tag nor exports one that
+`-entry-exports` names. An uncaught exception of such a module is a panic with a
+text, which no instance catches.
+
+An instance keeps each tag of others whose exceptions it has caught. If such a
+tag has more operands than any tag of the module, the instance also keeps the
+ones that it has no place for, once for each different list of them. Each list
+takes memory as long as the instance lives, and each of its exceptions from
+others takes longer the more there are. So an instance should not catch many
+different exceptions of that kind.
+
 ## Diagnostics
 
 | Flag | Description |
@@ -214,7 +254,7 @@ The directives make the generated source larger. The code compiled from it is
 that of `-pure`, except that the translator does not merge memory accesses, nor
 test several at once, nor merge the SIMD instructions of several statements,
 since a statement has one line only. So SIMD code and memory64 loops are
-slower, and `-simd-unroll` and `-f16-table` have no effect.
+slower, and `-f16-table` has no effect.
 
 The Go compiler may still make one access of several to neighbouring
 addresses, leave out a store that a later one hides or a load whose value is

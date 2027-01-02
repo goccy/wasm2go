@@ -216,12 +216,10 @@ func TestMem64BeyondFourGiB(t *testing.T) {
 	// 2 initial pages; +65536 pages lands at 4 GiB + 128 KiB, so the
 	// address 1<<32 is in bounds — one byte past everything wasm32
 	// can ever express.
-	// The module declares no maximum: Memory64Max raises its limit past
-	// the 4 GiB default.
-	dir := buildMem64With(t, "cg_mem64big.wasm", `	m := pkg.New()
+	dir := buildMem64(t, "cg_mem64big.wasm", `	m := pkg.New()
 	fmt.Println(m.Grow(65536))
 	fmt.Println(m.Rw(1<<32, 424242))
-`, transpile.Options{Memory64Max: 8 << 30})
+`)
 	got := runMem64(t, dir)
 	lines := strings.Split(got, "\n")
 	if len(lines) != 2 {
@@ -260,9 +258,10 @@ func TestMem64BeyondFourGiB(t *testing.T) {
 //
 // It runs both as single-file output and as multi-package output, where
 // the exports are free functions of the main package: the multi-package
-// run checks that wasm64 multi-package output with WASI runs. That output
-// also builds for every system the native WASI has files of, whatever the
-// host is: each of those files reaches the output.
+// run checks that wasm64 multi-package output with WASI runs. Both outputs
+// also build for every system the native WASI has files of, whatever the
+// host is: each of those files reaches the output, in single-file output
+// without the functions that nothing uses.
 func TestMem64Wasip1Hello(t *testing.T) {
 	const want = "hello wasm64: sizeof(void*)=8 sizeof(size_t)=8\nmalloc(67108864) ok, p[last]=-91"
 	t.Parallel()
@@ -271,7 +270,8 @@ func TestMem64Wasip1Hello(t *testing.T) {
 	if got := runMem64(t, dir); got != want {
 		t.Errorf("multi-package output:\ngot:  %q\nwant: %q", got, want)
 	}
-	if got := runMem64Wasip1(t, "../testdata/wasip1_mem64_hello.wasm", "m := pkg.NewWithWASI(pkg.NewWASI(pkg.HostWASIConfig()))\n\tm.Start()"); got != want {
+	single := writeMem64Wasip1(t, "../testdata/wasip1_mem64_hello.wasm", "m := pkg.NewWithWASI(pkg.NewWASI(pkg.HostWASIConfig()))\n\tm.Start()", transpile.Options{})
+	if got := runMem64(t, single); got != want {
 		t.Errorf("single-file output:\ngot:  %q\nwant: %q", got, want)
 	}
 	for _, target := range []struct{ os, arch string }{
@@ -280,11 +280,13 @@ func TestMem64Wasip1Hello(t *testing.T) {
 		{"windows", runtime.GOARCH},
 		{"linux", "386"},
 	} {
-		cmd := exec.Command("go", "build", "-o", os.DevNull, ".")
-		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), "GOOS="+target.os, "GOARCH="+target.arch, "CGO_ENABLED=0")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Errorf("%v go build: %v\n%s", target, err, out)
+		for _, dir := range []string{dir, single} {
+			cmd := exec.Command("go", "build", "-o", os.DevNull, ".")
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(), "GOOS="+target.os, "GOARCH="+target.arch, "CGO_ENABLED=0")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Errorf("%v go build: %v\n%s", target, err, out)
+			}
 		}
 	}
 }

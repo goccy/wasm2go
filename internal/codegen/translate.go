@@ -9,6 +9,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"slices"
@@ -156,26 +157,18 @@ type Options struct {
 	// A non-nil list also limits the per-export wrappers to the named
 	// exports and the fork child export; bulk-dispatch exports are not
 	// affected. An exported global the list names gets an accessor that
-	// returns its value, and a table or an unshared memory one that returns
-	// what an instance that imports it takes.
+	// returns its value, and a table, a tag or an unshared memory one that
+	// returns what an instance that imports it takes.
 	EntryExports []string
-	// Memory64Max is the most bytes a memory64 linear memory that declares
-	// no maximum, or one above 2^47 bytes, may grow to; 0 is 4 GiB. Rounded
-	// up to whole wasm pages.
-	// A memory64 memory lives at the head of a reservation of address
-	// space as long as its limit (this, or its declared maximum) plus a
-	// guard region, and the generated code compares its addresses with
-	// the limit as a constant; memory.grow past it fails. A memory whose
-	// declared minimum exceeds its limit is not translated.
-	Memory64Max uint64
 	// Memory64InstanceLimit gives every instance of a memory64 module a
 	// limit of its own, its maxMem: the generated code compares memory64
 	// addresses with it (a load per check) instead of with the module's
-	// limit as a constant, and each instance's reservation is only as long
-	// as its own limit plus the guard. The limit is the reserveBytes of
-	// NewWithWASIReserve (0, or more than the module's limit, gives the
-	// module's limit; less than the memory's minimum gives the minimum),
-	// the length of the memory handed to NewWithMemory or
+	// limit (the memory's declared maximum, or 4 GiB if it declares none
+	// of at most 2^47 bytes) as a constant, and each instance's reservation
+	// is only as long as its own limit plus the guard. The limit is the
+	// reserveBytes of NewWithWASIReserve (0, or more than the module's
+	// limit, gives the module's limit; less than the memory's minimum gives
+	// the minimum), the length of the memory handed to NewWithMemory or
 	// NewFromSnapshot, and the module's limit otherwise. memory.grow past
 	// it fails. Without it, every instance reserves the module's limit
 	// plus the guard, whatever it grows to. No effect on a wasm32 memory,
@@ -213,18 +206,9 @@ type Options struct {
 	// in the traces of a panic, in a profile and in a debugger. The module
 	// must have been read with ParseDWARF. It costs speed: it implies
 	// PureOnly, and no memory accesses and no SIMD instructions of several
-	// statements are merged, so SIMDUnroll and F16Table have no effect.
+	// statements are merged, so F16Table has no effect.
 	DWARFLines bool
 
-	// OutlineMinValues enables outlining of large loops into their own
-	// functions and sets the minimum loop body size (in SSA values)
-	// worth extracting. 0 disables outlining. Modules whose hot
-	// functions exceed gc's pattern-matching appetite (kernel-library-sized)
-	// want a low threshold like 100; small modules gain nothing.
-	OutlineMinValues int
-	// SIMDUnroll unrolls eligible SIMD loops by this factor before
-	// scalarization, with exact trip routing. 0 disables.
-	SIMDUnroll int
 	// F16Table opts in to the f16-table-keyed rewrites, which replace
 	// the reads of a module's f16->f32 lookup table with the conversion
 	// instruction. They give the conversion, not what the table holds
@@ -276,14 +260,6 @@ type Result struct {
 	// descriptors, for the gcasm backend to synthesize inline bodies
 	// from. Nil when the scalarizer fused nothing. See internal/simdfuse.
 	FusedSimd map[string]*simdfuse.Tree
-	// Outlined maps chunk dir ("" single-package) to the names of loop
-	// functions extracted there (see internal/ssa/outline.go). The asm
-	// bundle keeps their pure-Go bodies on every GOARCH.
-	Outlined map[string][]string
-	// OutlinedSigs maps each extracted function name to its signature,
-	// letting the asm bundle transform its body like a translated
-	// function.
-	OutlinedSigs map[string]OutlinedSig
 	// GoBodies has the indexes of the functions that call one with several
 	// results, of those that use references, and of those in a cycle of tail
 	// calls: the asm bundle keeps their Go bodies on every GOARCH. So it does
@@ -344,7 +320,7 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 		operations:   map[operationKey]*ssa.Func{},
 		multiPackage: autoMultiPackage,
 	}
-	if err := validateMemory64Limit(m, opts); err != nil {
+	if err := validateMemory64Limit(m); err != nil {
 		return Result{}, err
 	}
 	for i, tab := range m.Tables {
@@ -387,19 +363,6 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 		t.helpers["f64"] = true
 	}
 
-	// Asm always-on needs the wasm-trap panic helpers
-	// available because the inline div/rem/trunc emit short-circuits to
-	// them on the trap path. Without these, the asm fails to link
-	// (·wasm_trap_div_zero(SB) etc. resolve to nothing) — or worse,
-	// silently nil-derefs instead of panicking with the spec message.
-	// Register them up front; emitHelpers filters out unused ones.
-	t.helpers["wasm_trap_div_zero"] = true
-	t.helpers["wasm_trap_int_overflow"] = true
-	t.helpers["wasm_trap_invalid_conv"] = true
-	// wasm_trap_unreachable is referenced by fn bodies emitted AFTER
-	// emitHelpers runs (the pure fallback render), so lazy helperRef
-	// registration is too late — pre-register like the others.
-	t.helpers["wasm_trap_unreachable"] = true
 	// wasm_trap_memory_oob is the CALL target of gcasmTrapMemoryOOB,
 	// which every package of an asm bundle defines.
 	t.helpers["wasm_trap_memory_oob"] = true
@@ -412,11 +375,13 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	// module has a memory so the API is uniformly available.
 	if len(m.MemorySpace()) > 0 {
 		t.helpers["accessMemory"] = true
-		// stopAgents ends the waits of the agents when the WASI host's
-		// instance ends.
-		t.helpers["stopAgents"] = true
-		// onAgentEnd tells the WASI host of each agent that ends.
-		t.helpers["onAgentEnd"] = true
+		if t.wasmImportsWasi() {
+			// stopAgents ends the waits of the agents when the WASI host's
+			// instance ends.
+			t.helpers["stopAgents"] = true
+			// onAgentEnd tells the WASI host of each agent that ends.
+			t.helpers["onAgentEnd"] = true
+		}
 		// A shared memory may have agents the host runs: more instances of
 		// the module on it, which the host joins to the first.
 		if t.memoryIsShared() {
@@ -505,7 +470,7 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 			}
 			abs[idx] = out
 		}
-		ts, err := lower.ComputeThrowSet(m, abs)
+		ts, err := lower.ComputeThrowSet(m, abs, t.others())
 		if err != nil {
 			return Result{}, fmt.Errorf("throw analysis: %w", err)
 		}
@@ -639,6 +604,47 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	t.nameExports(exports, out.Decls)
 	t.resolveImportNames(out.Decls)
 
+	// The package's other files, without what nothing uses.
+	shared, err := t.emitSharedImage(opts.Package)
+	if err != nil {
+		return Result{}, err
+	}
+	platform, err := t.emitWasip1Platform(opts.Package)
+	if err != nil {
+		return Result{}, err
+	}
+	steps, err := t.stepsRuntime(opts.Package)
+	if err != nil {
+		return Result{}, err
+	}
+	linked, err := t.linkedMemoryRuntime(opts.Package)
+	if err != nil {
+		return Result{}, err
+	}
+	tags, err := t.linkedTagsRuntime(opts.Package)
+	if err != nil {
+		return Result{}, err
+	}
+	for _, aux := range []map[string][]byte{shared, platform, steps, linked, tags} {
+		for name, content := range aux {
+			if t.auxFiles == nil {
+				t.auxFiles = map[string][]byte{}
+			}
+			t.auxFiles[name] = content
+		}
+	}
+	simd, memory := map[string][]byte{}, map[string][]byte{}
+	if err := t.appendSimdHelperFiles(simd); err != nil {
+		return Result{}, err
+	}
+	if err := t.appendLinearMemoryFiles(memory); err != nil {
+		return Result{}, err
+	}
+	out.Decls, err = dropUnreached(out.Decls, simd, memory, t.auxFiles)
+	if err != nil {
+		return Result{}, err
+	}
+
 	// Final imports.
 	if len(t.imports) > 0 {
 		paths := make([]string, 0, len(t.imports))
@@ -672,46 +678,16 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	if err := t.reportMemMetrics(); err != nil {
 		return Result{}, err
 	}
-	shared, err := t.emitSharedImage(opts.Package)
-	if err != nil {
-		return Result{}, err
-	}
-	platform, err := t.emitWasip1Platform(opts.Package)
-	if err != nil {
-		return Result{}, err
-	}
-	steps, err := t.stepsRuntime(opts.Package)
-	if err != nil {
-		return Result{}, err
-	}
-	linked, err := t.linkedMemoryRuntime(opts.Package)
-	if err != nil {
-		return Result{}, err
-	}
-	for _, aux := range []map[string][]byte{shared, platform, steps, linked} {
-		for name, content := range aux {
-			if t.auxFiles == nil {
-				t.auxFiles = map[string][]byte{}
-			}
-			t.auxFiles[name] = content
-		}
-	}
 	res, err := finalizeSinglePkgWithAsm(m, opts, w, goBuf.Bytes(), t.sidecars, t.auxFiles)
 	if err != nil {
 		return res, err
 	}
-	if err := t.appendSimdHelperFiles(res.Files); err != nil {
-		return Result{}, err
-	}
-	if err := t.appendLinearMemoryFiles(res.Files); err != nil {
-		return Result{}, err
-	}
+	maps.Copy(res.Files, simd)
+	maps.Copy(res.Files, memory)
 	if err := appendByteOrderFiles(res.Files, "", opts.Package, "_", bodyDecls); err != nil {
 		return Result{}, err
 	}
 	res.FusedSimd = t.FusedTrees()
-	res.Outlined = t.outlinedByChunk
-	res.OutlinedSigs = t.outlinedSigs
 	res.GoBodies = t.goBodies
 	res.VectorAsm = t.vectorAsm
 	res.Lines = t.lines
@@ -997,18 +973,6 @@ type translator struct {
 	// f16Announced dedups the auto-detection log line per base.
 	f16Announced map[uint32]bool
 
-	// pendingOutlined holds loops extracted from the function being
-	// compiled, emitted as sibling decls in the same chunk.
-	pendingOutlined []ssa.OutlinedFunc
-	// outlinedByChunk records extracted-function names per chunk dir
-	// ("" single-package) so the asm bundle can register them as
-	// pure-Go fallbacks on the asm GOARCHs.
-	outlinedByChunk map[string][]string
-	// curOutlineFunc is the wasm index of the function currently in
-	// compileBodyViaSSA (chunk lookup for the extraction bookkeeping).
-	curOutlineFunc uint32
-	// outlinedSigs collects extraction signatures for Result.OutlinedSigs.
-	outlinedSigs map[string]OutlinedSig
 	// goBodies collects Result.GoBodies, and vectorAsm Result.VectorAsm.
 	goBodies  map[uint32]bool
 	vectorAsm map[string]map[uint32]*vecasm.Func
@@ -1840,6 +1804,11 @@ func (t *translator) emitImportInterfaces() []ast.Decl {
 	// wasip1_posix_extension's join wasi_snapshot_preview1's interface (see
 	// servingModule), for one.
 	methods := map[string][]*ast.Field{}
+	var taking []ast.Decl // the types and methods of emitTakingHost
+	taken := t.takenModules()
+	for _, mod := range taken {
+		taking = append(taking, t.emitTakingHost(mod))
+	}
 	seen := map[importKey]bool{}
 	for _, imp := range t.hostImports() {
 		key := t.importKey(imp)
@@ -1862,6 +1831,9 @@ func (t *translator) emitImportInterfaces() []ast.Decl {
 			Names: []*ast.Ident{newID(t.importMethodName(imp))},
 			Type:  sig,
 		})
+		if slices.Contains(taken, key.module) {
+			taking = append(taking, t.emitTakingMethod(imp, sig))
+		}
 	}
 	var decls []ast.Decl
 	for _, mod := range t.importedModules {
@@ -1873,7 +1845,7 @@ func (t *translator) emitImportInterfaces() []ast.Decl {
 			}},
 		})
 	}
-	return decls
+	return append(decls, taking...)
 }
 
 // funcSignature returns a *ast.FuncType for the given wasm signature. If
@@ -1943,18 +1915,6 @@ func (t *translator) emitModuleStruct() ast.Decl {
 			Type:  &ast.SelectorExpr{X: newID("unsafe"), Sel: newID("Pointer")},
 		})
 		t.use("unsafe")
-	}
-	if t.opts.OutlineMinValues > 0 {
-		// Boundary scratch for packed outlined-loop calls: the caller
-		// fills, the callee prologue drains, so one per-module array
-		// suffices at any nesting depth.
-		fields = append(fields, &ast.Field{
-			Names: []*ast.Ident{newID(t.fieldName("outlinePack"))},
-			Type: &ast.ArrayType{
-				Len: &ast.BasicLit{Kind: token.INT, Value: "128"},
-				Elt: newID("uint64"),
-			},
-		})
 	}
 
 	// The propagating-exception state, when the module uses EH. A wasm
@@ -2113,6 +2073,19 @@ func (t *translator) emitModuleStruct() ast.Decl {
 			Names: []*ast.Ident{newID(t.fieldName("memReserve"))},
 			Type:  &ast.ArrayType{Elt: newID("byte")},
 		})
+	}
+	// excTags are the tags that excTag counts, and excOthers is whether the
+	// instance takes the exceptions of functions of others in tables (see
+	// linked_tags.go). No asm has their offsets, and they change that of no
+	// other field.
+	if t.mod.SharesTags() {
+		fields = append(fields, &ast.Field{
+			Names: []*ast.Ident{newID(t.fieldName("excTags"))},
+			Type:  &ast.ArrayType{Elt: t.helperRef("knownTag")},
+		})
+	}
+	if t.takesFromTables() {
+		fields = append(fields, &ast.Field{Names: []*ast.Ident{newID(t.fieldName("excOthers"))}, Type: newID("bool")})
 	}
 
 	// The step budget (see steps.go.txt): the count of the running code
@@ -2291,6 +2264,13 @@ func (t *translator) emitForkModule() ast.Decl {
 	if stmts := t.copyTables("c", "m"); len(stmts) > 0 {
 		body = append(body, stmts...)
 		tables = "its tables and element segments, "
+	}
+	if t.mod.SharesTags() {
+		body = append(body, carry("excTags"))
+		tables += "its tags, "
+	}
+	if t.takesFromTables() {
+		body = append(body, carry("excOthers"))
 	}
 	body = append(body, &ast.ReturnStmt{Results: []ast.Expr{newID("c")}})
 	return &ast.FuncDecl{
@@ -2503,11 +2483,20 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 			Value: &ast.UnaryExpr{Op: token.AND, X: &ast.CompositeLit{Type: t.stepBudgetType()}},
 		})
 	}
+	if t.mod.SharesTags() {
+		composite.Elts = append(composite.Elts, &ast.KeyValueExpr{
+			Key:   newID(t.fieldName("excTags")),
+			Value: &ast.CallExpr{Fun: t.helperRef("newTags")},
+		})
+	}
 	body.List = append(body.List, &ast.AssignStmt{
 		Tok: token.DEFINE,
 		Lhs: []ast.Expr{newID("m")},
 		Rhs: []ast.Expr{&ast.UnaryExpr{Op: token.AND, X: composite}},
 	})
+	if t.mod.NumImportedTags == 0 { // else LinkTags does it
+		body.List = append(body.List, t.takeFromOthers()...)
+	}
 	// The start section runs guest code here.
 	body.List = append(body.List, t.propagatingEntryStmts()...)
 	body.List = append(body.List, t.initImportedGlobals()...)
@@ -3420,12 +3409,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 
 // emitDefinedFunctions emits one Go function per defined wasm function.
 // Function names are capitalized in multi-package mode so chunks can call
-// across packages. For void-return functions whose body matches the
-// "switch dispatcher" pattern (a single big switch where each case is just
-// `goto LeN` and the LeN sections are independent), the body is split
-// into per-case sub-functions plus a small parent dispatcher. This
-// collapses the SSA-memory-per-function term that otherwise dominates
-// compile RSS for Emscripten-built wasm.
+// across packages.
 //
 // Any per-function SSA failure surfaces as a hard error; the legacy
 // direct-opcode compiler that used to back-stop SSA gaps is gone, so
@@ -3438,25 +3422,25 @@ func (t *translator) emitDefinedFunctions() ([]ast.Decl, error) {
 		if !t.funcReachable(funcIdx) {
 			continue // dead function — dropped by whole-function DCE
 		}
-		decls, err := t.emitOneDefinedFunction(funcIdx)
+		fd, err := t.emitOneDefinedFunction(funcIdx)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, decls...)
+		out = append(out, fd)
 	}
 	return out, nil
 }
 
 // emitOneDefinedFunction compiles a single defined function and returns its
-// FuncDecl, plus any dispatch-split sub-functions. In multi-package mode the
-// caller is expected to set t.currentChunk to the chunk index that owns this
-// function before calling, so the function body's call/helper references
-// emit with the correct package qualifier.
+// FuncDecl. In multi-package mode the caller is expected to set
+// t.currentChunk to the chunk index that owns this function before calling,
+// so the function body's call/helper references emit with the correct
+// package qualifier.
 //
 // An SSA-side failure (unsupported opcode, verify mismatch, emit error) is
 // returned as a wrapped error that includes the function index and name;
 // the lower-level error already carries the opcode that failed.
-func (t *translator) emitOneDefinedFunction(funcIdx uint32) ([]ast.Decl, error) {
+func (t *translator) emitOneDefinedFunction(funcIdx uint32) (*ast.FuncDecl, error) {
 	localIdx := funcIdx - t.mod.NumImportedFuncs
 	fn := t.mod.Functions[localIdx]
 	ft := t.mod.Types[fn.TypeIdx]
@@ -3483,14 +3467,11 @@ func (t *translator) emitOneDefinedFunction(funcIdx uint32) ([]ast.Decl, error) 
 		fd.Doc = &ast.CommentGroup{List: []*ast.Comment{{Text: "//go:noinline"}}}
 	}
 	t.nameLocals(fd)
-	out := []ast.Decl{fd}
-	outlined, err := t.emitOutlinedDecls()
-	if err != nil {
-		return nil, fmt.Errorf("ssa: function %d (%s): %w", funcIdx, fnName, err)
+	if t.lineTable != nil {
+		t.recordFuncLines(fd)
+		clear(t.stmtOffsets)
 	}
-	out = append(out, outlined...)
-	t.recordLines(out)
-	return out, nil
+	return fd, nil
 }
 
 // compileBodyViaSSA runs the SSA pipeline end-to-end for a single
@@ -3544,19 +3525,6 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32) (body *ast.BlockStmt, err
 	// is shared. (Atomic ops are OpAtomicCall — MemOpt already treats them
 	// as barriers and never touches them.)
 	memOptOK := !t.memoryIsShared()
-	// SIMD loop unrolling runs BEFORE the fixpoint so its cloned
-	// pointer-bump chains constant-fold and the bounds/window passes
-	// see the unrolled straight-line body. OPT-IN via Options.SIMDUnroll:
-	// the guard CFG it builds still pushes hot functions from the
-	// structured emitter to the goto form, whose flattened statements
-	// defeat tree fusion — a net loss until the structurer accepts the
-	// shape.
-	if k := t.opts.SIMDUnroll; k >= 2 && !t.accessesHaveLines() {
-		if k > 8 {
-			k = 8
-		}
-		pass.UnrollSimdLoops(ssaFn, k, t.mod.Memory64())
-	}
 	const optFixpointCap = 8
 	fixpointReached := false
 	for i := 0; i < optFixpointCap; i++ {
@@ -3653,10 +3621,6 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32) (body *ast.BlockStmt, err
 	pass.HideKnownAddresses(ssaFn, t.mod.Memory64(), largeConstThreshold, constAddrThreshold)
 	pass.DCE(ssaFn)
 	ssa.Compact(ssaFn)
-	t.curOutlineFunc = funcIdx
-	if err := t.maybeOutline(ssaFn); err != nil {
-		return nil, fmt.Errorf("outline: %w", err)
-	}
 	insAfter := ssa.CountValues(ssaFn)
 	// A pass bug that produced a malformed CFG must not reach emit;
 	// surface the verify failure so the SSA bug is fixed at its source.
@@ -4013,15 +3977,20 @@ func (t *translator) buildSafeInvokeBody(callExpr ast.Expr, trap []ast.Stmt) []a
 // with a call of the guest's function funcIdx, whose results it returns.
 func (t *translator) hostCall(funcIdx uint32, args []ast.Expr) []ast.Stmt {
 	call, ft := t.callFunc(funcIdx, args), t.mod.FuncTypeOf(funcIdx)
+	trap, leave := t.trapUncaught(funcIdx), t.leave
 	if funcIdx < t.mod.NumImportedFuncs && len(ft.Results) > 0 { // a funcref is one of others already
-		return []ast.Stmt{&ast.ReturnStmt{Results: []ast.Expr{call}}}
+		if trap == nil {
+			return []ast.Stmt{&ast.ReturnStmt{Results: []ast.Expr{call}}}
+		}
+		leave = func(e ast.Expr, _ wasm.ValType) ast.Expr { return e }
 	}
-	return returnCall(call, ft, t.trapUncaught(funcIdx), t.leave)
+	return returnCall(call, ft, trap, leave)
 }
 
 // trapUncaught returns the statement that follows a call of the function
 // funcIdx by the host, where an exception that leaves the function traps
-// (trapPending). Nil for a function that no exception leaves.
+// (trapPending). Nil for a function that no exception leaves. What an imported
+// one throws is a pending exception here too if the instance takes it.
 func (t *translator) trapUncaught(funcIdx uint32) []ast.Stmt {
 	if t.excSlots == 0 || !t.throwSet.MayThrow(funcIdx) {
 		return nil
@@ -4035,12 +4004,18 @@ func (t *translator) trapUncaught(funcIdx uint32) []ast.Stmt {
 //		m.excPending = 0
 //		panic("wasm: uncaught exception")
 //	}
+//
+// The panic has the exception if the module shares a tag with others.
 func (t *translator) trapPending() ast.Stmt {
+	var trap ast.Expr = stringLit("wasm: uncaught exception")
+	if t.mod.SharesTags() {
+		trap = &ast.CallExpr{Fun: t.helperRef("pendingException"), Args: []ast.Expr{newID("m")}}
+	}
 	return &ast.IfStmt{
 		Cond: &ast.BinaryExpr{X: t.fieldRef("excPending"), Op: token.NEQ, Y: intLit(0)},
 		Body: &ast.BlockStmt{List: []ast.Stmt{
 			&ast.AssignStmt{Tok: token.ASSIGN, Lhs: []ast.Expr{t.fieldRef("excPending")}, Rhs: []ast.Expr{intLit(0)}},
-			&ast.ExprStmt{X: &ast.CallExpr{Fun: newID("panic"), Args: []ast.Expr{stringLit("wasm: uncaught exception")}}},
+			&ast.ExprStmt{X: &ast.CallExpr{Fun: newID("panic"), Args: []ast.Expr{trap}}},
 		}},
 	}
 }
@@ -4196,7 +4171,7 @@ func (t *translator) emitExportWrappers() ([]exportFunc, []ast.Decl, error) {
 		}
 	}
 	for _, exp := range t.mod.Exports {
-		if (exp.Kind == wasm.ExportGlobal || exp.Kind == wasm.ExportTable) && entryExports[exp.Name] {
+		if (exp.Kind == wasm.ExportGlobal || exp.Kind == wasm.ExportTable || exp.Kind == wasm.ExportTag) && entryExports[exp.Name] {
 			decl, err := t.emitExportAccessor(exp)
 			if err != nil {
 				return nil, nil, err
@@ -4402,43 +4377,47 @@ func (t *translator) emitExportWrappers() ([]exportFunc, []ast.Decl, error) {
 		})
 	}
 
-	return exports, out, nil
+	return exports, append(out, t.emitLinkTags()...), nil
 }
 
-// emitExportAccessor builds the accessor of an exported global or table that
-// the entry-export list names: a function that nameExports names like an
-// export wrapper and that returns the global's current value, or the table
-// itself (see tableType). A linker exports a data symbol as a global holding
-// its address, which is how an embedder finds the words it shares with the
-// module. Without an entry-export list there are no accessors.
+// emitExportAccessor builds the accessor of an exported global, table or tag
+// that the entry-export list names: a function that nameExports names like an
+// export wrapper and that returns the global's current value, or the table or
+// the tag itself (see tableType and tagType). A linker exports a data symbol as
+// a global holding its address, which is how an embedder finds the words it
+// shares with the module. Without an entry-export list there are no accessors.
 func (t *translator) emitExportAccessor(exp wasm.Export) (*ast.FuncDecl, error) {
 	var typ, val ast.Expr
 	switch {
 	case exp.Kind == wasm.ExportTable:
 		typ, val = tableType(t.mod.TableSpace()[exp.Index]), t.fieldRef(tableField(exp.Index))
+	case exp.Kind == wasm.ExportTag:
+		typ = t.tagType(t.mod.TagSpace()[exp.Index])
+		val = &ast.TypeAssertExpr{X: t.tagRef(exp.Index), Type: typ}
 	case exp.Index < t.mod.NumImportedGlobals:
 		return nil, fmt.Errorf("wasm2go: entry export %q is an imported global, which is not supported", exp.Name)
 	default:
 		global := t.mod.Globals[exp.Index-t.mod.NumImportedGlobals].Type.Type
 		typ, val = goTypeOf(global), t.leave(t.fieldRef(fmt.Sprintf("g%d", exp.Index)), global)
 	}
-	params := &ast.FieldList{}
-	var recv *ast.FieldList
-	receiver := &ast.Field{Names: []*ast.Ident{newID("m")}, Type: t.moduleType()}
-	if t.multiPackage {
-		params.List = append(params.List, receiver)
-	} else {
-		recv = &ast.FieldList{List: []*ast.Field{receiver}}
+	return t.moduleFunc("_", nil, []*ast.Field{{Type: typ}}, &ast.ReturnStmt{Results: []ast.Expr{val}}), nil
+}
+
+// moduleFunc returns a method of the Module, or in the output of several
+// packages a function that has it as its first parameter, m in both.
+func (t *translator) moduleFunc(name string, params, results []*ast.Field, body ...ast.Stmt) *ast.FuncDecl {
+	fn := &ast.FuncDecl{
+		Name: newID(name),
+		Type: &ast.FuncType{Params: &ast.FieldList{List: params}, Results: &ast.FieldList{List: results}},
+		Body: &ast.BlockStmt{List: body},
 	}
-	return &ast.FuncDecl{
-		Recv: recv,
-		Name: newID("_"),
-		Type: &ast.FuncType{
-			Params:  params,
-			Results: &ast.FieldList{List: []*ast.Field{{Type: typ}}},
-		},
-		Body: &ast.BlockStmt{List: []ast.Stmt{&ast.ReturnStmt{Results: []ast.Expr{val}}}},
-	}, nil
+	receiver := []*ast.Field{{Names: []*ast.Ident{newID("m")}, Type: t.moduleType()}}
+	if t.multiPackage {
+		fn.Type.Params.List = append(receiver, params...)
+	} else {
+		fn.Recv = &ast.FieldList{List: receiver}
+	}
+	return fn
 }
 
 // memoryGrowHelper names the helper memory.grow lowers to for the module's

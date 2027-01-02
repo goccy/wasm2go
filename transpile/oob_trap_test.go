@@ -216,10 +216,6 @@ func buildOOBProgram(t *testing.T, bin []byte, multi, pure bool, mainSrc string)
 		OutputImportPath: "oobtest/pkg",
 		BulkExportPrefix: "w_",
 		PureOnly:         pure,
-		// The memory64 fixture declares no maximum: its limit is raised
-		// past a wasm32 reservation, so that its image's ceiling can be
-		// longer than one. A wasm32 module is unaffected.
-		Memory64Max: 16 << 30,
 	}
 	if multi {
 		opts = codegen.WithMultiPackageThreshold(opts, 0)
@@ -383,9 +379,8 @@ var _ = $RT.UnmapMemory
 // memory.size, past 4 GiB and near 2^64 — where the address plus offset or
 // width wraps — all trap, through Inv_* entry points and a direct export,
 // with the constructor's memory and with a copy-on-write snapshot whose
-// ceiling is longer than a wasm32 reservation (Memory64Max raises the
-// limit of the module, which declares no maximum, to 16 GiB), before and
-// after it grows to that ceiling. memory.size bounds every access.
+// ceiling is longer than a wasm32 reservation, before and after it grows to
+// that ceiling. memory.size bounds every access.
 func TestMemory64OutOfBoundsAccessTraps(t *testing.T) {
 	runOOBPrograms(t, "cg_oob64.wasm", oob64Main, []int{0, 1, 2, 4, 5, 6}, `inbounds ok 0
 pastsize trap

@@ -262,7 +262,7 @@ func %[5]s(m *Module, convert func(*Module, any) any, dst []any, d uint32, src [
 				}},
 			}}}}},
 		})
-		body := returnCall(&ast.CallExpr{Fun: newID("f"), Args: passed}, ft, nil, t.enter)
+		body := append(t.takeFromTable(), returnCall(&ast.CallExpr{Fun: newID("f"), Args: passed}, ft, nil, t.enter)...)
 		if t.tailNodes() != nil {
 			body = append([]ast.Stmt{t.setTailCall(0)}, body...) // see tailPrologue
 		}

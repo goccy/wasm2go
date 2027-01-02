@@ -132,10 +132,6 @@ func translate(mainBuf *bytes.Buffer, m *Module, opts Options) (res Result, err 
 	for name, data := range res.AuxFiles {
 		treeIn[name] = data
 	}
-	synthSigs := map[string]gcasm.SynthSig{}
-	for name, sig := range res.OutlinedSigs {
-		synthSigs[name] = gcasm.SynthSig{Params: sig.Params, Result: sig.Result, Packed: sig.Packed}
-	}
 	if ovr != nil {
 		// A function that the loop of the recorded tail calls may call starts
 		// with what the translator put there (see codegen's tailPrologue).
@@ -146,7 +142,7 @@ func translate(mainBuf *bytes.Buffer, m *Module, opts Options) (res Result, err 
 			}
 		}
 	}
-	gcasmFiles, _, err := gcasm.Build(m, mainBuf.Bytes(), treeIn, opts.OutputImportPath, res.FusedSimd, res.Outlined, synthSigs, gcasm.Config{
+	gcasmFiles, _, err := gcasm.Build(m, mainBuf.Bytes(), treeIn, opts.OutputImportPath, res.FusedSimd, gcasm.Config{
 		AsmOverrides: ovr,
 		GoBodies:     res.GoBodies,
 		VectorAsm:    res.VectorAsm,

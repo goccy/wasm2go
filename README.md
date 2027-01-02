@@ -20,7 +20,7 @@ flowchart LR
 
 | Feature | What you get |
 |---|---|
-| **[Sandboxed memory](docs/security.md#memory-confinement)** | Linear memory lives in a guarded address-space reservation. An out-of-bounds access traps and never reaches host memory, with **zero per-access checks** for wasm32. (64-bit Linux, macOS and Windows) |
+| **[Sandboxed memory](docs/security.md#memory-confinement)** | Linear memory lives in a guarded address-space reservation. An out-of-bounds access traps and never reaches host memory, with **zero per-access checks** for wasm32. (64-bit Linux and macOS; [not yet safe on Windows](docs/security.md#memory-confinement)) |
 | **[Deny-by-default host access](docs/security.md#host-access)** | The guest starts with no files, no network, no environment and no process spawn. Each capability is one field you set. |
 | **[Deterministic CPU limits](docs/security.md#cpu-limits)** | A step budget stops a runaway guest after an exact amount of work; `Interrupt()` stops it from any goroutine. |
 | **[Copy-on-write instances](docs/memory-sharing.md)** | Snapshot an initialized instance once; every new instance maps it copy-on-write and re-runs nothing. An order of magnitude more instances fit in the same memory. |
