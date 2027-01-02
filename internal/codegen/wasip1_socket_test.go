@@ -16,6 +16,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // Scratch offsets of the socket tests.
@@ -761,6 +762,28 @@ func TestSocket_ConnectNotMadeAtOnce(t *testing.T) {
 	putIPAddr(m, sockAddrOff, "127.0.0.1", port)
 	if rc := w.Sock_connect_addr(m, fd, sockAddrOff, 0, 0); rc != -_wasiEINPROGRESS && rc != _wasiESUCCESS {
 		t.Fatalf("non-blocking connect rc=%d, want -EINPROGRESS or 0", rc)
+	}
+	// A refused one has ended also when another reader has taken the failure
+	// from SO_ERROR.
+	fd = openSocket(t, w, m, wasiSockFamilyIPv4, wasiSockTypeStream)
+	if rc := w.Fd_fdstat_set_flags(m, fd, wasiFdflagNonblock); rc != _wasiESUCCESS {
+		t.Fatalf("set O_NONBLOCK rc=%d", rc)
+	}
+	putIPAddr(m, sockAddrOff, "127.0.0.1", int32(nameOf(t, w, m, bound, 0).port))
+	if rc := w.Sock_connect_addr(m, fd, sockAddrOff, 0, 0); rc != -_wasiEINPROGRESS && rc != -_wasiECONNREFUSED {
+		t.Fatalf("non-blocking connect rc=%d, want -EINPROGRESS or -ECONNREFUSED", rc)
+	}
+	var again bool
+	var waited, taken, failed error
+	if errno := w.socketCall("test", entryOf(t, w, fd).hostSocket(), func(fd int) {
+		waited = hostWaitReady([]uintptr{uintptr(fd)}, []int{hostWantRoom}, []bool{false}, nil, time.Now().Add(waitLimit), -1)
+		_, taken = syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_ERROR)
+		again, failed = hostConnectDone(fd)
+	}); errno != _wasiESUCCESS || waited != nil || taken != nil {
+		t.Fatalf("errno=%d, poll: %v, SO_ERROR: %v", errno, waited, taken)
+	}
+	if again || failed == nil {
+		t.Fatalf("hostConnectDone = %v, %v, want a failure", again, failed)
 	}
 }
 

@@ -2,9 +2,11 @@ package codegen
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"testing"
 )
@@ -43,5 +45,70 @@ func TestStatusUmask(t *testing.T) {
 	}
 	if _, err := statusUmask(write("bad", "Umask:\t09\n")); err == nil || errors.Is(err, errors.ErrUnsupported) {
 		t.Fatalf("statusUmask of a malformed umask: %v, want a parse error", err)
+	}
+}
+
+// A connect of a Unix-domain socket that waits for room in the listener's
+// backlog, with a send timeout, goes on waiting after a signal of the host
+// process.
+func TestHostConnect_UnixAfterASignal(t *testing.T) {
+	if runtime.GOARCH == "386" || runtime.GOARCH == "s390x" {
+		t.Skip("package syscall connects through socketcall(2) here")
+	}
+	socket := func(flags int) int {
+		t.Helper()
+		fd, err := syscall.Socket(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC|flags, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := syscall.Close(fd); err != nil {
+				t.Error(err)
+			}
+		})
+		return fd
+	}
+	addr, path := wasiSockAddr{family: wasiSockFamilyUnix}, filepath.Join(t.TempDir(), "s")
+	listener, connecting := socket(0), socket(0)
+	if err := errors.Join(
+		hostBind(listener, addr, path),
+		hostListen(listener, 0),
+		hostConnect(socket(syscall.SOCK_NONBLOCK), addr, path), // takes the room there is
+		setHostSocketTimeout(connecting, true, waitLimit),
+	); err != nil {
+		t.Fatal(err)
+	}
+	thread, done := make(chan int, 1), make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		thread <- syscall.Gettid()
+		done <- hostConnect(connecting, addr, path)
+	}()
+	tid := <-thread
+	// The number of the system call the thread is blocked in, if it is.
+	for call := -1; call != hostSysConnect; {
+		select {
+		case err := <-done:
+			t.Fatalf("connect has not waited: %v", err)
+		default:
+		}
+		status, err := os.ReadFile(fmt.Sprintf("/proc/self/task/%d/syscall", tid))
+		if err != nil {
+			t.Skipf("the host does not tell what a thread is blocked in: %v", err)
+		}
+		if _, err := fmt.Sscan(string(status), &call); err != nil {
+			call = -1 // running
+		}
+	}
+	if err := syscall.Tgkill(os.Getpid(), tid, syscall.SIGURG); err != nil {
+		t.Fatal(err)
+	}
+	conn, _, err := syscall.Accept4(listener, syscall.SOCK_CLOEXEC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(within(t, "connect", done), syscall.Close(conn)); err != nil {
+		t.Fatal(err)
 	}
 }
