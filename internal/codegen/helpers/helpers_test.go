@@ -28,6 +28,18 @@ func newTestModule(memory []byte) *Module {
 	return m
 }
 
+// newSharedModule returns a module with a shared memory of 64 KiB that may grow to
+// ceiling bytes. It is allocated as generated New() does: memory.grow opens whole
+// pages of the host, and memory of the Go heap need not start at one.
+func newSharedModule(ceiling uint64) *Module {
+	m := newTestModule(nil)
+	m.maxMem, m.memShared = ceiling, true
+	m.memory = initLinearMemory(m, 65536, ceiling)
+	m.M = unsafe.Pointer(unsafe.SliceData(m.memory))
+	m.memSize.Store(65536)
+	return m
+}
+
 func TestMemoryGrowGeometric(t *testing.T) {
 	m := newTestModule(make([]byte, 65536)) // 1 page
 

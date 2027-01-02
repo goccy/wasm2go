@@ -343,12 +343,10 @@ func TestThreadSpawnM64(t *testing.T) {
 }
 
 // TestMemoryGrow64Shared: growing a shared memory64 must never reslice or
-// relocate the backing array — growth is a lone memSize store, and a grow
-// past the reserved ceiling fails with -1.
+// relocate the backing array — growth opens the new pages in place and stores
+// memSize, and a grow past the reserved ceiling fails with -1.
 func TestMemoryGrow64Shared(t *testing.T) {
-	m := newMemModuleM(3 * 65536) // ceiling: 3 pages reserved up front
-	m.memShared = true
-	m.memSize.Store(65536) // guest currently sees 1 page
+	m := newSharedModule(3 * 65536)
 
 	base := &m.memory[0]
 	if got := memoryGrow64(m, 1); got != 1 {

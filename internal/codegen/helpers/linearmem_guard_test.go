@@ -38,16 +38,6 @@ func newReservedModule(t *testing.T, minBytes uint64) *Module {
 	return m
 }
 
-// newSharedModule returns a module with a shared memory of one page that may grow
-// to ceiling bytes.
-func newSharedModule(ceiling uint64) *Module {
-	m := &Module{maxMem: ceiling, memMu: &sync.Mutex{}, memSize: &atomic.Uint64{}, threads: &threadPool{}, memShared: true}
-	m.memory = initLinearMemory(m, page, ceiling)
-	m.M = unsafe.Pointer(unsafe.SliceData(m.memory))
-	m.memSize.Store(page)
-	return m
-}
-
 func TestNewLinearMemoryIsGuarded(t *testing.T) {
 	m := newReservedModule(t, page)
 	if got, want := uint64(len(m.memReserve)), linearMemoryReserve; got != want {
