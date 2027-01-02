@@ -688,7 +688,7 @@ func (s *selector) leave(b *ssa.Block, out *block) {
 				to[c] = out.succs[i]
 			}
 		}
-		out.term = &inst{args: []*value{s.use(b.Control)}, write: func(w *writer, _ reg, a []reg) { w.table(a[0], to, def) }}
+		out.term = &inst{args: []*value{s.use(b.Control)}, temps: []regSet{intRegs}, write: func(w *writer, _ reg, a []reg) { w.table(a[0], a[1], to, def) }}
 	default:
 		s.fail("the block kind %v", b.Kind)
 	}
