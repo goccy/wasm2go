@@ -921,6 +921,17 @@ var controlWat = `(module
     (v128.store (i32.const 96) (v128.xor (local.get $v) (v128.load (local.get $to))))
     (i64.add (i64.load (i32.const 96)) (i64.load (i32.const 104))))
 
+  ;; Conditions as arguments: each is an i32 there.
+  (type $ofConditions (func (param i32 i32 i32) (result i32)))
+  (table funcref (elem $digits))
+  (func $digits (type $ofConditions)
+    (i32.add (i32.mul (local.get 0) (i32.const 100)) (i32.add (i32.mul (local.get 1) (i32.const 10)) (local.get 2))))
+  (func (export "conditions") (param $x i32) (result i32)
+    (v128.store (i32.const 0) (v128.not (v128.load (i32.const 0))))
+    (memory.fill (i32.const 112) (i32.eqz (local.get $x)) (i32.const 2))
+    (i32.add (i32.mul (i32.load (i32.const 112)) (i32.const 1000))
+      (call_indirect (type $ofConditions) (i32.lt_s (local.get $x) (i32.const 3)) (i32.eq (local.get $x) (i32.const 2)) (i32.const 7) (i32.const 0))))
+
   (func (export "trap") (param $x i32) (param $y i64) (result i64)
     (v128.store (i32.const 0) (v128.not (v128.const i64x2 5 6)))
     (if (i32.eq (local.get $x) (i32.const 3)) (then (unreachable)))
@@ -1037,7 +1048,7 @@ func TestVectorAsmVet(t *testing.T) {
 			name, wat string
 			vectorAsm int // functions
 		}{
-			{"control", strings.TrimSuffix(controlWat, ")") + farVectors() + ")", 20},
+			{"control", strings.TrimSuffix(controlWat, ")") + farVectors() + ")", 21},
 			{"operations", operations, len(operationNames)},
 			{"scalars", scalars, len(scalarNames)},
 		} {
@@ -1354,6 +1365,7 @@ func main() {
 			run(func() int64 { return $CALL{Trap}(x, y-1) })
 		}
 		fmt.Println("empty", $CALL{Empty}(x), "table", $CALL{Table}(x-1), $CALL{SameTarget}(x), "choices", $CALL{Choices}(x), "many locals", $CALL{ManyLocals}(x+1))
+		fmt.Println("conditions", $CALL{Conditions}(x))
 	}
 	for x := range int32(9) {
 		fmt.Println("wide table", $CALL{WideTable}(x-833), $CALL{WideTable}(x+4163-833), $CALL{WideTable}(4990+2*x-833), $CALL{WideTable}(-x-833))
@@ -1373,9 +1385,10 @@ func printTrap() {
 }
 `)
 	// $several, difference, loops, $callMixed, $callNothing, $mixed, $nothing, calls,
-	// globals, bulk, trap, empty, sameTarget, choices, table, wideTable and
-	// manyLocals, and $callSeveral, in which the body of $several replaces the call.
-	requireVectorAsm(t, 18, single, multi)
+	// globals, bulk, conditions, trap, empty, sameTarget, choices, table, wideTable
+	// and manyLocals, and $callSeveral, in which the body of $several replaces the
+	// call.
+	requireVectorAsm(t, 19, single, multi)
 }
 
 // TestVectorAsmFarVectors runs functions whose vectors are far from what their
