@@ -1040,6 +1040,7 @@ func buildPkg(
 				ModOffsets:   modOffs,
 				FusedSimd:    fused,
 				PortableSIMD: portable,
+				MixedBodies:  len(cfg.VectorAsm[arch.name]) > 0 || cfg.AsmOverrides != nil,
 			}
 			if calls {
 				opts.SimdCall = helperSig

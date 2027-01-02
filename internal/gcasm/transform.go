@@ -87,6 +87,10 @@ type TransformOptions struct {
 	// use. It resolves a helper to its parameter and result kinds and to
 	// the symbol the asm calls it by.
 	SimdCall func(sym string) (params, results []ArgKind, localSym string, ok bool)
+	// MixedBodies says that the output also has functions whose bodies do not
+	// come from Go's compiler. They may leave anything in R14 and X15, where
+	// the code of the compiler expects g and zero (amd64 only).
+	MixedBodies bool
 }
 
 // SpliceStats counts SIMD call-site outcomes of one function.
@@ -970,6 +974,9 @@ func Transform(fn *Fn, opts TransformOptions) (string, error) {
 				}
 				storeCallArgs(&b, cargs, maxOut)
 				fmt.Fprintf(&b, "\tCALL %s(SB)\n", localSym)
+				if usesX15 && opts.MixedBodies {
+					b.WriteString("\tPXOR X15, X15\n")
+				}
 				if hasRes {
 					loadCallResult(&b, *cres, maxOut)
 				}
@@ -1056,7 +1063,13 @@ func Transform(fn *Fn, opts TransformOptions) (string, error) {
 		if crossErr != nil {
 			return "", crossErr
 		}
-		if maxOut > 0 && indirectCallRe.MatchString(txt) {
+		indirect := indirectCallRe.MatchString(txt)
+		if indirect && opts.MixedBodies {
+			// The callee is a Go function: no wrapper of the compiler stands
+			// between, which would set these.
+			b.WriteString("\tMOVQ (TLS), R14\n\tXORPS X15, X15\n")
+		}
+		if maxOut > 0 && indirect {
 			// ABIInternal pass-through call (interface method / func
 			// value). Its stack-assigned arguments were stored by the
 			// captured code at outgoing offsets which the frame-shift
