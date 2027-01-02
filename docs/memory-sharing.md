@@ -65,7 +65,7 @@ size, and joins it to the first:
 | `JoinAgent(m, agent)` | makes `agent` one more agent of `m`'s instance: they share the memory's size and its wait queue, so the `memory.atomic.notify` of either ends the other's `memory.atomic.wait`, and their atomic operations take their locked forms |
 | `WaitNotify(m, addr)` | parks a wait of the host's on `addr`, which an agent's `memory.atomic.notify` (or `Notify`) ends, so that the host can wait for the agents together with events of its own |
 | `Notify(m, addr, count)` | ends up to `count` waits on `addr`, the agents' and the host's |
-| `EndAgents(m, end)` | ends every wait on the memory, the agents' (which panic with `end`, for the host to recover where it runs them) and the host's, as the instance's end does |
+| `EndAgents(m, end)` | ends every wait on the memory, the agents' (which panic with `end`, for the host to recover where it runs them) and the host's, as the instance's end does; a thread that the guest started ends with its wait, and nothing is left to recover |
 
 The slice that `Memory` returns for a shared memory is as long as the
 memory can grow. Where memory is a reservation, only the bytes below the
