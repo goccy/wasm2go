@@ -1,7 +1,8 @@
 ;; simd_scale_table.wat — a loop over blocks whose scale is an f32 table
 ;; entry the block's u16 names: table[u16(p)] * f32(s) splats onto a v128
 ;; product. The table (at 65536) holds whatever the module stores into it;
-;; it is no f16 conversion table.
+;; it is no f16 conversion table. A second loop scales the value of the
+;; iteration before.
 (module
   (memory (export "mem") 8)
   (func (export "settable") (param $i i32) (param $x f32)
@@ -28,4 +29,15 @@
         (local.set $q (i32.add (local.get $q) (i32.const 16)))
         (local.set $i (i32.sub (local.get $i) (i32.const 1)))
         (br_if $l (local.get $i))))
+    (v128.store (local.get $out) (local.get $acc)))
+  ;; horner(q, n, out, s): out = the polynomial in f32(s) whose n
+  ;; coefficients are the v128s from q on.
+  (func (export "horner") (param $q i32) (param $n i32) (param $out i32) (param $s i32)
+    (local $acc v128)
+    (loop $l
+      (local.set $acc
+        (f32x4.add (v128.load (local.get $q))
+          (f32x4.mul (local.get $acc) (f32x4.splat (f32.load (local.get $s))))))
+      (local.set $q (i32.add (local.get $q) (i32.const 16)))
+      (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
     (v128.store (local.get $out) (local.get $acc))))
