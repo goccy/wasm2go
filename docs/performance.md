@@ -29,9 +29,10 @@ queries, macOS on Apple Silicon, `go test -bench=. -benchtime=200ms`.
 
 ## SIMD
 
-`make benchmark` runs nine kernels of image processing, which one wasm module
-computes with SIMD instructions, in wazero 1.12.0, in wasmtime 45 (from Go) and
-translated. Medians of six runs on GitHub's runners, in µs:
+`make benchmark` runs the kernels of one wasm module in wazero 1.12.0, in
+wasmtime 45 (from Go) and translated: nine of image processing, which compute
+with SIMD instructions, and ten that compute without them. Medians of six runs
+of the nine on GitHub's runners, in µs:
 
 | Kernel | wazero, amd64 | wasmtime, amd64 | wasm2go, amd64 | wazero, arm64 | wasmtime, arm64 | wasm2go, arm64 |
 |---|---:|---:|---:|---:|---:|---:|
@@ -48,7 +49,9 @@ translated. Medians of six runs on GitHub's runners, in µs:
 
 amd64: Intel Xeon Platinum 8573C; arm64: `ubuntu-24.04-arm`. What the
 translator does for such functions is in
-[Large modules](large-modules.md#assembly-bodies).
+[Large modules](large-modules.md#assembly-bodies). The times of the ten kernels
+without SIMD are in the summaries of the workflow "Benchmark". The mean that the
+command prints is that of all 19.
 
 ## Build and lint time
 

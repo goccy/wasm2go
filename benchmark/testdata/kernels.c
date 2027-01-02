@@ -1,10 +1,15 @@
 // What programs that convert images spend their time in. Each function takes the
 // number of times that it goes over the pictures that setup has made.
 //
-// Compiled to kernels.wasm with
+// Compiled to kernels.wasm, together with scalar.c, with
 //
-//	clang --target=wasm32 -O3 -msimd128 -nostdlib -fno-builtin \
-//		-Wl,--no-entry -Wl,--strip-all -o kernels.wasm kernels.c
+//	clang --target=wasm32 -O3 -fno-builtin -msimd128 -c kernels.c
+//	clang --target=wasm32 -O3 -fno-builtin -c scalar.c
+//	clang --target=wasm32 -O3 -nostdlib -Wl,--no-entry -Wl,--strip-all \
+//		-o kernels.wasm kernels.o scalar.o
+//
+// The last one runs wasm-opt if it is in the PATH. The file here is of clang
+// 22.1.0 of wasi-sdk and of version 129 of wasm-opt.
 
 #include <stdint.h>
 #include <wasm_simd128.h>
@@ -26,6 +31,7 @@ static struct {
 	int16_t levels[H * W];
 	uint32_t last, places, costs;
 } results;
+extern uint32_t answer; // of the functions in scalar.c
 
 // setup makes the pictures: smooth, with some noise.
 EXPORT(setup) void setup(void) {
@@ -49,7 +55,7 @@ EXPORT(setup) void setup(void) {
 
 // sum returns a sum of what all of the functions wrote.
 EXPORT(sum) uint32_t sum(void) {
-	uint32_t total = 0;
+	uint32_t total = answer;
 	for (uint32_t i = 0; i < sizeof results / 4; i++) {
 		total = (total ^ ((const uint32_t *)&results)[i]) * 1664525;
 		total ^= total >> 15;
