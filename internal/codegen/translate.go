@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/goccy/wasm2go/internal/asmhost"
 	"github.com/goccy/wasm2go/internal/codegen/sharedimage"
@@ -138,7 +139,9 @@ type Options struct {
 	// dispatch shape. Exports whose names match `<prefix><svc>_<mt>`
 	// (svc and mt decimal integers) are emitted as standalone
 	// `Inv_<svc>_<mt>` functions so the Go linker can prune unused
-	// ones. Exports that do not match the prefix get the usual
+	// ones. They must have the type (i32, i32) -> i64, with i64
+	// parameters if the memory is 64-bit, and no two of them the same
+	// two numbers. Exports that do not match the prefix get the usual
 	// per-export method. An empty prefix disables bulk dispatch.
 	BulkExportPrefix string
 	// EntryExports narrows the export root set for whole-function
@@ -270,6 +273,9 @@ type Result struct {
 	// VectorAsm has the assembly of functions that compute with vectors, by GOARCH
 	// and index.
 	VectorAsm map[string]map[uint32]*vecasm.Func
+	// Notes has what the caller should know of a translation that succeeded,
+	// such as an option that had no effect, each in one line.
+	Notes []string
 }
 
 // Translate parses helpers, walks the module, and emits Go source for
@@ -289,8 +295,8 @@ type Result struct {
 // Options.EntryExports doc comment for the empty-slice vs nil
 // distinction.
 func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
-	if opts.Package == "" {
-		return Result{}, fmt.Errorf("wasm2go: Options.Package is required")
+	if !token.IsIdentifier(opts.Package) || opts.Package == "_" {
+		return Result{}, fmt.Errorf("wasm2go: Options.Package is %q, which is no name of a Go package", opts.Package)
 	}
 	lower.SetNoInlineExports(m, opts.NoInlineExports)
 	// Auto-derive the multi-package decision from the total wasm
@@ -307,6 +313,13 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	autoMultiPackage := totalBodyBytes > threshold
 	if opts.OutputImportPath == "" && (autoMultiPackage || opts.DWARFLines) {
 		return Result{}, fmt.Errorf("wasm2go: Options.OutputImportPath is required for an output of several packages and with DWARFLines")
+	}
+	// The characters that compilers refuse; see "Import declarations" in the Go
+	// specification.
+	if autoMultiPackage && strings.ContainsFunc(opts.OutputImportPath, func(r rune) bool {
+		return !unicode.IsGraphic(r) || unicode.IsSpace(r) || strings.ContainsRune("!\"#$%&'()*,:;<=>?[\\]^`{|}\uFFFD", r)
+	}) {
+		return Result{}, fmt.Errorf("wasm2go: Options.OutputImportPath %q has a character that Go does not allow in an import path", opts.OutputImportPath)
 	}
 
 	t := &translator{
@@ -495,7 +508,7 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	}
 
 	// BulkExportPrefix with zero matches is almost always a typo;
-	// surface a warning so the caller can fix it instead of silently
+	// note it so the caller can fix it instead of silently
 	// getting back the per-export wrapper for every export.
 	if opts.BulkExportPrefix != "" {
 		any := false
@@ -509,7 +522,7 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 			}
 		}
 		if !any {
-			fmt.Fprintf(os.Stderr, "wasm2go: BulkExportPrefix %q matched zero exports\n", opts.BulkExportPrefix)
+			t.note("BulkExportPrefix %q matched zero exports", opts.BulkExportPrefix)
 		}
 	}
 
@@ -518,7 +531,9 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 		// auto-derived mode — it is what lets the partitioner bin-pack
 		// on byte budget alone without paying for the call-graph DAG
 		// constraint.
-		return t.translateLinknameMulti()
+		res, err := t.translateLinknameMulti()
+		res.Notes = t.notes
+		return res, err
 	}
 
 	out := &ast.File{Name: newID(opts.Package)}
@@ -687,6 +702,7 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 	if err := appendByteOrderFiles(res.Files, "", opts.Package, "_", bodyDecls); err != nil {
 		return Result{}, err
 	}
+	res.Notes = t.notes
 	res.FusedSimd = t.FusedTrees()
 	res.GoBodies = t.goBodies
 	res.VectorAsm = t.vectorAsm
@@ -695,6 +711,11 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 		return Result{}, err
 	}
 	return res, nil
+}
+
+// note adds a line to Result.Notes.
+func (t *translator) note(format string, args ...any) {
+	t.notes = append(t.notes, fmt.Sprintf(format, args...))
 }
 
 // emitGlobalsSnapshot emits SaveGlobals/RestoreGlobals over the module's
@@ -976,6 +997,8 @@ type translator struct {
 	// goBodies collects Result.GoBodies, and vectorAsm Result.VectorAsm.
 	goBodies  map[uint32]bool
 	vectorAsm map[string]map[uint32]*vecasm.Func
+	// notes collects Result.Notes.
+	notes []string
 	// operations has the functions for single operations, and operationOrder their
 	// keys as they were made (see operations.go).
 	operations     map[operationKey]*ssa.Func
@@ -3560,10 +3583,10 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32) (body *ast.BlockStmt, err
 	}
 	if !fixpointReached {
 		// The fixpoint cap is generous; hitting it almost always means
-		// a pass is oscillating, so surface a warning rather than
+		// a pass is oscillating, so note it rather than
 		// silently shipping a sub-optimal SSA. Cosmetic — the body
 		// emits correctly either way.
-		fmt.Fprintf(os.Stderr, "wasm2go: SSA fixpoint cap reached at function %s\n", t.funcName(funcIdx))
+		t.note("SSA fixpoint cap reached at function %s", t.funcName(funcIdx))
 	}
 	// Bounds-check coalescing for v128 load groups. After the fixpoint
 	// so the address expressions it groups on are in their final
@@ -4120,15 +4143,9 @@ func (t *translator) propagatingEntryStmts() []ast.Stmt {
 func (t *translator) emitOneExportFunc(w wexpEntry) ast.Decl {
 	call := t.callFunc(w.funcIndex, []ast.Expr{newID("m"), newID("l0"), newID("l1")})
 	body := &ast.BlockStmt{List: t.buildSafeInvokeBody(call, t.trapUncaught(w.funcIndex))}
-	// The (req_ptr, req_len) pair is pointer-width: i32 on wasm32, i64
-	// on a memory64 module (a C export declares them void*/size_t).
-	ptrType := "int32"
-	if t.mod.Memory64() {
-		ptrType = "int64"
-	}
 	params := &ast.FieldList{List: []*ast.Field{
 		{Names: []*ast.Ident{newID("m")}, Type: t.moduleType()},
-		{Names: []*ast.Ident{newID("l0"), newID("l1")}, Type: newID(ptrType)},
+		{Names: []*ast.Ident{newID("l0"), newID("l1")}, Type: goTypeOf(t.mod.FuncTypeOf(w.funcIndex).Params[0])},
 	}}
 	results := &ast.FieldList{List: []*ast.Field{
 		{Names: []*ast.Ident{newID("packed")}, Type: newID("int64")},
@@ -4147,22 +4164,14 @@ func (t *translator) emitOneExportFunc(w wexpEntry) ast.Decl {
 // Exports whose names do not match Options.BulkExportPrefix get one
 // direct method each (e.g. `Initialize`, `WasmAlloc`, `WasmFree`).
 //
-// Exports that do match the bulk-export naming convention are grouped
-// into a single dispatch helper instead of one method each:
-//
-//	func (m *Module) InvokeExport(svc, mt int32, l0, l1 int32) int64
-//
-// The helper switches on `(svc<<32 | mt)` and tail-calls the
-// corresponding fnN. This consolidates a potentially huge wrapper batch
-// into one compact function, sidesteps duplicate-method-name risks from
-// the export-name mangler, and gives the consumer a single entry point
-// keyed by (svc, mt). When Options.PerExportDispatch is true the
-// consolidated switch is replaced with one standalone Inv_<svc>_<mt>
-// function per bulk export so the linker can prune unused ones.
+// Exports that do match get one function Inv_<svc>_<mt> each, so the
+// linker can prune unused ones (see emitOneExportFunc). It is an error
+// if one has another type than such a function, or if two give one.
 func (t *translator) emitExportWrappers() ([]exportFunc, []ast.Decl, error) {
 	var exports []exportFunc
 	var out []ast.Decl
 	var wexports []wexpEntry
+	bulkNames := map[[2]int32]string{} // the export of each (svc, mt)
 	var entryExports map[string]bool
 	if t.opts.EntryExports != nil {
 		entryExports = make(map[string]bool, len(t.opts.EntryExports))
@@ -4190,6 +4199,20 @@ func (t *translator) emitExportWrappers() ([]exportFunc, []ast.Decl, error) {
 			continue
 		}
 		if svc, mt, ok := parseBulkExportName(exp.Name, t.opts.BulkExportPrefix); ok {
+			// The (req_ptr, req_len) pair is pointer-width: i32 on wasm32, i64
+			// on a memory64 module (a C export declares them void*/size_t).
+			ptr := wasm.ValI32
+			if t.mod.Memory64() {
+				ptr = wasm.ValI64
+			}
+			if ft := t.mod.FuncTypeOf(exp.Index); !slices.Equal(ft.Params, []wasm.ValType{ptr, ptr}) || !slices.Equal(ft.Results, []wasm.ValType{wasm.ValI64}) {
+				return nil, nil, fmt.Errorf("export %q: with the bulk export prefix %q it must have the type (%s, %s) -> i64", exp.Name, t.opts.BulkExportPrefix, ptr, ptr)
+			}
+			pair := [2]int32{svc, mt}
+			if other, ok := bulkNames[pair]; ok {
+				return nil, nil, fmt.Errorf("exports %q and %q: both would be the function Inv_%d_%d", other, exp.Name, svc, mt)
+			}
+			bulkNames[pair] = exp.Name
 			wexports = append(wexports, wexpEntry{svc: svc, mt: mt, funcIndex: exp.Index})
 			continue
 		}

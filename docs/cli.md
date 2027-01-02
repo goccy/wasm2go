@@ -9,12 +9,15 @@ wasm2go -dump -i module.wasm
 The output shape (single file or package chain, data sidecar, WASI
 runtime) is derived from the input.
 
+What you should know of a translation that succeeded, such as an option that had
+no effect, is written to stderr. In a library it is `Result.Notes`.
+
 ## Input and output
 
 | Flag | Description |
 |---|---|
 | `-i` | Input wasm file (default: stdin). |
-| `-o` | Output Go file (default: `module.go` in `-out-dir`, or stdout without `-out-dir`). Single-file output only. |
+| `-o` | Output Go file (default: `module.go` in `-out-dir`, or stdout without `-out-dir`). Single-file output only. It is an error if one of the files written beside it has the same name, such as `decls.go`. Take a name ending in `.go` to which Go gives no meaning, unlike `x_test.go` and `x_linux.go`. |
 | `-out-dir` | Output directory. Required when the function bodies exceed 1 MiB. Existing files are overwritten but never removed: generate into an empty directory with a new version of wasm2go, and when the module has grown past that size, since a file it no longer writes would still be built. |
 | `-pkg` | Go package name (default: `wasm2go`). |
 | `-import` | Go import path of the generated package (default: that of the output directory in its module). Used only for the output of several packages, which import each other, and with `-dwarf-lines`. |
@@ -25,7 +28,7 @@ runtime) is derived from the input.
 | Flag | Description |
 |---|---|
 | `-entry-exports` | Comma-separated exports that are dead-code-elimination roots; `NONE` for none. Also limits the per-export wrappers, and gives a named exported global, table, memory or tag an accessor. |
-| `-bulk-export-prefix` | Emit exports matching `<prefix><svc>_<mt>` as standalone `Inv_<svc>_<mt>` functions, so the linker drops unused ones. |
+| `-bulk-export-prefix` | Emit exports matching `<prefix><svc>_<mt>` as standalone `Inv_<svc>_<mt>` functions, so the linker drops unused ones. Each must have the type (i32, i32) -> i64, or (i64, i64) -> i64 with a 64-bit memory, and a pair of numbers of its own. |
 | `-keep-dead-funcs` | Disable dead-code elimination. |
 
 ## Sandbox

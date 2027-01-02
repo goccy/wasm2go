@@ -11,11 +11,10 @@ import (
 // bodyValidator finds out whether the body of a function is valid, with the
 // algorithm that the appendix of the specification describes: it follows the
 // types of the operands on the stack. It lets some things pass that the
-// specification refuses and that do no harm: a function that ref.func refers to
-// and that nothing outside the functions names, segments of data without their
-// count, integers of more bytes than they may have, a typed reference in the
-// place of another reference (see isSubtypeOf), and a local that has a typed
-// reference and is read before it is set.
+// specification refuses and that do no harm: segments of data without their
+// count, a heap type without an index in more than one byte, a typed reference
+// in the place of another reference (see isSubtypeOf), and a local that has a
+// typed reference and is read before it is set.
 type bodyValidator struct {
 	m      *validator
 	r      *InstrReader
@@ -108,8 +107,8 @@ func (v *bodyValidator) u32() uint32 {
 func (v *bodyValidator) readLocals(params []ValType) {
 	end := uint64(0)
 	add := func(n uint32, t ValType) {
-		if end += uint64(n); end > math.MaxUint32 {
-			v.failf("more than %d locals", uint32(math.MaxUint32))
+		if end += uint64(n); end > maxLocals {
+			v.failf("more than %d locals", maxLocals)
 		}
 		v.locals = append(v.locals, localRun{end, t})
 	}
@@ -219,8 +218,12 @@ func (v *bodyValidator) labelTypes(label uint32) []ValType {
 }
 
 func (v *bodyValidator) blockType() FuncType {
+	start := v.r.Pos()
 	n, err := v.r.ReadS33()
 	v.fail(err)
+	if n < 0 && v.r.Pos() > start+1 {
+		v.failf("a block type without an index in more than one byte")
+	}
 	switch {
 	case v.err != nil || n == -0x40:
 		return FuncType{}
@@ -232,7 +235,7 @@ func (v *bodyValidator) blockType() FuncType {
 		_, err := v.m.readHeapType(v.r)
 		v.fail(err)
 	}
-	if n < -0x40 || !t.isNumber() && !t.IsRef() {
+	if !t.isNumber() && !t.IsRef() {
 		v.failf("unknown block type %d", n)
 	}
 	return FuncType{Results: []ValType{t}}
@@ -468,7 +471,11 @@ func (v *bodyValidator) instr(op byte) {
 		}
 		v.push(ValI32)
 	case OpRefFunc:
-		v.funcAt(v.u32())
+		fn := v.u32()
+		v.funcAt(fn)
+		if !v.m.declaredFuncs[fn] {
+			v.failf("no export, element or global names the function %d", fn)
+		}
 		v.push(ValFuncref)
 	case OpPrefixFC:
 		v.extended(v.u32())

@@ -96,6 +96,7 @@ type inlineAnalysis struct {
 
 // inlineAnalysisCache maps *wasm.Module → *inlineAnalysis. LowerFunction
 // is called once per function of the same module; the scan runs once.
+// Forget removes an entry of this map and of noInlineExports.
 var inlineAnalysisCache sync.Map
 
 // noInlineExports maps *wasm.Module → map[string]bool of export names
@@ -112,6 +113,12 @@ func SetNoInlineExports(mod *wasm.Module, names []string) {
 		set[n] = true
 	}
 	noInlineExports.Store(mod, set)
+	inlineAnalysisCache.Delete(mod)
+}
+
+// Forget drops what is kept for mod. Call it once mod is translated.
+func Forget(mod *wasm.Module) {
+	noInlineExports.Delete(mod)
 	inlineAnalysisCache.Delete(mod)
 }
 

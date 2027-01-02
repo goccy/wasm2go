@@ -95,8 +95,8 @@ type memLoop struct {
 // memLoopInfo answers the loop questions of "Loop entry checks" for one
 // function.
 type memLoopInfo struct {
-	entry *ssa.Block
-	idom  map[ssa.BlockID]*ssa.Block
+	entry     *ssa.Block
+	dominates func(a, b *ssa.Block) bool
 	// innermost is the smallest loop each block of a loop belongs to.
 	innermost map[ssa.BlockID]*memLoop
 	// reached caches memReachedFirst's walk per loop header and block.
@@ -105,8 +105,8 @@ type memLoopInfo struct {
 
 // newMemLoopInfo finds f's natural loops: one per header, the target of
 // the back edges (an edge whose target dominates its source) into it.
-func newMemLoopInfo(f *ssa.Func, idom map[ssa.BlockID]*ssa.Block) *memLoopInfo {
-	li := &memLoopInfo{entry: f.Entry, idom: idom, innermost: map[ssa.BlockID]*memLoop{}, reached: map[[2]ssa.BlockID]bool{}}
+func newMemLoopInfo(f *ssa.Func) *memLoopInfo {
+	li := &memLoopInfo{entry: f.Entry, dominates: ssa.Dominance(f), innermost: map[ssa.BlockID]*memLoop{}, reached: map[[2]ssa.BlockID]bool{}}
 	loops := map[ssa.BlockID]*memLoop{}
 	var order []*memLoop
 	for _, b := range f.Blocks {
@@ -146,21 +146,6 @@ func newMemLoopInfo(f *ssa.Func, idom map[ssa.BlockID]*ssa.Block) *memLoopInfo {
 		}
 	}
 	return li
-}
-
-// dominates reports whether a dominates b.
-func (li *memLoopInfo) dominates(a, b *ssa.Block) bool {
-	for x := b; x != nil; {
-		if x == a {
-			return true
-		}
-		up := li.idom[x.ID]
-		if up == x {
-			return false
-		}
-		x = up
-	}
-	return false
 }
 
 // memStrideOf reports whether v, a plain memory64 access with a run-time

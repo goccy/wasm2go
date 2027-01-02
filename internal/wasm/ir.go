@@ -360,6 +360,10 @@ type Module struct {
 	NumImportedMems    uint32
 	NumImportedGlobals uint32
 	NumImportedTags    uint32
+
+	// declaredFuncs are the functions that ref.func may name: those that an
+	// export, an element or the value of a global does.
+	declaredFuncs map[uint32]bool
 }
 
 // FuncImport returns the import of the function at the given function

@@ -843,26 +843,76 @@ func TestBackEdges(t *testing.T) {
 	}
 }
 
+// randomFunc returns a function of a few empty blocks with random edges, some
+// blocks of which may be unreachable.
+func randomFunc(rnd *rand.Rand) *Func {
+	b := NewFuncBuilder("random", FuncSig{})
+	blocks := make([]*Block, 2+rnd.IntN(12))
+	for i := range blocks {
+		blocks[i] = b.NewBlock(BlockPlain)
+	}
+	b.SetEntry(blocks[0])
+	for i, blk := range blocks {
+		if i+1 < len(blocks) && rnd.IntN(8) > 0 {
+			AddEdge(blk, blocks[i+1])
+		}
+		for rnd.IntN(3) == 0 {
+			AddEdge(blk, blocks[rnd.IntN(len(blocks))])
+		}
+	}
+	return b.Func()
+}
+
+// A block dominates another one if that cannot be reached without it.
+func TestDominance(t *testing.T) {
+	// reachable returns the blocks that the entry reaches without passing
+	// the block without.
+	reachable := func(f *Func, without *Block) map[*Block]bool {
+		seen := map[*Block]bool{}
+		for work := []*Block{f.Entry}; len(work) > 0; {
+			b := work[0]
+			work = work[1:]
+			if b == without || seen[b] {
+				continue
+			}
+			seen[b] = true
+			for _, e := range b.Succs {
+				work = append(work, e.Block)
+			}
+		}
+		return seen
+	}
+	rnd := rand.New(rand.NewPCG(3, 4))
+	irreducible, unreachable := 0, 0
+	for range 2000 {
+		f := randomFunc(rnd)
+		dominates, all := Dominance(f), reachable(f, nil)
+		for _, a := range f.Blocks {
+			without := reachable(f, a)
+			for _, b := range f.Blocks {
+				if got, want := dominates(a, b), a == b || all[b] && !without[b]; got != want {
+					t.Fatalf("b%d dominates b%d: got %v, want %v in\n%s", a.ID, b.ID, got, want, FuncString(f))
+				}
+			}
+		}
+		if !IsReducible(f) {
+			irreducible++
+		}
+		if len(all) < len(f.Blocks) {
+			unreachable++
+		}
+	}
+	if irreducible == 0 || unreachable == 0 {
+		t.Errorf("%d functions were irreducible, %d had an unreachable block; want some of each", irreducible, unreachable)
+	}
+}
+
 // The innermost loops are the natural loops without the header of another one.
 func TestInnermostLoops(t *testing.T) {
 	rnd := rand.New(rand.NewPCG(1, 2))
 	nested := 0
 	for range 2000 {
-		b := NewFuncBuilder("random", FuncSig{})
-		blocks := make([]*Block, 2+rnd.IntN(12))
-		for i := range blocks {
-			blocks[i] = b.NewBlock(BlockPlain)
-		}
-		b.SetEntry(blocks[0])
-		for i, blk := range blocks {
-			if i+1 < len(blocks) && rnd.IntN(8) > 0 {
-				AddEdge(blk, blocks[i+1])
-			}
-			for rnd.IntN(3) == 0 {
-				AddEdge(blk, blocks[rnd.IntN(len(blocks))])
-			}
-		}
-		f := b.Func()
+		f := randomFunc(rnd)
 		idom := Dominators(f)
 		bodies := map[*Block]map[*Block]bool{} // by the header
 		for _, e := range BackEdges(f) {

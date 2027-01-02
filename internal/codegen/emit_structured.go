@@ -25,7 +25,7 @@ import (
 // loopInfo describes one natural loop.
 type loopInfo struct {
 	header *ssa.Block
-	body   map[ssa.BlockID]bool
+	body   map[ssa.BlockID]*ssa.Block
 	// follow is the single block control flows to on loop exit, or
 	// nil when the loop is left only by `return` from inside.
 	follow *ssa.Block
@@ -139,25 +139,21 @@ func (em *ssaEmitter) emitStructured(f *ssa.Func) (*ast.BlockStmt, bool) {
 // exit, so exit analysis ignores it.
 func blocksReachingRet(f *ssa.Func) map[ssa.BlockID]bool {
 	reach := map[ssa.BlockID]bool{}
-	changed := true
-	for changed {
-		changed = false
-		for _, b := range f.Blocks {
-			if reach[b.ID] {
-				continue
-			}
-			if b.Kind == ssa.BlockRet {
-				reach[b.ID] = true
-				changed = true
-				continue
-			}
-			for _, e := range b.Succs {
-				if reach[e.Block.ID] {
-					reach[b.ID] = true
-					changed = true
-					break
-				}
-			}
+	var work []*ssa.Block
+	for _, b := range f.Blocks {
+		if b.Kind == ssa.BlockRet {
+			work = append(work, b)
+		}
+	}
+	for len(work) > 0 {
+		b := work[len(work)-1]
+		work = work[:len(work)-1]
+		if reach[b.ID] {
+			continue
+		}
+		reach[b.ID] = true
+		for _, e := range b.Preds {
+			work = append(work, e.Block)
 		}
 	}
 	return reach
@@ -171,7 +167,7 @@ func analyzeLoops(f *ssa.Func) map[ssa.BlockID]*loopInfo {
 		src, hdr := e[0], e[1]
 		li := loops[hdr.ID]
 		if li == nil {
-			li = &loopInfo{header: hdr, body: map[ssa.BlockID]bool{hdr.ID: true}}
+			li = &loopInfo{header: hdr, body: map[ssa.BlockID]*ssa.Block{hdr.ID: hdr}}
 			loops[hdr.ID] = li
 		}
 		// Natural loop body: hdr plus every block that reaches the
@@ -180,10 +176,10 @@ func analyzeLoops(f *ssa.Func) map[ssa.BlockID]*loopInfo {
 		for len(work) > 0 {
 			b := work[len(work)-1]
 			work = work[:len(work)-1]
-			if li.body[b.ID] {
+			if li.body[b.ID] != nil {
 				continue
 			}
-			li.body[b.ID] = true
+			li.body[b.ID] = b
 			for _, pe := range b.Preds {
 				work = append(work, pe.Block)
 			}
@@ -197,10 +193,9 @@ func analyzeLoops(f *ssa.Func) map[ssa.BlockID]*loopInfo {
 	// does not count toward the exit set.
 	for _, li := range loops {
 		exits := map[ssa.BlockID]*ssa.Block{}
-		for id := range li.body {
-			b := blockByID(f, id)
+		for _, b := range li.body {
 			for _, se := range b.Succs {
-				if li.body[se.Block.ID] {
+				if li.body[se.Block.ID] != nil {
 					continue
 				}
 				if !reachRet[se.Block.ID] {
@@ -225,15 +220,6 @@ func analyzeLoops(f *ssa.Func) map[ssa.BlockID]*loopInfo {
 		}
 	}
 	return loops
-}
-
-func blockByID(f *ssa.Func, id ssa.BlockID) *ssa.Block {
-	for _, b := range f.Blocks {
-		if b.ID == id {
-			return b
-		}
-	}
-	return nil
 }
 
 func (se *structEmitter) region(b, stop *ssa.Block) ([]ast.Stmt, bool) {

@@ -119,6 +119,9 @@ func main() {
 	if err != nil {
 		fail("translate: %v", err)
 	}
+	for _, note := range res.Notes {
+		fmt.Fprintln(os.Stderr, "wasm2go:", note)
+	}
 	if err := writeOutput(*out, *outDir, wantsMulti, code.Bytes(), res); err != nil {
 		fail("write output: %v", err)
 	}
@@ -192,14 +195,22 @@ func writeOutput(out, outDir string, multi bool, code []byte, res transpile.Resu
 		_, err := os.Stdout.Write(code)
 		return err
 	}
+	// The code of one package has companions, too: the pure fallback, the
+	// assembly, the files of a platform.
+	companions := []map[string][]byte{res.Files, res.Sidecars, res.AuxFiles}
 	if main != "" {
+		for _, files := range companions {
+			for name := range files {
+				if strings.EqualFold(name, filepath.Base(main)) { // Go refuses names that differ in case only
+					return fmt.Errorf("the output has another file %s beside %s, which needs another name", name, main)
+				}
+			}
+		}
 		if err := os.WriteFile(main, code, 0666); err != nil {
 			return err
 		}
 	}
-	// The code of one package has companions, too: the pure fallback, the
-	// assembly, the files of a platform.
-	for _, files := range []map[string][]byte{res.Files, res.Sidecars, res.AuxFiles} {
+	for _, files := range companions {
 		for name, data := range files {
 			p := filepath.Join(dir, name)
 			if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {

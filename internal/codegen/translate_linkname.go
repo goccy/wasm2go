@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"fmt"
 	"go/ast"
+	"go/build"
 	"go/format"
 	"go/token"
+	"io"
 	"path"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/goccy/wasm2go/internal/asmhost"
 	"github.com/goccy/wasm2go/internal/wasm"
@@ -27,7 +30,8 @@ import (
 //	...
 //	pN/pN.go
 //	<package>.go        — main: New(), exports, InvokeExport (also uses
-//	                      //go:linkname for cross-chunk dispatch)
+//	                      //go:linkname for cross-chunk dispatch); see
+//	                      mainFileName
 //
 // Each chunk file declares `import _ "unsafe"` and one //go:linkname forward
 // per cross-chunk function it references. The chunks still chain via blank
@@ -321,12 +325,9 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 		mainFile.Decls = append(mainFile.Decls, decl)
 	}
 	mainFile.Decls = append(mainFile.Decls, mainDecls...)
-	{
-		buf := &bytes.Buffer{}
-		if err := writeOutputFile(buf, t.fset, mainFile); err != nil {
-			return Result{}, fmt.Errorf("format main: %w", err)
-		}
-		files[t.opts.Package+".go"] = buf.Bytes()
+	mainBuf := &bytes.Buffer{}
+	if err := writeOutputFile(mainBuf, t.fset, mainFile); err != nil {
+		return Result{}, fmt.Errorf("format main: %w", err)
 	}
 
 	// Main-file alias.go — bare //go:linkname aliases only (no asm
@@ -336,6 +337,7 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
+	files[mainFileName(t.opts.Package, mainAlias)] = mainBuf.Bytes()
 	for rel, content := range mainAlias {
 		files[rel] = content
 	}
@@ -385,6 +387,25 @@ func (t *translator) translateLinknameMulti() (Result, error) {
 		return Result{}, err
 	}
 	return res, nil
+}
+
+// mainFileName returns the name of the main file of the package pkg: pkg.go, or
+// module.go where Go would not always build the former (x_wasm.go, x_test.go)
+// or one of others, the package's other files, has that name.
+func mainFileName(pkg string, others map[string][]byte) string {
+	name := pkg + ".go"
+	// Builds for no platform, so no file that is for a certain one.
+	ctxt := build.Context{OpenFile: func(string) (io.ReadCloser, error) {
+		return io.NopCloser(strings.NewReader("package p")), nil
+	}}
+	built, err := ctxt.MatchFile("", name)
+	for other := range others {
+		built = built && !strings.EqualFold(other, name) // Go refuses names that differ in case only
+	}
+	if err != nil || !built || strings.HasSuffix(name, "_test.go") {
+		return "module.go"
+	}
+	return name
 }
 
 // formatAliasFile renders a per-package alias file from a given list

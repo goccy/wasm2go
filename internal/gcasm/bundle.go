@@ -46,6 +46,8 @@ type BuildStats struct {
 	// AsmOverrides counts functions whose feature bodies came from
 	// the project's assembly-override manifest (see asmoverride.go).
 	AsmOverrides int
+	// Notes has a line for each override that an architecture does not use.
+	Notes []string
 }
 
 // fnSym matches generated function symbols: fn0 (single-package,
@@ -128,6 +130,11 @@ func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importP
 		afns, adatas, cerr := captureArch(dir, importPath+"/...", spec.name, pkgPaths...)
 		if cerr != nil {
 			return nil, nil, fmt.Errorf("capture %s: %w", spec.name, cerr)
+		}
+		if len(mainSrc) == 0 {
+			// Of several packages, the root one has no translated function, but
+			// those for the exports, which can have the name of one.
+			afns = slices.DeleteFunc(afns, func(f *Fn) bool { return !strings.HasPrefix(f.Name, importPath+"/") })
 		}
 		adm := map[string]*DataSym{}
 		for _, d := range adatas {
@@ -291,6 +298,9 @@ func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importP
 			asmByPkg[rel][spec.name] = asm
 			declsByPkg[rel][spec.name] = pd
 			helpers = append(helpers, pd.helpers...)
+		}
+		if i > 0 {
+			stats.Notes = append(stats.Notes, archStats.Notes...)
 		}
 		if !asmhost.Plan9AsmPathSafe(importPath) {
 			continue // the assembly calls none by its name
@@ -974,7 +984,7 @@ func buildPkg(
 			goBodies[name] = name
 			stats.Fallback++
 			if ov != nil {
-				fmt.Fprintf(os.Stderr, "wasm2go: assembly override %s (%s) is not used: the function has no lowered assembly body to go with it\n", ov.Export, arch.name)
+				stats.Notes = append(stats.Notes, fmt.Sprintf("assembly override %s (%s) is not used: the function has no lowered assembly body to go with it", ov.Export, arch.name))
 			}
 		}
 		if own != nil && ov == nil {

@@ -424,7 +424,7 @@ func (em *ssaEmitter) memGuardCoverage(f *ssa.Func) memPlans {
 		return memPlans{}
 	}
 	idom := ssa.Dominators(f)
-	loopInfo := newMemLoopInfo(f, idom)
+	loopInfo := newMemLoopInfo(f)
 	loops := map[ssa.BlockID]*memLoopEntry{}
 	children := map[ssa.BlockID][]*ssa.Block{}
 	for _, b := range f.Blocks {

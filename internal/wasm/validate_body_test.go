@@ -1,6 +1,7 @@
 package wasm_test
 
 import (
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -27,7 +28,7 @@ var (
 //	tables    0: funcref, 1: externref, 2: funcref with i64 indexes
 //	globals   0: i32, 1: mutable i64
 //	tags      0: of the type 4
-//	segments  0 of funcref elements, 0 of data
+//	segments  0 of a funcref element, the function 1, 0 of data
 func parseBody(memory []byte, code ...byte) error {
 	body := slices.Concat([]byte{2, 1, i64, 2, f32}, code)
 	_, err := parseBytes(buildModule(
@@ -38,7 +39,7 @@ func parseBody(memory []byte, code ...byte) error {
 		memory,
 		encodeSection(13, []byte{1, 0, 4}),
 		encodeSection(6, []byte{2, i32, 0, 0x41, 0, 0x0b, i64, 1, 0x42, 0, 0x0b}),
-		encodeSection(9, []byte{1, 1, 0, 1, 0}),
+		encodeSection(9, []byte{1, 1, 0, 1, 1}),
 		encodeSection(12, []byte{1}),
 		encodeSection(10, slices.Concat([]byte{1}, encodeLEB128U32(uint32(len(body))), body)),
 		encodeSection(11, []byte{1, 1, 0}),
@@ -195,6 +196,8 @@ func TestParseInvalidBodies(t *testing.T) {
 		{"instruction with the prefix 0xfe", "unknown sub-opcode 0x04", []byte{0xfe, 4, 0x0b}},
 		{"type of a block of more than 33 bits", "overflow", []byte{0x02, 0x81, 0x80, 0x80, 0x80, 0x10, 0x0b, 0x20, 0, 0x0b}},
 		{"type of a block without a type", "unknown block type -63", []byte{0x02, 0x41, 0x0b, 0x20, 0, 0x0b}},
+		{"empty type of a block in two bytes", "in more than one byte", []byte{0x02, 0xc0, 0x7f, 0x0b, 0x20, 0, 0x0b}},
+		{"i32 as the type of a block in five bytes", "in more than one byte", []byte{0x02, 0xff, 0xff, 0xff, 0xff, 0x7f, 0x20, 0, 0x0b, 0x0b}},
 		{"typed reference of a block", "no type 5", []byte{0x02, 0x64, 5, 0x00, 0x0b, 0xd1, 0x0b}},
 		{"type of a null", "unknown heap type -1", []byte{0xd0, i32, 0xd1, 0x0b}},
 		{"index of the type of a null", "no type 5", []byte{0xd0, 5, 0xd1, 0x0b}},
@@ -233,13 +236,68 @@ func TestParseLongFuncTypes(t *testing.T) {
 	}
 }
 
+// A function has at most 50,000 locals, its parameters among them.
 func TestParseTooManyLocals(t *testing.T) {
-	_, err := parseBytes(buildModule(
-		encodeSection(1, []byte{1, 0x60, 1, v128, 0}),
-		encodeSection(3, []byte{1, 0}),
-		encodeSection(10, []byte{1, 9, 1, 0xff, 0xff, 0xff, 0xff, 0x0f, exnref, 0x0b, 0x0b}),
-	))
-	if err == nil || !strings.Contains(err.Error(), "more than 4294967295 locals") {
-		t.Errorf("a parameter and 1<<32-1 locals: %v", err)
+	for _, n := range []uint32{49_999, 50_000, 1<<32 - 1} {
+		body := slices.Concat([]byte{1}, encodeLEB128U32(n), []byte{i32, 0x0b})
+		_, err := parseBytes(buildModule(
+			encodeSection(1, []byte{1, 0x60, 1, v128, 0}),
+			encodeSection(3, []byte{1, 0}),
+			encodeSection(10, slices.Concat([]byte{1, byte(len(body))}, body)),
+		))
+		if n < 50_000 && err != nil || n >= 50_000 && (err == nil || !strings.Contains(err.Error(), "more than 50000 locals")) {
+			t.Errorf("a parameter and %d locals: %v", n, err)
+		}
+	}
+}
+
+// Code may only refer to a function that the module names outside the code.
+func TestParseDeclaredFunctions(t *testing.T) {
+	table := encodeSection(4, []byte{1, funcref, 0, 1})
+	for _, tc := range []struct {
+		name     string
+		declared bool
+		sections [][]byte // those between the one of the functions and the one of the code
+	}{
+		{"global", true, [][]byte{encodeSection(6, []byte{1, funcref, 0, 0xd2, 0, 0x0b})}},
+		{"export", true, [][]byte{encodeSection(7, []byte{1, 1, 'f', 0, 0})}},
+		{"active element", true, [][]byte{table, encodeSection(9, []byte{1, 0, 0x41, 0, 0x0b, 1, 0})}},
+		{"passive element", true, [][]byte{encodeSection(9, []byte{1, 5, funcref, 1, 0xd2, 0, 0x0b})}},
+		{"declarative element", true, [][]byte{encodeSection(9, []byte{1, 3, 0, 1, 0})}},
+		{"declarative element with an expression", true, [][]byte{encodeSection(9, []byte{1, 7, funcref, 1, 0xd2, 0, 0x0b})}},
+		{"export of the table with the same index", false, [][]byte{table, encodeSection(7, []byte{1, 1, 't', 1, 0})}},
+		{"start", false, [][]byte{encodeSection(8, []byte{0})}},
+		{"nothing", false, nil},
+	} {
+		_, err := parseBytes(buildModule(
+			encodeSection(1, []byte{1, 0x60, 0, 0}),
+			encodeSection(3, []byte{1, 0}),
+			slices.Concat(tc.sections...),
+			encodeSection(10, []byte{1, 5, 0, 0xd2, 0, 0x1a, 0x0b}),
+		))
+		if tc.declared && err != nil || !tc.declared && (err == nil || !strings.Contains(err.Error(), "names the function 0")) {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+	}
+}
+
+// A size that the module states takes no memory unless as many bytes follow.
+func TestParseSizesWithoutData(t *testing.T) {
+	const size = 1 << 25
+	module := buildModule(encodeSection(1, []byte{1, 0x60, 0, 0}), encodeSection(3, []byte{1, 0}))
+	for name, code := range map[string][]byte{
+		"section":  slices.Concat([]byte{10}, encodeLEB128U32(size), []byte{1}),
+		"function": encodeSection(10, slices.Concat([]byte{1}, encodeLEB128U32(size))),
+	} {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		_, err := parseBytes(slices.Concat(module, code))
+		runtime.ReadMemStats(&after)
+		if err == nil {
+			t.Errorf("%s: no error", name)
+		}
+		if got := after.TotalAlloc - before.TotalAlloc; got >= size {
+			t.Errorf("%s: %d bytes allocated for %d bytes of a module", name, got, len(module)+len(code))
+		}
 	}
 }
