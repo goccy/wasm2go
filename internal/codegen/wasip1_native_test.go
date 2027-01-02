@@ -1105,6 +1105,13 @@ func TestWasi_FdPrestat(t *testing.T) {
 	if m.memory[32] != '/' {
 		t.Fatalf("preopen name=%q", m.memory[32])
 	}
+	// The length is unsigned.
+	if rc := w.Fd_prestat_dir_name(m, 3, 32, -1); rc != _wasiEFAULT {
+		t.Fatalf("Fd_prestat_dir_name(longer than the memory) rc=%d, want EFAULT", rc)
+	}
+	if rc := w.Fd_prestat_dir_name64(m, 3, 32, -1); rc != _wasiEFAULT {
+		t.Fatalf("Fd_prestat_dir_name64(longer than the memory) rc=%d, want EFAULT", rc)
+	}
 	if rc := w.Fd_prestat_dir_name(m, 4, 0, 1); rc != _wasiEBADF {
 		t.Fatalf("Fd_prestat_dir_name(non-3) expected EBADF got %d", rc)
 	}

@@ -41,6 +41,21 @@ func TestStopAgentsEndsTheWaits(t *testing.T) {
 	}
 }
 
+// A wait that faults as it reads its address, in memory that the host has
+// unmapped, lets go of the lock: the end of its thread takes it again.
+func TestAWaitThatFaultsKeepsNoLock(t *testing.T) {
+	m := newMemModuleM(64)
+	m.memShared = true
+	m.M = nil
+	if waitEnd(func() { atomicWait32(m, 0, 0, 0, -1) }) == nil {
+		t.Fatal("the wait read memory that is not there")
+	}
+	if !m.threads.parkMu.TryLock() {
+		t.Fatal("the wait keeps the lock")
+	}
+	m.threads.parkMu.Unlock()
+}
+
 // The agent's goroutine tells the ended of onAgentEnd of the agent's module
 // once its start has returned, and once one that unwinds with the end of the
 // instance has unwound: the WASI host forgets the thread then.

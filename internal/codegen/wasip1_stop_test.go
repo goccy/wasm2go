@@ -44,8 +44,15 @@ func TestStop_AnEndEndsTheOtherThreads(t *testing.T) {
 			case <-time.After(waitLimit):
 				t.Fatalf("the waiting thread still waits after %v", waitLimit)
 			}
-			if got := endOf(func() { fdWriteString(w, m, 1, "x") }); !reflect.DeepEqual(got, tc.want) {
-				t.Fatalf("fd_write after the end ended with %v, want %v", got, tc.want)
+			for name, call := range map[string]func(){
+				"fd_write":    func() { fdWriteString(w, m, 1, "x") },
+				"fd_pread":    func() { w.Fd_pread(m, 1, 0, 0, 0, 0) },
+				"fd_pwrite":   func() { w.Fd_pwrite(m, 1, 0, 0, 0, 0) },
+				"sched_yield": func() { w.Sched_yield(m) },
+			} {
+				if got := endOf(call); !reflect.DeepEqual(got, tc.want) {
+					t.Errorf("%s after the end ended with %v, want %v", name, got, tc.want)
+				}
 			}
 		})
 	}
