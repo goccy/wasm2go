@@ -12,7 +12,14 @@ import (
 // architecture is what is different for each processor.
 type architecture struct {
 	target
-	scratch      reg    // an integer register that is not in regs, for one instruction
+	scratch reg // an integer register that is not in regs, for one instruction
+	// instance is the register for the first argument of a function, the instance,
+	// and arguments has those for the others. The code that Go's assembler puts at the
+	// start of a function changes none of them, unless it calls the runtime to get a
+	// larger stack (morestack_noctxt): then the one for the instance is 0 afterwards,
+	// and the others have anything.
+	instance     reg
+	arguments    regSet
 	stackPointer string // as an operand
 	outArgs      int    // where the arguments of a call begin, from the stack pointer
 	lowering     func(*selector) lowering
@@ -25,30 +32,33 @@ var architectures = map[string]*architecture{"amd64": &amd64, "arm64": &arm64}
 // Architectures returns the names of the architectures that Compile knows.
 func Architectures() []string { return slices.Sorted(maps.Keys(architectures)) }
 
-// Func is a function with its instructions and their registers.
+// Func is a function with its instructions.
 type Func struct {
 	arch *architecture
 	f    *function
-	a    *allocation
 }
 
-// Compile selects the instructions of f for the architecture goarch and allocates
-// their registers. An error says what there is no assembly for.
+// Compile selects the instructions of f for the architecture goarch. An error says
+// what there is no assembly for.
 func Compile(f *ssa.Func, env *Env, goarch string) (*Func, error) {
 	arch := architectures[goarch]
 	out, err := selectFunc(f, env, arch)
 	if err != nil {
 		return nil, err
 	}
-	a, err := allocate(out, &arch.target)
-	if err != nil {
-		return nil, err
-	}
-	return &Func{arch: arch, f: out, a: a}, nil
+	return &Func{arch: arch, f: out}, nil
 }
 
 // Helpers returns the names of the helpers that f calls.
 func (f *Func) Helpers() []string { return f.f.helpers }
+
+// Calls returns the indexes of the functions of the module that f calls.
+func (f *Func) Calls() (indexes []uint32) {
+	for _, c := range f.f.calls {
+		indexes = append(indexes, c.to.Index)
+	}
+	return indexes
+}
 
 // FieldConst is the name of the Go constant for the offset of a field of the
 // instance, which the package of an assembly body has to declare.
@@ -57,16 +67,61 @@ func FieldConst(field string) string { return "wasm2goAt" + field }
 // ArgBytes returns the size of the arguments and the result.
 func (f *Func) ArgBytes() int { return f.f.args }
 
-// Text returns f in Go's assembly as the function of the given name, and the
-// fields of the instance that it uses. symbol returns the operand for a callee,
-// and data the one for bytes that are in the memory of the program.
-func (f *Func) Text(name string, symbol func(Callee) (string, error), data func([]byte) string) (text string, fields []string, err error) {
-	w := &writer{arch: f.arch, f: f.f, a: f.a, symbol: symbol, data: data, goals: make([]*block, len(f.f.blocks)), named: make([]bool, len(f.f.blocks))}
+// registers returns the register for each of the arguments with these types that
+// follow the instance, or for each result. It is noReg if there is none left.
+func (arch *architecture) registers(types []ssa.Type) []reg {
+	out, free := make([]reg, len(types)), arch.arguments
+	for i, t := range types {
+		out[i] = noReg
+		if fit := free & classOf(t); fit != 0 {
+			out[i] = fit.first()
+			free &^= 1 << out[i]
+		}
+	}
+	return out
+}
+
+// Text allocates the registers of f, and returns it in Go's assembly as the function
+// of the given name, and the fields of the instance that it uses. symbol returns the
+// operand for a callee, and whether it is one written with registers, always the same
+// for one, and data returns the operand for bytes that are in the memory of the
+// program. Text can be called once.
+//
+// The arguments and the results are on the stack, where Go's ABI0 has them. With
+// registers, as many of the arguments as possible are in registers, too, and so is
+// the first result. Go's assembler may call the runtime at the start of a function,
+// which loses the registers, and then the function starts again. The register for
+// the instance is 0 then, and f takes its arguments from the stack. To call f by
+// ABI0, one has to make it 0 (see FromStack). Of the functions that Calls returns
+// for one, those of Text have to be written with registers.
+func (f *Func) Text(name string, registers bool, symbol func(Callee) (operand string, registers bool, err error), data func([]byte) string) (text string, fields []string, err error) {
+	if !registers {
+		f.f.entry = nil
+		for _, b := range f.f.blocks {
+			if len(b.succs) == 0 {
+				b.term.args, b.term.argIn = nil, nil
+			}
+		}
+	}
+	for _, c := range f.f.calls {
+		_, registers, err := symbol(c.to)
+		if err != nil {
+			return "", nil, err
+		}
+		if !registers {
+			c.in.args, c.in.argIn, c.in.dstIn = nil, nil, 0
+		}
+	}
+	a, err := allocate(f.f, &f.arch.target)
+	if err != nil {
+		return "", nil, err
+	}
+	w := &writer{arch: f.arch, f: f.f, a: a, symbol: symbol, data: data, goals: make([]*block, len(f.f.blocks)), named: make([]bool, len(f.f.blocks))}
 	w.instructions = f.arch.instructions(w)
 	size := f.f.outArgs
-	if f.a.size > 0 {
+	if a.size > 0 {
 		w.slots = (f.arch.outArgs + size + 15) &^ 15
-		size = w.slots - f.arch.outArgs + f.a.size
+		size = w.slots - f.arch.outArgs + a.size
 	}
 
 	var written []*block
@@ -81,7 +136,7 @@ func (f *Func) Text(name string, symbol func(Callee) (string, error), data func(
 		if i+1 < len(written) {
 			w.next = written[i+1]
 		}
-		for _, s := range f.a.steps[b.id] {
+		for _, s := range a.steps[b.id] {
 			w.step(s)
 		}
 		if b.term == nil {
@@ -94,7 +149,22 @@ func (f *Func) Text(name string, symbol func(Callee) (string, error), data func(
 		w.text(trap.Name + ":\n")
 		w.callTrap(trap)
 	}
-	traps := w.String()
+	if len(a.entry) > 0 {
+		w.text("arguments:\n")
+		for _, pl := range a.entry {
+			pl.v.remake(w, pl.r, noReg)
+		}
+		w.op("JMP", "start")
+	}
+	rest := w.String()
+	w.Reset()
+	if len(a.entry) > 0 {
+		w.ifZero(f.arch.instance, "arguments")
+		w.text("start:\n")
+	}
+	if first := w.goal(f.f.blocks[0]); first != written[0] {
+		w.op("JMP", w.label(first))
+	}
 	if w.err != nil {
 		return "", nil, w.err
 	}
@@ -104,17 +174,24 @@ func (f *Func) Text(name string, symbol func(Callee) (string, error), data func(
 	if size > 0 {
 		out.WriteString("\tNO_LOCAL_POINTERS\n")
 	}
-	if entry := w.goal(f.f.blocks[0]); entry != written[0] {
-		out.WriteString("\tJMP " + w.label(entry) + "\n")
-	}
+	out.WriteString(w.String())
 	for i, b := range written {
 		if w.named[b.id] {
 			out.WriteString(w.label(b) + ":\n")
 		}
 		out.WriteString(bodies[i])
 	}
-	out.WriteString(traps)
+	out.WriteString(rest)
 	return out.String(), w.fields, nil
+}
+
+// FromStack returns the instruction after which a jump to f, written with
+// registers, makes it take its arguments from the stack alone.
+func (f *Func) FromStack() string {
+	w := &writer{arch: f.arch}
+	w.instructions = f.arch.instructions(w)
+	w.constant(constant{kind: ssa.TypeI64}, f.arch.instance)
+	return w.String()
 }
 
 // instructions writes what each architecture has its own instructions for.
@@ -136,6 +213,8 @@ type instructions interface {
 	// list does what table does, by way of a list with an entry for each of to. It
 	// may use temp.
 	list(x, temp reg, to []*block, def *block)
+	// ifZero goes to the label if r is 0.
+	ifZero(r reg, label string)
 }
 
 // writer writes the instructions of a function.
@@ -145,7 +224,7 @@ type writer struct {
 	arch   *architecture
 	f      *function
 	a      *allocation
-	symbol func(Callee) (string, error)
+	symbol func(Callee) (string, bool, error)
 	data   func([]byte) string
 	err    error
 
@@ -288,12 +367,14 @@ func (w *writer) callTrap(helper Callee) {
 	w.op("UNDEF")
 }
 
-func (w *writer) call(c Callee) {
-	symbol, err := w.symbol(c)
+// call calls c, and reports whether that leaves its first result in a register.
+func (w *writer) call(c Callee) (registers bool) {
+	symbol, registers, err := w.symbol(c)
 	if err != nil && w.err == nil {
 		w.err = err
 	}
 	w.op("CALL", symbol+"(SB)")
+	return registers
 }
 
 // field returns the operand for a field of the instance, whose address m has.

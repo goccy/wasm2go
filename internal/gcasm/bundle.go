@@ -837,10 +837,11 @@ func buildPkg(
 		return macros.name("Fn"+idx, sym)
 	}
 	// fnOperand returns how the asm names the function name, of index idx, of the
-	// module, which is in the package at path cpkg.
-	fnOperand := func(cpkg, cname string, idx uint32) string {
+	// module, which is in the package at path cpkg, or that of its symbols which has
+	// the suffix.
+	fnOperand := func(cpkg, cname string, idx uint32, suffix string) string {
 		if cpkg == selfPath {
-			return "·" + cname
+			return "·" + cname + suffix
 		}
 		// Remote fn (transformed or fallback): CALL the remote
 		// symbol directly. The plan 9 lexer maps U+00B7 to "." and
@@ -859,8 +860,8 @@ func buildPkg(
 		// Go-wrapper hop.
 		sym := cpkg + "." + cname
 		if fnOwner[cname] == cpkg && asmhost.Plan9AsmPathSafe(cpkg) {
-			spelledRemote[sym] = true
-			return remoteName(cpkg, cname, strconv.FormatUint(uint64(idx), 10), callRefs[sym])
+			spelledRemote[sym+suffix] = true
+			return remoteName(cpkg, cname+suffix, strconv.FormatUint(uint64(idx), 10)+suffix, callRefs[sym])
 		}
 		wrap := "gcasmFwd" + cname
 		params, _, hasRes, res := fnKinds(idx)
@@ -894,7 +895,7 @@ func buildPkg(
 			if len(mod.FuncTypeOf(uint32(idx)).Results) > 1 || res == ArgRef || slices.Contains(params, ArgRef) {
 				return nil, false, 0, "", false // cfg.GoBodies has its callers
 			}
-			return params, hasRes, res, fnOperand(cpkg, cname, uint32(idx)), true
+			return params, hasRes, res, fnOperand(cpkg, cname, uint32(idx), ""), true
 		}
 		// Helper (plain Go function). Same package: direct. Other
 		// package (base): local Go wrapper via linkname.
@@ -926,6 +927,22 @@ func buildPkg(
 		return hs.params, hs.resultKinds(), helperOperand(sym, hs), true
 	}
 
+	// alwaysOwn reports whether f, one of cfg.VectorAsm, is also used if a CPU
+	// without the feature runs the Go body. Then Go calls both the stub and that body
+	// through a wrapper of the compiler, so there are two of them that do not test
+	// the stack.
+	alwaysOwn := func(f *vecasm.Func) bool {
+		return arch.simdVar == "" || f.ArgBytes() <= vecasm.MaxArgs/2
+	}
+	// inRegisters has the functions that one of cfg.VectorAsm calls, and so gives the
+	// arguments in registers, too, if it is one itself.
+	inRegisters := map[uint32]bool{}
+	for _, f := range cfg.VectorAsm[arch.name] {
+		for _, idx := range f.Calls() {
+			inRegisters[idx] = true
+		}
+	}
+
 	sort.Slice(pfns, func(i, j int) bool { return pfns[i].Name < pfns[j].Name })
 	seenSynth := map[string]bool{}
 	// levelBody is a body named sym for a CPU that has featureVar.
@@ -941,6 +958,7 @@ func buildPkg(
 		var goBodyOnly bool   // whether the assembly cannot come from the Go body
 		var own *vecasm.Func  // that of cfg.VectorAsm
 		var vector *levelBody // its text
+		var entry string      // what a stub does first
 		ov := overrideOf(name)
 		// useGoBody leaves the function to its Go body, which also takes the
 		// place of an assembly override: a body without a lowered one has
@@ -1001,14 +1019,21 @@ func buildPkg(
 			goBodyOnly = isFallbackSig(idx)
 			if own = cfg.VectorAsm[arch.name][idx]; own != nil && ov == nil {
 				vector = &levelBody{featureVar: arch.simdVar, sym: name}
-				if arch.simdVar != "" {
+				if arch.simdVar != "" || inRegisters[idx] {
 					vector.sym += arch.portableSuffix
+				}
+				if inRegisters[idx] {
+					entry = own.FromStack()
 				}
 				argBytes = strconv.Itoa(own.ArgBytes())
 				var fields []string
-				vector.text, fields, err = own.Text(vector.sym, func(c vecasm.Callee) (string, error) {
+				vector.text, fields, err = own.Text(vector.sym, inRegisters[idx], func(c vecasm.Callee) (operand string, registers bool, err error) {
 					if !c.Helper {
-						return fnOperand(fnOwner[c.Name], c.Name, c.Index), nil
+						cpkg, callee := fnOwner[c.Name], cfg.VectorAsm[arch.name][c.Index]
+						if callee != nil && overrideOf(c.Name) == nil && alwaysOwn(callee) && (cpkg == selfPath || asmhost.Plan9AsmPathSafe(cpkg)) {
+							return fnOperand(cpkg, c.Name, c.Index, arch.portableSuffix), true, nil
+						}
+						return fnOperand(cpkg, c.Name, c.Index, ""), false, nil
 					}
 					owner := importPath
 					if rel != "" {
@@ -1016,9 +1041,9 @@ func buildPkg(
 					}
 					_, _, operand, ok := helperSig(owner + "." + c.Name)
 					if !ok {
-						return "", fmt.Errorf("%s: no way to call %s", name, c.Name)
+						return "", false, fmt.Errorf("%s: no way to call %s", name, c.Name)
 					}
-					return operand, nil
+					return operand, false, nil
 				}, func(data []byte) string { return "·" + pool.addBlob(data) + "(SB)" })
 				if err != nil {
 					return nil, nil, err
@@ -1099,7 +1124,7 @@ func buildPkg(
 					}
 					tested = append(tested, [2]string{mirror, l.sym})
 				}
-				asmB.WriteString(dispatchStub(arch.name, name, tested, levels[last].sym, argBytes) + "\n")
+				asmB.WriteString(dispatchStub(arch.name, name, entry, tested, levels[last].sym, argBytes) + "\n")
 			}
 			for _, l := range levels {
 				if l.text == "" {
@@ -1129,9 +1154,7 @@ func buildPkg(
 				return nil, nil, fmt.Errorf("transform %s (twin that calls the SIMD helpers): %w", f.Name, err)
 			}
 			if text == "" {
-				// Go calls the stub through a wrapper of the compiler, too, so there
-				// are two of them that do not test the stack.
-				if own.ArgBytes() > vecasm.MaxArgs/2 {
+				if !alwaysOwn(own) {
 					useGoBody()
 					continue
 				}
