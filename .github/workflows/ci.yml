@@ -161,9 +161,9 @@ jobs:
 
       # Only tests that hold on a host without a guarded reservation: the
       # out-of-bounds trap tests and TestMem64BeyondFourGiB assume one, or
-      # a 64-bit int.
-      - name: Test the memory64 bounds on a 32-bit host
-        run: go test -count=1 -run '^(TestMem64ExactBounds|TestMem64Semantics|TestMem64LoopEntryBounds|TestMem64GrowPastHostInt|TestSharedMem64AboveHostInt|TestSharedHeapMemoryGrows)$' ./transpile/
+      # a 64-bit int. A linked memory moves here when it grows.
+      - name: Test the memory on a 32-bit host
+        run: go test -count=1 -run '^(TestMem64ExactBounds|TestMem64Semantics|TestMem64LoopEntryBounds|TestMem64GrowPastHostInt|TestSharedMem64AboveHostInt|TestSharedHeapMemoryGrows|TestLinkedMemory|TestLimitsOfALinkedMemory)$' ./transpile/
 
   # Windows reserves linear memory with calls of its own, and its faults reach
   # the Go runtime in another way than a signal: no other job runs either.
