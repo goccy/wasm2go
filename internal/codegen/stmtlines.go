@@ -59,13 +59,21 @@ func (em *ssaEmitter) markLike(s ast.Stmt, stmts ...ast.Stmt) {
 
 // trapStmts returns the statements that end blk, a BlockUnreachable.
 func (em *ssaEmitter) trapStmts(blk *ssa.Block) []ast.Stmt {
-	// Out-of-line trap helper: keeps the cold panic constructor out of hot
-	// function bodies.
-	trap := &ast.ExprStmt{X: &ast.CallExpr{Fun: em.helperRef("wasm_trap_unreachable")}}
+	trap := em.unreachable()
 	em.markOffset(blk.Offset, trap)
 	// The helper never returns, but Go's termination analysis only trusts
 	// panic/for{} — keep the function well-formed.
 	return []ast.Stmt{trap, &ast.ForStmt{Body: &ast.BlockStmt{}}}
+}
+
+// unreachable returns the trap of an unreachable instruction. It is a helper's
+// call, which keeps the cold panic constructor out of hot function bodies.
+func (em *ssaEmitter) unreachable() ast.Stmt {
+	const name = "wasm_trap_unreachable"
+	if em.t != nil {
+		em.t.useHelper(name)
+	}
+	return &ast.ExprStmt{X: &ast.CallExpr{Fun: em.helperRef(name)}}
 }
 
 // endValue returns the value that the end of blk reads last: what a branch
