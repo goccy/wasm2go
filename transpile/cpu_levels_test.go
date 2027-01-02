@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"go/build"
 	"io/fs"
 	"maps"
 	"os"
@@ -31,7 +32,8 @@ var cpuLevels = map[string][]struct{ name, detect string }{
 // level and returns the output of each run by the level's name, the host's
 // own being "host". The program is built once, with feature vars that are
 // also cleared by a variable of its environment, so that every body runs
-// whatever the host has. A package without the feature vars has one level.
+// whatever the host has. A package without the feature vars has one level. A
+// GOARCH in the environment of the test is the one that the program is for.
 func goRunAtCPULevels(t *testing.T, dir string, args ...string) map[string]string {
 	t.Helper()
 	cleared := map[string]int{} // level → feature vars; empty without any
@@ -64,10 +66,10 @@ func goRunAtCPULevels(t *testing.T, dir string, args ...string) map[string]strin
 		}
 	}
 	const program = "program.exe" // Windows runs a file by its extension
-	build := exec.Command("go", "build", "-o", program, ".")
-	build.Dir = dir
-	build.Env = append(os.Environ(), "GOARCH="+runtime.GOARCH)
-	if out, err := build.CombinedOutput(); err != nil {
+	cmd := exec.Command("go", "build", "-o", program, ".")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GOARCH="+build.Default.GOARCH)
+	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build: %v\n%s", err, out)
 	}
 	outs := map[string]string{}

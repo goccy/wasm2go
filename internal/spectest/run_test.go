@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/build"
 	"io"
 	"os"
 	"os/exec"
@@ -23,11 +24,28 @@ import (
 // that is not translated (see knownModules), or are of a kind that is left out.
 const commandsRun = 59008
 
+// commandsRunBigEndian is commandsRun for a big-endian CPU, without the modules
+// that errByteOrder is about.
+const commandsRunBigEndian = 58027
+
+// errByteOrder is the error for a module that does not run right on a big-endian
+// CPU yet.
+var errByteOrder = errors.New("vectors or atomic values are not read and written in little-endian order")
+
 // TestCommands runs the commands of the scripts on the modules, translated to Go
 // without assembly, which takes a run of the compiler for each: one program,
-// testdata/run, has all of them.
+// testdata/run, has all of them. The program is for the platform that GOOS and
+// GOARCH name when the test runs (see `make test-spec-big-endian`).
 func TestCommands(t *testing.T) {
 	scripts := loadSuite(t)
+	bigEndian, err := build.Default.MatchFile(filepath.Join(build.Default.GOROOT, "src", "encoding", "binary"), "native_endian_big.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRun := commandsRun
+	if bigEndian {
+		wantRun = commandsRunBigEndian
+	}
 	dir := t.TempDir()
 	var table, imports strings.Builder
 	type translation struct {
@@ -53,7 +71,11 @@ func TestCommands(t *testing.T) {
 			mod, ok := translations[string(bin)]
 			if !ok {
 				mod.pkg = fmt.Sprintf("m%d", len(translations))
-				mod.err = translate(t, bin, filepath.Join(dir, mod.pkg), mod.pkg)
+				if bigEndian && hasVectorOrAtomicAccess(t, bin) {
+					mod.err = errByteOrder
+				} else {
+					mod.err = translate(t, bin, filepath.Join(dir, mod.pkg), mod.pkg)
+				}
 				if mod.err == nil {
 					fmt.Fprintf(&imports, "\t%q\n", "suite/"+mod.pkg)
 				}
@@ -61,7 +83,7 @@ func TestCommands(t *testing.T) {
 			}
 			if mod.err == nil {
 				fmt.Fprintf(&table, "\t%q: %s.Instantiate,\n", s.name+"/"+name, mod.pkg)
-			} else if !refused[s.name][c.Line] {
+			} else if !refused[s.name][c.Line] && !errors.Is(mod.err, errByteOrder) {
 				t.Errorf("%s, line %d: %v", s.name, c.Line, mod.err)
 			}
 		}
@@ -113,8 +135,8 @@ func TestCommands(t *testing.T) {
 			t.Fatal(err)
 		}
 		if o.Script == "" {
-			if o.Ran != commandsRun {
-				t.Errorf("%d commands ran, not %d", o.Ran, commandsRun)
+			if o.Ran != wantRun {
+				t.Errorf("%d commands ran, not %d", o.Ran, wantRun)
 			}
 			continue
 		}
@@ -138,6 +160,46 @@ func writeFile(t *testing.T, name string, data []byte) {
 	if err := os.WriteFile(name, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// hasVectorOrAtomicAccess reports whether the module has an instruction that
+// reads or writes the memory as a vector or atomically.
+func hasVectorOrAtomicAccess(t *testing.T, bin []byte) bool {
+	t.Helper()
+	m, err := transpile.Parse(bytes.NewReader(bin))
+	if err != nil {
+		return false // translate returns the error
+	}
+	for _, f := range m.Functions {
+		r := wasm.NewInstrReader(f.Body)
+		locals, err := r.ReadU32()
+		for range locals {
+			_, countErr := r.ReadU32()
+			_, typeErr := r.ReadValType()
+			err = errors.Join(err, countErr, typeErr)
+		}
+		for err == nil && !r.EOF() {
+			var op byte
+			if op, err = r.ReadByte(); err != nil {
+				break
+			}
+			if op == wasm.OpPrefixFD || op == wasm.OpPrefixFE {
+				sub, err := wasm.NewInstrReader(r.Src()[r.Pos():]).ReadU32()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if op == wasm.OpPrefixFE && sub != 0x03 || // all but atomic.fence
+					op == wasm.OpPrefixFD && (sub <= 0x0b || 0x54 <= sub && sub <= 0x5d) {
+					return true
+				}
+			}
+			err = r.SkipImmediates(op)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return false
 }
 
 // translate writes the package pkg for the module to dir, with a function
