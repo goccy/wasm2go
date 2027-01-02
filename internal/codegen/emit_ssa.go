@@ -58,11 +58,11 @@ type ssaEmitter struct {
 	spinGuardEmitted bool
 
 	// The step budget (per function, see steps.go): the blocks where the
-	// function takes a step, whether it calls, and whether it keeps a
-	// count at all.
-	stepBlocks map[ssa.BlockID]bool
-	stepsCalls bool
-	stepsOn    bool
+	// function takes a step, whether it tests its count at its entry, and
+	// whether it keeps a count at all.
+	stepBlocks   map[ssa.BlockID]bool
+	stepsAtEntry bool
+	stepsOn      bool
 
 	// catchExcVar is the Go variable holding the *wasmExc currently being
 	// handled, set while the structured emitter renders an EH catch handler
@@ -735,6 +735,9 @@ func (em *ssaEmitter) blockValueStmts(f *ssa.Func, blk *ssa.Block, hoist map[ssa
 		}
 		out = em.maybeMemBaseRefresh(out, v)
 		out = em.stepsAfterCall(out, v)
+		if out, err = em.stepsAfterBulk(out, v, emit); err != nil {
+			return nil, err
+		}
 		em.markStmts(v, out[begin:]...)
 	}
 	return out, nil

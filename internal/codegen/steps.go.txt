@@ -13,19 +13,26 @@ import (
 //
 // The code counts its steps: a step is a pass through one of the places
 // every loop of a function goes through (the targets of the backward
-// branches of the translated code), or a call. The count is
+// branches of the translated code), or a call. A bulk instruction
+// (memory.fill, memory.copy, memory.init, table.fill, table.copy and
+// table.init) takes a step for every 64 bytes, or entries of a table, that
+// it has written. (table.grow and memory.grow take none of their own: a
+// table and a memory grow only up to their maximum size.) The count is
 // deterministic for a given translation: the same calls with the same
 // inputs take the same number of steps. Straight-line code between two
 // steps is bounded by the size of the function, so a limit on steps is a
 // limit on the work the code does.
 //
 // The running code keeps its count in a local variable, in a register
-// where the Go compiler can keep it there, and tests it only where it
-// takes a step: it takes slices of at most stepSlice steps from the
-// budget and calls {{.Out}} when one is spent. That call is where a limit
-// is enforced, where an Interrupt is noticed, and where the Go runtime
-// may preempt the goroutine, which it cannot do inside a loop of the
-// assembly output.
+// where the Go compiler can keep it there, and tests it only in its loops
+// and at the start of the functions that call or have a bulk instruction:
+// it takes slices of at most stepSlice steps from the budget and calls
+// {{.Out}} when one is spent. That call is where a limit is enforced,
+// where an Interrupt is noticed, and where the Go runtime may preempt the
+// goroutine, which it cannot do inside a loop of the assembly output. Up
+// to the next test the code runs on, whatever the slice has left: all the
+// bulk instructions before it run to their ends. Their steps count, so the
+// code can have taken far more than its limit where it stops.
 //
 // The count goes through the instance at every call and return, so a
 // host function, a callee, and the caller of code that throws see it. A
@@ -37,7 +44,8 @@ import (
 // {{.Budget}} is what an instance and its threads share of their step
 // budget.
 type {{.Budget}} struct {
-	// taken counts the steps of the slices given out and spent.
+	// taken counts the steps of the slices given out and spent{{if .Threads}}, and those
+	// taken of the last slice of each thread that has ended{{end}}.
 	taken atomic.Uint64
 	// limit is the number of steps after which the code is stopped,
 	// 0 for none.
@@ -56,13 +64,14 @@ type {{.Budget}} struct {
 {{- end}}
 }
 
-// stepSlice is the most steps the code takes between two calls of
-// {{.Out}}: how long an Interrupt can wait to be noticed, and how long
-// the goroutine runs without a point the Go runtime can preempt it at.
+// stepSlice is the most steps of a slice. {{.Out}} is called at the first
+// test after they are taken: that is how long an Interrupt can wait to be
+// noticed, and how long the goroutine runs without a point the Go runtime
+// can preempt it at.
 const stepSlice = 1 << 16
 
-// ErrStepLimit is what the code panics with when it would take a step
-// beyond the limit SetStepLimit set.
+// ErrStepLimit is what the code panics with when it would run on after
+// the steps that SetStepLimit allowed.
 var ErrStepLimit{{if .Threads}} error = stepsEnd("wasm: step limit reached"){{else}} = errors.New("wasm: step limit reached"){{end}}
 
 // ErrInterrupted is what the code panics with when it notices an
@@ -91,8 +100,14 @@ func {{.Thread}}(m *{{.Module}}) *{{.Module}} {
 	return m
 }
 
-// {{.Thread}}End is called where a thread that the code started ends.
-func {{.Thread}}End(m *{{.Module}}) { m.{{.Shared}}.threads.Add(-1) }
+// {{.Thread}}End is called where a thread that the code started ends, and
+// counts the steps that it has taken of its last slice.
+func {{.Thread}}End(m *{{.Module}}) {
+	b := m.{{.Shared}}
+	b.taken.Add(uint64(m.{{.Slice}} - m.{{.Left}}))
+	m.{{.Slice}}, m.{{.Left}} = 0, 0
+	b.threads.Add(-1)
+}
 
 // end ends the instance with err: its threads stop where they take their next
 // slice, and the waits on the memory (memory.atomic.wait), which take no steps,
@@ -111,19 +126,20 @@ func (b *{{.Budget}}) end(m *{{.Module}}, err error) {
 //go:noinline
 func {{.Out}}(m *{{.Module}}, left int64) int64 {
 	b := m.{{.Shared}}
-	// The slice's steps, the one being taken now among them.
+	// The slice's steps, the one being taken now among them: that is taken
+	// only if the code runs on.
 	used := uint64(m.{{.Slice}} - left)
-	m.{{.Slice}}, m.{{.Left}} = 0, 0
-	taken := b.taken.Add(used)
+	now := min(used, 1)
+	taken := b.taken.Add(used - now)
+	// Where the code stops, the first test of a later call gets here again,
+	// without a step.
+	m.{{.Slice}}, m.{{.Left}} = -1, -1
 {{- if .Threads}}
 	if end := b.ended.Load(); end != nil {
-		b.taken.Add(^uint64(0))
 		panic(end)
 	}
 {{- end}}
 	if b.stop.CompareAndSwap(true, false) {
-		// The step being taken now is not taken.
-		b.taken.Add(^uint64(0))
 {{- if .Threads}}
 		if b.threads.Load() > 0 {
 			b.end(m, ErrInterrupted)
@@ -133,8 +149,7 @@ func {{.Out}}(m *{{.Module}}, left int64) int64 {
 	}
 	slice := uint64(stepSlice)
 	if limit := b.limit.Load(); limit != 0 {
-		if taken > limit {
-			b.taken.Add(^uint64(0))
+		if taken >= limit {
 {{- if .Threads}}
 			if b.threads.Load() > 0 {
 				b.end(m, ErrStepLimit)
@@ -142,23 +157,26 @@ func {{.Out}}(m *{{.Module}}, left int64) int64 {
 {{- end}}
 			panic(ErrStepLimit)
 		}
-		slice = min(slice, limit-taken)
+		slice = min(slice, limit-taken-now)
 	}
+	b.taken.Add(now)
 	m.{{.Slice}}, m.{{.Left}} = int64(slice), int64(slice)
 	return int64(slice)
 }
 
 // Steps is the number of steps the instance's code has taken. It is
 // exact when no code of the instance runs, and in a host function the
-// code called.
+// code called. (The step that the code stops at does not count. Where the
+// code stops at the start of a call by the host, that can be the last one
+// of the call before.)
 func (m *{{.Module}}) Steps() uint64 {
 	return m.{{.Shared}}.taken.Load() + uint64(m.{{.Slice}}-m.{{.Left}})
 }
 
-// SetStepLimit has the instance's code stop once it has taken n more
-// steps, with a panic of ErrStepLimit where it would take the next one;
-// 0 removes the limit. It is called when no code of the instance runs,
-// or from a host function the code called.
+// SetStepLimit has the instance's code stop, with a panic of ErrStepLimit,
+// at the first test that finds more than n further steps, and at each one
+// after it; 0 removes the limit. It is called when no code of the instance
+// runs, or from a host function the code called.
 {{- if .Threads}}
 //
 // While a thread that the code started runs, reaching the limit ends the
@@ -179,9 +197,9 @@ func (m *{{.Module}}) SetStepLimit(n uint64) {
 }
 
 // Interrupt has the instance's code stop, with a panic of
-// ErrInterrupted, within the next stepSlice steps it takes. It may be
-// called from any goroutine. The request is consumed by the stop it
-// causes: code run after it runs on.
+// ErrInterrupted, at the first test after its present slice, of at most
+// stepSlice steps. It may be called from any goroutine. The request is
+// consumed by the stop it causes: code run after it runs on.
 {{- if .Threads}}
 //
 // While a thread that the code started runs, an Interrupt ends the instance for
