@@ -3460,45 +3460,6 @@ func simd_v128_load16x4_u(m *Module, addr int32, offset int32) [2]uint64 {
 	return out
 }
 
-// f16BitsToF32Bits is the IEEE binary16 -> binary32 conversion,
-// bit-exact including subnormals, infinities and NaN payloads.
-func f16BitsToF32Bits(h uint16) uint32 {
-	sign := uint32(h>>15) << 31
-	exp := uint32(h>>10) & 0x1F
-	man := uint32(h) & 0x3FF
-	switch exp {
-	case 0:
-		if man == 0 {
-			return sign
-		}
-		e := uint32(113)
-		for man&0x400 == 0 {
-			man <<= 1
-			e--
-		}
-		return sign | e<<23 | (man&0x3FF)<<13
-	case 0x1F:
-		return sign | 0xFF<<23 | man<<13
-	}
-	return sign | (exp+112)<<23 | man<<13
-}
-
-// simd_f16x4_cvt converts four f16 values (widened to the low 16 bits
-// of each i32x4 lane, the v128_load16x4_u result shape) to f32 lanes.
-// Emitted only after the transpiler verified the module's conversion
-// table is the IEEE map, so this computed conversion is bit-identical
-// to the table reads it replaces (and to XTN+FCVTL on arm64).
-//
-//go:noinline
-func simd_f16x4_cvt(v [2]uint64) [2]uint64 {
-	var out [2]uint64
-	for i := 0; i < 4; i++ {
-		bits := uint16(v[i/2] >> (32 * uint(i) % 64))
-		out[i/2] |= uint64(f16BitsToF32Bits(bits)) << (32 * uint(i) % 64)
-	}
-	return out
-}
-
 //go:noinline
 func simd_v128_load32x2_s(m *Module, addr int32, offset int32) [2]uint64 {
 	ea := simdEA(m, addr, offset, 8)
@@ -3701,22 +3662,12 @@ func simd_p_v128_load16x4_u(m *Module, addr int32, offset int32) (uint64, uint64
 	return r[0], r[1]
 }
 
-// Referenced only from generated bundle code; the blank use keeps
-// the analyzer quiet.
-var _ = simd_p_f16x4_cvt
-
 // The packed f16 store conversion is referenced by generated code
 // only; keep the template pair alive for the in-package linter.
 var (
 	_ = simd_v128_f16x4_cvt_store
 	_ = simd_p_v128_f16x4_cvt_store
 )
-
-//go:noinline
-func simd_p_f16x4_cvt(lo uint64, hi uint64) (uint64, uint64) {
-	r := simd_f16x4_cvt([2]uint64{lo, hi})
-	return r[0], r[1]
-}
 
 //go:noinline
 func simd_p_v128_load32x2_s(m *Module, addr int32, offset int32) (uint64, uint64) {

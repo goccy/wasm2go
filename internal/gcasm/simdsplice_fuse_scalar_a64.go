@@ -209,12 +209,12 @@ func (p *a64ScalarPre) takeFpr(a simdfuse.Arg) (int, error) {
 }
 
 // takeLoad consumes the operands of a load and returns the memory operand and
-// a GPR the caller may clobber with the load. The offsets go to the memory
-// base, at 64 bits, where they do not wrap.
+// a GPR the caller may clobber with the load. The offset goes to the memory
+// base, at 64 bits, where it does not wrap.
 func (p *a64ScalarPre) takeLoad(args []simdfuse.Arg) (mem, g string, err error) {
-	addr, offs := args[0], args[1:]
+	addr := args[0]
 	index := ""
-	if len(offs) != 0 && addr.Kind == simdfuse.ArgScalar {
+	if len(args) > 1 && addr.Kind == simdfuse.ArgScalar {
 		// The parameter itself is the index, which saves the instruction
 		// that adding the offset costs.
 		g, err = p.allocGpr()
@@ -226,28 +226,19 @@ func (p *a64ScalarPre) takeLoad(args []simdfuse.Arg) (mem, g string, err error) 
 	if err != nil {
 		return "", "", err
 	}
-	base, c := "R20", int64(0)
-	for _, off := range offs {
-		if off.Kind == simdfuse.ArgConst {
-			c += int64(uint32(off.Const))
-		}
+	if len(args) == 1 {
+		return fmt.Sprintf("(R20)(%s)", index), g, nil
 	}
-	switch {
-	case c == 0:
+	off := args[1]
+	switch c := uint32(off.Const); {
+	case off.Kind != simdfuse.ArgConst:
+		fmt.Fprintf(p.b, "\tADD %s.UXTW, R20, R22\n", p.scalarReg(off))
 	case c < 4096:
 		fmt.Fprintf(p.b, "\tADD $%d, R20, R22\n", c)
-		base = "R22"
 	default:
 		fmt.Fprintf(p.b, "\tMOVD $%d, R22\n\tADD R20, R22, R22\n", c)
-		base = "R22"
 	}
-	for _, off := range offs {
-		if off.Kind != simdfuse.ArgConst {
-			fmt.Fprintf(p.b, "\tADD %s.UXTW, %s, R22\n", p.scalarReg(off), base)
-			base = "R22"
-		}
-	}
-	return fmt.Sprintf("(%s)(%s)", base, index), g, nil
+	return fmt.Sprintf("(R22)(%s)", index), g, nil
 }
 
 func (p *a64ScalarPre) emit(i int, n *simdfuse.Node) error {

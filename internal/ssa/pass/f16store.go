@@ -402,6 +402,34 @@ func f16StoreAddr(st *ssa.Value) (*ssa.Value, int64) {
 	return root, off
 }
 
+func constOf(v *ssa.Value) (int64, bool) {
+	if v.Op != ssa.OpConst32 && v.Op != ssa.OpConst64 {
+		return 0, false
+	}
+	return v.AuxInt, true
+}
+
+// memRoot normalizes a store's address to (root value, total constant
+// offset): the AuxInt memarg plus any Add32-with-constant chain in
+// the address expression.
+func memRoot(st *ssa.Value) (*ssa.Value, int64) {
+	total := st.AuxInt
+	a := st.Args[0]
+	for (a.Op == ssa.OpAdd32 || a.Op == ssa.OpAdd64) && len(a.Args) == 2 {
+		x, c := a.Args[0], a.Args[1]
+		if _, isC := constOf(x); isC {
+			x, c = c, x
+		}
+		cv, isC := constOf(c)
+		if !isC {
+			break
+		}
+		total += cv
+		a = x
+	}
+	return a, total
+}
+
 // removeValue drops v from b.Values.
 func removeValue(b *ssa.Block, v *ssa.Value) {
 	for i, x := range b.Values {

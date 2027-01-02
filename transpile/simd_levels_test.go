@@ -82,11 +82,7 @@ func main() {
 // TestGcasmSimdMemory64 runs the SIMD loads and stores of a memory64 module,
 // past 4 GiB, at every CPU level against the pure Go bodies.
 func TestGcasmSimdMemory64(t *testing.T) {
-	t.Parallel()
-	bin := testfixture.Wasm(t, "simd_m64_word_gather_high.wasm")
-	for name, opts := range map[string]transpile.Options{"table": {}, "converted": {F16Table: true}} {
-		t.Run(name, func(t *testing.T) {
-			asm, _ := requireSameAsPure(t, bin, opts, `package main
+	asm, _ := requireSameAsPure(t, testfixture.Wasm(t, "simd_m64_word_gather_high.wasm"), transpile.Options{}, `package main
 
 import (
 	"fmt"
@@ -126,11 +122,9 @@ func main() {
 	}
 }
 `)
-			// Functions left to their Go bodies would give the same results.
-			if runtime.GOARCH == "amd64" && !strings.Contains(asm["amd64.s"], "noavx(SB)") {
-				t.Error("no assembly bodies for the SIMD functions")
-			}
-		})
+	// Functions left to their Go bodies would give the same results.
+	if runtime.GOARCH == "amd64" && !strings.Contains(asm["amd64.s"], "noavx(SB)") {
+		t.Error("no assembly bodies for the SIMD functions")
 	}
 }
 

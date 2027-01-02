@@ -338,7 +338,7 @@ func TestX64SpliceFusedScalarChain(t *testing.T) {
 	}
 }
 
-// The offsets of a scalar load are added to the memory base at 64 bits: the
+// The offset of a scalar load is added to the memory base at 64 bits: the
 // sum with the address does not wrap at 2^32.
 func TestSpliceFusedScalarLoadOffset(t *testing.T) {
 	address := simdfuse.Arg{Kind: simdfuse.ArgScalar, Index: 0}
@@ -365,9 +365,6 @@ func TestSpliceFusedScalarLoadOffset(t *testing.T) {
 		{[]simdfuse.Arg{address, param},
 			"ADD R2.UXTW, R20, R22\nFMOVS (R22)(R1.UXTW), F1\n",
 			"MOVL BX, R12\nMOVL CX, AX\nADDQ 32(R13), AX\nVMOVSS (AX)(R12*1), X1\n"},
-		{[]simdfuse.Arg{address, param, konst(2)},
-			"ADD $2, R20, R22\nADD R2.UXTW, R22, R22\nFMOVS (R22)(R1.UXTW), F1\n",
-			"MOVL BX, R12\nMOVL CX, AX\nADDQ 32(R13), AX\nVMOVSS 2(AX)(R12*1), X1\n"},
 	} {
 		tree := &simdfuse.Tree{
 			Name:       "simd_p_fxload",

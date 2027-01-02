@@ -32,18 +32,6 @@ func TestDefectsAreErrors(t *testing.T) {
 		}
 		return err
 	}
-	// The scan of all functions for tables goes on without one that has a defect,
-	// which the output leaves out here.
-	m, err := transpile.Parse(bytes.NewReader(testfixture.Wasm(t, "simd_m64_word_gather_high.wat")))
-	if err != nil {
-		t.Fatal(err)
-	}
-	unused := m.Functions[0]
-	unused.Body = []byte{0, 0x10, 100, 0x0b} // (call 100)
-	m.Functions = append(m.Functions, unused)
-	if _, err := transpile.Translate(io.Discard, m, transpile.Options{Package: "pkg", OutputImportPath: "x/pkg", PureOnly: true, F16Table: true}); err != nil {
-		t.Errorf("a function that is left out: %v", err)
-	}
 	parse := func(parse func(io.Reader) (*transpile.Module, error)) error {
 		_, err := parse(brokenReader{})
 		return err

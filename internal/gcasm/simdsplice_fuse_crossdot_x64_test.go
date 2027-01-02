@@ -124,75 +124,19 @@ func TestX64RawDotEmitsCollapsedMadd(t *testing.T) {
 	}
 }
 
-// f16Tree: one f16x4_cvt over a pair input.
-func f16Tree() *simdfuse.Tree {
-	return &simdfuse.Tree{
-		Name:     "simd_p_fxf16",
-		NumPairs: 1,
-		Nodes: []simdfuse.Node{
-			{Op: "f16x4_cvt", Args: []simdfuse.Arg{{Kind: simdfuse.ArgPairIn, Index: 0}}},
-		},
-		Roots: []int{0},
-	}
-}
-
-func TestX64F16CvtFeatureBodyUsesF16C(t *testing.T) {
-	var b strings.Builder
-	spliced, _, err := x64SpliceFused(&b, f16Tree(), &ConstPool{}, fuseTestOffs, false, 0)
-	if err != nil {
-		t.Fatalf("splice: %v", err)
-	}
-	if !spliced {
-		t.Fatal("not spliced")
-	}
-	asm := b.String()
-	for _, want := range []string{"VPAND", "VPACKUSDW X1, X1, X1", "VCVTPH2PS X1,", "// avx2 dot"} {
-		if !strings.Contains(asm, want) {
-			t.Errorf("feature body missing %q:\n%s", want, asm)
-		}
-	}
-	if strings.Contains(asm, "PCMPGTL") || strings.Contains(asm, "MULPS") {
-		t.Errorf("feature body still carries the SSE2 bit trick:\n%s", asm)
-	}
-}
-
-func TestX64F16CvtPortableKeepsBitTrick(t *testing.T) {
-	var b strings.Builder
-	spliced, _, err := x64SpliceFused(&b, f16Tree(), &ConstPool{}, fuseTestOffs, true, 0)
-	if err != nil {
-		t.Fatalf("splice: %v", err)
-	}
-	if !spliced {
-		t.Fatal("not spliced")
-	}
-	asm := b.String()
-	if strings.Contains(asm, "VCVTPH2PS") {
-		t.Errorf("portable body used F16C:\n%s", asm)
-	}
-	if !strings.Contains(asm, "PCMPGTL") {
-		t.Errorf("portable body missing the SSE2 bit trick:\n%s", asm)
-	}
-}
-
-// TestX64CrossDotBodiesAssemble: the raw-dot and F16C sequences pass
-// the real assembler (linux/amd64), pool constants included.
+// TestX64CrossDotBodiesAssemble: the raw-dot sequence passes the real
+// assembler (linux/amd64), pool constants included.
 func TestX64CrossDotBodiesAssemble(t *testing.T) {
 	pool := &ConstPool{}
 	var body strings.Builder
 	body.WriteString("TEXT ·fusedProbe(SB), NOSPLIT, $0-0\n")
-	for i, tree := range []*simdfuse.Tree{
-		crossChainTree(a64EvenSel, a64OddSel, simdfuse.Arg{Kind: simdfuse.ArgPairIn, Index: 2}),
-		f16Tree(),
-	} {
-		var b strings.Builder
-		spliced, _, err := x64SpliceFused(&b, tree, pool, fuseTestOffs, false, 0)
-		if err != nil {
-			t.Fatalf("splice %d: %v", i, err)
-		}
-		if !spliced {
-			t.Fatalf("splice %d: not spliced", i)
-		}
-		body.WriteString(b.String())
+	tree := crossChainTree(a64EvenSel, a64OddSel, simdfuse.Arg{Kind: simdfuse.ArgPairIn, Index: 2})
+	spliced, _, err := x64SpliceFused(&body, tree, pool, fuseTestOffs, false, 0)
+	if err != nil {
+		t.Fatalf("splice: %v", err)
+	}
+	if !spliced {
+		t.Fatal("not spliced")
 	}
 	body.WriteString("\tRET\n")
 	asm := "#include \"textflag.h\"\n\n" + body.String() + "\n" + pool.Emit()

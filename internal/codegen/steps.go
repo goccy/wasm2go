@@ -185,7 +185,7 @@ func bulkLength(v *ssa.Value) *ssa.Value {
 	switch v.Op {
 	case ssa.OpMemoryFill, ssa.OpMemoryCopy, ssa.OpMemoryInit, ssa.OpTableFill, ssa.OpTableCopy, ssa.OpTableInit:
 		n := v.Args[2]
-		if c, ok := constOf(n); !ok || c < 0 || c >= bulkStep {
+		if n.Op != ssa.OpConst32 && n.Op != ssa.OpConst64 || n.AuxInt < 0 || n.AuxInt >= bulkStep {
 			return n
 		}
 	}

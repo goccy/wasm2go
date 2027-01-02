@@ -1,12 +1,11 @@
 ;; simd_m64_word_gather_high.wat — an f16-style word gather on a memory64
 ;; whose word load has a static offset above 4 GiB: one i64 load of four
 ;; u16 indexes feeds four f32 lookups in an f16->f32 table at 4096 that
-;; fill a v128. The fused region reads the word's offset from the generated
-;; code's table of large constants.
+;; fill a v128. The generated code reads the word's offset from its table of
+;; large constants.
 (module
   (memory i64 0x10006 0x30000)
-  ;; init(): writes the whole table (each entry 1.0; the caller then writes
-  ;; the f16 conversion into it), as a guest initializes its f16 table.
+  ;; init(): writes 1.0 to the whole table.
   (func (export "init")
     (local $p i64) (local $q i64)
     (local.set $p (i64.const 4096))

@@ -9,7 +9,6 @@ import (
 	"go/parser"
 	"go/token"
 	"io"
-	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -689,33 +688,6 @@ func halfStore(lane int) string {
     i32.or
     i32.store16 offset=%d
 `, lane, 2*lane)
-}
-
-// The option that merges memory accesses has no effect on output that has lines:
-// a trap is on the line of one access.
-func TestDWARFLinesKeepAccessesApart(t *testing.T) {
-	bin := withDWARF(t, testfixture.Wasm(t, "simd_m64_word_gather_high.wasm"), 0)
-	translate := func(table, lines bool) map[string][]byte {
-		var out bytes.Buffer
-		res, err := transpile.Transpile(bytes.NewReader(bin), &out, transpile.Options{
-			Package: "pkg", OutputImportPath: "example.com/pkg", PureOnly: true, F16Table: table, DWARFLines: lines,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		files := maps.Clone(res.Files)
-		files["pkg.go"] = out.Bytes()
-		return files
-	}
-	same := func(lines bool) bool {
-		return maps.EqualFunc(translate(true, lines), translate(false, lines), bytes.Equal)
-	}
-	if same(false) {
-		t.Error("F16Table has no effect without lines either")
-	}
-	if !same(true) {
-		t.Error("F16Table has an effect")
-	}
 }
 
 // A line that Go has no directive for is left out.

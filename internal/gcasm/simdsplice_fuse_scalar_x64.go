@@ -186,34 +186,27 @@ func (p *x64ScalarPre) takeFpr(a simdfuse.Arg) (int, error) {
 
 // takeLoad consumes the operands of a load and returns the memory operand and
 // the GPR of the address, which the caller may clobber with the load. The
-// offsets go to the displacement and the memory base, at 64 bits, where they
-// do not wrap.
+// offset goes to the displacement or the memory base, at 64 bits, where it
+// does not wrap.
 func (p *x64ScalarPre) takeLoad(args []simdfuse.Arg) (mem, g string, err error) {
 	g, err = p.takeGpr(args[0])
 	if err != nil {
 		return "", "", err
 	}
-	base, disp := "", int64(0)
-	for _, off := range args[1:] {
-		switch {
-		case off.Kind == simdfuse.ArgConst:
-			disp += int64(uint32(off.Const))
-		case base != "":
-			return "", "", fmt.Errorf("fused splice %s: a load with two offset parameters", p.tree.Name)
-		default:
-			base = "AX"
-			fmt.Fprintf(p.b, "\tMOVL %s, AX\n", p.scalarReg(off))
-			if p.offs.HoistM != "" {
-				fmt.Fprintf(p.b, "\tADDQ %s, AX\n", p.offs.HoistM)
-			} else {
-				fmt.Fprintf(p.b, "\tADDQ %d(R13), AX\n", p.offs.M)
-			}
-		}
+	if len(args) == 1 {
+		return fmt.Sprintf("(%s)(%s*1)", x64MemBase(p.b, p.offs), g), g, nil
 	}
-	if base == "" {
-		base = x64MemBase(p.b, p.offs)
+	off := args[1]
+	if off.Kind == simdfuse.ArgConst {
+		return fmt.Sprintf("%d(%s)(%s*1)", uint32(off.Const), x64MemBase(p.b, p.offs), g), g, nil
 	}
-	return fmt.Sprintf("%s(%s)(%s*1)", x64Disp(disp), base, g), g, nil
+	fmt.Fprintf(p.b, "\tMOVL %s, AX\n", p.scalarReg(off))
+	if p.offs.HoistM != "" {
+		fmt.Fprintf(p.b, "\tADDQ %s, AX\n", p.offs.HoistM)
+	} else {
+		fmt.Fprintf(p.b, "\tADDQ %d(R13), AX\n", p.offs.M)
+	}
+	return fmt.Sprintf("(AX)(%s*1)", g), g, nil
 }
 
 func (p *x64ScalarPre) emit(i int, n *simdfuse.Node) error {

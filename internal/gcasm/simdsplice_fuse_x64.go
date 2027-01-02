@@ -291,83 +291,6 @@ func x64SpliceFusedCore(b *strings.Builder, tree *simdfuse.Tree, pool *ConstPool
 			needsTrap = true
 			loc[i] = fusedLoc{chained: willChain, pool: dst}
 			continue
-		} else if n.Op == "f16x4_cvt" {
-			// Four f16 values in the low 16 bits of each i32 lane -> f32
-			// lanes, computed with the SSE2 bit trick (F16C is
-			// tested with AVX2): f = as_float(mag<<13) * 0x1p+112 is
-			// exact for normals and denormals; inf/NaN lanes blend in
-			// sh|0x70000000 (exponent forced to 0xFF, payload<<13
-			// preserved); the sign rides (h<<16)&0x80000000. Bit-exact
-			// against the verified conversion table.
-			var src int
-			switch a := n.Args[0]; a.Kind {
-			case simdfuse.ArgNode:
-				if loc[a.Index].chained {
-					src = 0
-				} else {
-					src = loc[a.Index].pool
-				}
-			case simdfuse.ArgPairIn:
-				lo, hi := pairRegs(a)
-				fmt.Fprintf(b, "\tMOVQ %s, X1\n", lo)
-				fmt.Fprintf(b, "\tPINSRQ $1, %s, X1\n", hi)
-				src = 1
-			default:
-				return nil, false, fmt.Errorf("fused splice %s: malformed %s args", tree.Name, n.Op)
-			}
-			if pool == nil {
-				return nil, false, fmt.Errorf("fused splice %s: %s needs a const pool", tree.Name, n.Op)
-			}
-			c4 := func(w uint32) string {
-				blob := make([]byte, 16)
-				for i := 0; i < 4; i++ {
-					blob[i*4] = byte(w)
-					blob[i*4+1] = byte(w >> 8)
-					blob[i*4+2] = byte(w >> 16)
-					blob[i*4+3] = byte(w >> 24)
-				}
-				return pool.addBlob(blob)
-			}
-			if !portable {
-				// Feature body: hardware conversion, the x64 mirror of
-				// the arm64 xtn+fcvtl pair. Mask each lane to its low
-				// 16 bits (the conversion reads nothing else), pack the
-				// four u32 lanes into four contiguous u16s (exact — the
-				// masked values fit unsaturated), and convert with
-				// VCVTPH2PS (F16C, which the HasAVX2 gate requires).
-				// All VEX-128, so no ymm upper state is dirtied. The
-				// marker routes non-AVX2 hosts to the portable twin.
-				// A zero-extending 16x4 load already has empty upper
-				// lane halves, so its mask is dead weight.
-				if a := n.Args[0]; a.Kind == simdfuse.ArgNode && tree.Nodes[a.Index].Op == "v128_load16x4_u" {
-					fmt.Fprintf(b, "\tVPACKUSDW X%d, X%d, X1\n", src, src)
-				} else {
-					fmt.Fprintf(b, "\tVPAND ·%s(SB), X%d, X1\n", c4(0xFFFF), src)
-					b.WriteString("\tVPACKUSDW X1, X1, X1\n")
-				}
-				fmt.Fprintf(b, "\tVCVTPH2PS X1, X%d\n", dst)
-				b.WriteString("\t// avx2 dot\n")
-				loc[i] = fusedLoc{chained: willChain, pool: dst}
-				continue
-			}
-			fmt.Fprintf(b, "\tMOVOU X%d, X3\n", src)
-			b.WriteString("\tPSLLL $16, X3\n")
-			fmt.Fprintf(b, "\tPAND \u00b7%s(SB), X3\n", c4(0x80000000))
-			fmt.Fprintf(b, "\tMOVOU X%d, X1\n", src)
-			fmt.Fprintf(b, "\tPAND \u00b7%s(SB), X1\n", c4(0x7FFF))
-			b.WriteString("\tMOVOU X1, X2\n")
-			fmt.Fprintf(b, "\tPCMPGTL \u00b7%s(SB), X2\n", c4(0x7BFF))
-			b.WriteString("\tPSLLL $13, X1\n")
-			fmt.Fprintf(b, "\tMOVOU X1, X%d\n", dst)
-			fmt.Fprintf(b, "\tMULPS \u00b7%s(SB), X%d\n", c4(0x77800000), dst)
-			fmt.Fprintf(b, "\tPOR \u00b7%s(SB), X1\n", c4(0x70000000))
-			b.WriteString("\tPAND X2, X1\n")
-			fmt.Fprintf(b, "\tPANDN X%d, X2\n", dst)
-			b.WriteString("\tPOR X1, X2\n")
-			b.WriteString("\tPOR X3, X2\n")
-			fmt.Fprintf(b, "\tMOVOU X2, X%d\n", dst)
-			loc[i] = fusedLoc{chained: willChain, pool: dst}
-			continue
 		} else if n.Op == "f32x4_splat" {
 			// Broadcast a lane of the packed float register: a leaf
 			// float argument's lane, or a computed scalar terminal's.
@@ -1099,12 +1022,6 @@ func x64NodesVexClean(nodes []simdfuse.Node) bool {
 			n.Op == x64OpRawDot || n.Op == x64OpRawDotAcc ||
 			n.Op == x64OpRawDotWide || n.Op == x64OpRawDotWideAcc ||
 			n.Op == x64OpRawDotFold || n.Op == "f32x4_splat" {
-			continue
-		}
-		if n.Op == "f16x4_cvt" {
-			// VEX-128 VCVTPH2PS sequence in feature bodies — and the
-			// caller only consults this in feature bodies (usedAVX
-			// and vexClean are both !portable-gated).
 			continue
 		}
 		if n.Class() != simdfuse.ClassV128 {
