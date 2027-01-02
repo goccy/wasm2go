@@ -78,7 +78,6 @@ func requireOfEachLayout(t *testing.T, bin []byte, src, want string, entryExport
 	}{
 		{name: "single/pure", src: single, packageBytes: 1 << 30, opts: transpile.Options{PureOnly: true}},
 		{name: "single/asm", src: single, packageBytes: 1 << 30},
-		{name: "single/outline", src: single, packageBytes: 1 << 30, opts: transpile.Options{OutlineMinValues: 1}},
 		// A size of 1 calls most functions from another package.
 		{name: "multi/pure", src: src, packageBytes: 1, opts: transpile.Options{PureOnly: true}},
 		{name: "multi/asm", src: src, packageBytes: 1},

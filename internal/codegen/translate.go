@@ -213,18 +213,9 @@ type Options struct {
 	// in the traces of a panic, in a profile and in a debugger. The module
 	// must have been read with ParseDWARF. It costs speed: it implies
 	// PureOnly, and no memory accesses and no SIMD instructions of several
-	// statements are merged, so SIMDUnroll and F16Table have no effect.
+	// statements are merged, so F16Table has no effect.
 	DWARFLines bool
 
-	// OutlineMinValues enables outlining of large loops into their own
-	// functions and sets the minimum loop body size (in SSA values)
-	// worth extracting. 0 disables outlining. Modules whose hot
-	// functions exceed gc's pattern-matching appetite (kernel-library-sized)
-	// want a low threshold like 100; small modules gain nothing.
-	OutlineMinValues int
-	// SIMDUnroll unrolls eligible SIMD loops by this factor before
-	// scalarization, with exact trip routing. 0 disables.
-	SIMDUnroll int
 	// F16Table opts in to the f16-table-keyed rewrites, which replace
 	// the reads of a module's f16->f32 lookup table with the conversion
 	// instruction. They give the conversion, not what the table holds
@@ -276,14 +267,6 @@ type Result struct {
 	// descriptors, for the gcasm backend to synthesize inline bodies
 	// from. Nil when the scalarizer fused nothing. See internal/simdfuse.
 	FusedSimd map[string]*simdfuse.Tree
-	// Outlined maps chunk dir ("" single-package) to the names of loop
-	// functions extracted there (see internal/ssa/outline.go). The asm
-	// bundle keeps their pure-Go bodies on every GOARCH.
-	Outlined map[string][]string
-	// OutlinedSigs maps each extracted function name to its signature,
-	// letting the asm bundle transform its body like a translated
-	// function.
-	OutlinedSigs map[string]OutlinedSig
 	// GoBodies has the indexes of the functions that call one with several
 	// results, of those that use references, and of those in a cycle of tail
 	// calls: the asm bundle keeps their Go bodies on every GOARCH. So it does
@@ -707,8 +690,6 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 		return Result{}, err
 	}
 	res.FusedSimd = t.FusedTrees()
-	res.Outlined = t.outlinedByChunk
-	res.OutlinedSigs = t.outlinedSigs
 	res.GoBodies = t.goBodies
 	res.VectorAsm = t.vectorAsm
 	res.Lines = t.lines
@@ -994,18 +975,6 @@ type translator struct {
 	// f16Announced dedups the auto-detection log line per base.
 	f16Announced map[uint32]bool
 
-	// pendingOutlined holds loops extracted from the function being
-	// compiled, emitted as sibling decls in the same chunk.
-	pendingOutlined []ssa.OutlinedFunc
-	// outlinedByChunk records extracted-function names per chunk dir
-	// ("" single-package) so the asm bundle can register them as
-	// pure-Go fallbacks on the asm GOARCHs.
-	outlinedByChunk map[string][]string
-	// curOutlineFunc is the wasm index of the function currently in
-	// compileBodyViaSSA (chunk lookup for the extraction bookkeeping).
-	curOutlineFunc uint32
-	// outlinedSigs collects extraction signatures for Result.OutlinedSigs.
-	outlinedSigs map[string]OutlinedSig
 	// goBodies collects Result.GoBodies, and vectorAsm Result.VectorAsm.
 	goBodies  map[uint32]bool
 	vectorAsm map[string]map[uint32]*vecasm.Func
@@ -1940,18 +1909,6 @@ func (t *translator) emitModuleStruct() ast.Decl {
 			Type:  &ast.SelectorExpr{X: newID("unsafe"), Sel: newID("Pointer")},
 		})
 		t.use("unsafe")
-	}
-	if t.opts.OutlineMinValues > 0 {
-		// Boundary scratch for packed outlined-loop calls: the caller
-		// fills, the callee prologue drains, so one per-module array
-		// suffices at any nesting depth.
-		fields = append(fields, &ast.Field{
-			Names: []*ast.Ident{newID(t.fieldName("outlinePack"))},
-			Type: &ast.ArrayType{
-				Len: &ast.BasicLit{Kind: token.INT, Value: "128"},
-				Elt: newID("uint64"),
-			},
-		})
 	}
 
 	// The propagating-exception state, when the module uses EH. A wasm
@@ -3417,12 +3374,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 
 // emitDefinedFunctions emits one Go function per defined wasm function.
 // Function names are capitalized in multi-package mode so chunks can call
-// across packages. For void-return functions whose body matches the
-// "switch dispatcher" pattern (a single big switch where each case is just
-// `goto LeN` and the LeN sections are independent), the body is split
-// into per-case sub-functions plus a small parent dispatcher. This
-// collapses the SSA-memory-per-function term that otherwise dominates
-// compile RSS for Emscripten-built wasm.
+// across packages.
 //
 // Any per-function SSA failure surfaces as a hard error; the legacy
 // direct-opcode compiler that used to back-stop SSA gaps is gone, so
@@ -3435,25 +3387,25 @@ func (t *translator) emitDefinedFunctions() ([]ast.Decl, error) {
 		if !t.funcReachable(funcIdx) {
 			continue // dead function — dropped by whole-function DCE
 		}
-		decls, err := t.emitOneDefinedFunction(funcIdx)
+		fd, err := t.emitOneDefinedFunction(funcIdx)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, decls...)
+		out = append(out, fd)
 	}
 	return out, nil
 }
 
 // emitOneDefinedFunction compiles a single defined function and returns its
-// FuncDecl, plus any dispatch-split sub-functions. In multi-package mode the
-// caller is expected to set t.currentChunk to the chunk index that owns this
-// function before calling, so the function body's call/helper references
-// emit with the correct package qualifier.
+// FuncDecl. In multi-package mode the caller is expected to set
+// t.currentChunk to the chunk index that owns this function before calling,
+// so the function body's call/helper references emit with the correct
+// package qualifier.
 //
 // An SSA-side failure (unsupported opcode, verify mismatch, emit error) is
 // returned as a wrapped error that includes the function index and name;
 // the lower-level error already carries the opcode that failed.
-func (t *translator) emitOneDefinedFunction(funcIdx uint32) ([]ast.Decl, error) {
+func (t *translator) emitOneDefinedFunction(funcIdx uint32) (*ast.FuncDecl, error) {
 	localIdx := funcIdx - t.mod.NumImportedFuncs
 	fn := t.mod.Functions[localIdx]
 	ft := t.mod.Types[fn.TypeIdx]
@@ -3480,14 +3432,11 @@ func (t *translator) emitOneDefinedFunction(funcIdx uint32) ([]ast.Decl, error) 
 		fd.Doc = &ast.CommentGroup{List: []*ast.Comment{{Text: "//go:noinline"}}}
 	}
 	t.nameLocals(fd)
-	out := []ast.Decl{fd}
-	outlined, err := t.emitOutlinedDecls()
-	if err != nil {
-		return nil, fmt.Errorf("ssa: function %d (%s): %w", funcIdx, fnName, err)
+	if t.lineTable != nil {
+		t.recordFuncLines(fd)
+		clear(t.stmtOffsets)
 	}
-	out = append(out, outlined...)
-	t.recordLines(out)
-	return out, nil
+	return fd, nil
 }
 
 // compileBodyViaSSA runs the SSA pipeline end-to-end for a single
@@ -3541,19 +3490,6 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32) (body *ast.BlockStmt, err
 	// is shared. (Atomic ops are OpAtomicCall — MemOpt already treats them
 	// as barriers and never touches them.)
 	memOptOK := !t.memoryIsShared()
-	// SIMD loop unrolling runs BEFORE the fixpoint so its cloned
-	// pointer-bump chains constant-fold and the bounds/window passes
-	// see the unrolled straight-line body. OPT-IN via Options.SIMDUnroll:
-	// the guard CFG it builds still pushes hot functions from the
-	// structured emitter to the goto form, whose flattened statements
-	// defeat tree fusion — a net loss until the structurer accepts the
-	// shape.
-	if k := t.opts.SIMDUnroll; k >= 2 && !t.accessesHaveLines() {
-		if k > 8 {
-			k = 8
-		}
-		pass.UnrollSimdLoops(ssaFn, k, t.mod.Memory64())
-	}
 	const optFixpointCap = 8
 	fixpointReached := false
 	for i := 0; i < optFixpointCap; i++ {
@@ -3650,10 +3586,6 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32) (body *ast.BlockStmt, err
 	pass.HideKnownAddresses(ssaFn, t.mod.Memory64(), largeConstThreshold, constAddrThreshold)
 	pass.DCE(ssaFn)
 	ssa.Compact(ssaFn)
-	t.curOutlineFunc = funcIdx
-	if err := t.maybeOutline(ssaFn); err != nil {
-		return nil, fmt.Errorf("outline: %w", err)
-	}
 	insAfter := ssa.CountValues(ssaFn)
 	// A pass bug that produced a malformed CFG must not reach emit;
 	// surface the verify failure so the SSA bug is fixed at its source.

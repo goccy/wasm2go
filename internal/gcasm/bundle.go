@@ -61,18 +61,7 @@ type bundlePkg struct {
 // (multi-package mode leaves the root writer empty). The returned map
 // contains ONLY files gcasm adds or replaces; a nil entry value means
 // "delete this file from the tree".
-// SynthSig is the wasm-typed signature of a synthetic (outlined)
-// function, keyed by bare name. Bodies with a listed signature are
-// transformed exactly like translated FnN bodies.
-type SynthSig struct {
-	Params []wasm.ValType
-	Result *wasm.ValType
-	// Packed: the caller passes (m, *[len(Params)]uint64) and the
-	// body unpacks — the register ABI carries any boundary width.
-	Packed bool
-}
-
-func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importPath string, fused map[string]*simdfuse.Tree, outlined map[string][]string, synth map[string]SynthSig, cfg Config) (map[string][]byte, *BuildStats, error) {
+func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importPath string, fused map[string]*simdfuse.Tree, cfg Config) (map[string][]byte, *BuildStats, error) {
 	all := map[string][]byte{}
 	if len(mainSrc) > 0 {
 		all["gen.go"] = mainSrc
@@ -255,7 +244,7 @@ func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importP
 			if i < 0 {
 				continue
 			}
-			if _, isSynth := synth[f.Name[i+1:]]; !isSynth && !fnSymRe.MatchString(f.Name[i+1:]) {
+			if !fnSymRe.MatchString(f.Name[i+1:]) {
 				continue
 			}
 			fpkg := f.Name[:i]
@@ -288,7 +277,7 @@ func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importP
 			if len(pfns) == 0 {
 				continue
 			}
-			asm, pd, err := buildPkg(mod, importPath, rel, pfns, ac.dm, pkgSigs, fnKinds, isFallbackSig, fnOwnerByArch[spec.name], pure, archStats, spec, modOffs, fused, outlined[rel], synth, ovr, cfg)
+			asm, pd, err := buildPkg(mod, importPath, rel, pfns, ac.dm, pkgSigs, fnKinds, isFallbackSig, fnOwnerByArch[spec.name], pure, archStats, spec, modOffs, fused, ovr, cfg)
 			if err != nil {
 				return nil, nil, fmt.Errorf("gcasm bundle %s/%s: %w", pkgOrRoot(rel), spec.name, err)
 			}
@@ -670,15 +659,12 @@ var (
 )
 
 // declSig renders the Go declaration signature shared by the plain
-// decl and the gated stub decls. Packed boundaries carry only the
-// module pointer; their values ride the per-module scratch.
-func declSig(rel, name string, declParams, declResults []wasm.ValType, synth map[string]SynthSig) string {
+// decl and the gated stub decls.
+func declSig(rel string, declParams, declResults []wasm.ValType) string {
 	var sigB strings.Builder
 	fmt.Fprintf(&sigB, "(m %s", moduleTypeName(rel))
-	if ss, isSynth := synth[name]; !isSynth || !ss.Packed {
-		for i, p := range declParams {
-			fmt.Fprintf(&sigB, ", l%d %s", i, goTypeName(wasmKind(p)))
-		}
+	for i, p := range declParams {
+		fmt.Fprintf(&sigB, ", l%d %s", i, goTypeName(wasmKind(p)))
 	}
 	sigB.WriteString(")")
 	for i, r := range declResults {
@@ -707,8 +693,6 @@ func buildPkg(
 	arch archSpec,
 	modOffs *ModuleOffsets,
 	fused map[string]*simdfuse.Tree,
-	outlinedNames []string,
-	synth map[string]SynthSig,
 	ovr map[string]*AsmOverride,
 	cfg Config,
 ) (*pkgAsm, *pkgDecls, error) {
@@ -923,20 +907,21 @@ func buildPkg(
 	}
 
 	sort.Slice(pfns, func(i, j int) bool { return pfns[i].Name < pfns[j].Name })
-	seenSynth := map[string]bool{}
 	// levelBody is a body named sym for a CPU that has featureVar.
 	type levelBody struct{ featureVar, sym, text string }
 	for _, f := range pfns {
 		name := f.Name[strings.LastIndex(f.Name, ".")+1:]
-		var params []ArgKind
-		var names []string
-		var hasRes bool
-		var res ArgKind
-		var declParams, declResults []wasm.ValType
+		idx64, err := strconv.ParseUint(fnSymRe.FindStringSubmatch(name)[1], 10, 32)
+		if err != nil {
+			return nil, nil, err
+		}
+		idx := uint32(idx64)
+		params, names, hasRes, res := fnKinds(idx)
+		ft := mod.FuncTypeOf(idx)
+		goBodyOnly := isFallbackSig(idx) // whether the assembly cannot come from the Go body
+		own := cfg.VectorAsm[arch.name][idx]
+		var vector *levelBody // the text of own
 		var argBytes string
-		var goBodyOnly bool   // whether the assembly cannot come from the Go body
-		var own *vecasm.Func  // that of cfg.VectorAsm
-		var vector *levelBody // its text
 		ov := overrideOf(name)
 		// useGoBody leaves the function to its Go body, which also takes the
 		// place of an assembly override: a body without a lowered one has
@@ -954,82 +939,40 @@ func buildPkg(
 				fmt.Fprintf(os.Stderr, "wasm2go: assembly override %s (%s) is not used: the function has no lowered assembly body to go with it\n", ov.Export, arch.name)
 			}
 		}
-		if ss, isSynth := synth[name]; isSynth {
-			seenSynth[name] = true
-			if ss.Packed {
-				// The boundary rides the per-module scratch; only m
-				// crosses the call.
-				params, names = []ArgKind{ArgPtr}, []string{"m"}
-			} else {
-				params, names = []ArgKind{ArgPtr}, []string{"m"}
-				for i, p := range ss.Params {
-					params = append(params, wasmKind(p))
-					names = append(names, fmt.Sprintf("l%d", i))
+		if own != nil && ov == nil {
+			vector = &levelBody{featureVar: arch.simdVar, sym: name}
+			if arch.simdVar != "" {
+				vector.sym += arch.portableSuffix
+			}
+			argBytes = strconv.Itoa(own.ArgBytes())
+			var fields []string
+			vector.text, fields, err = own.Text(vector.sym, func(c vecasm.Callee) (string, error) {
+				if !c.Helper {
+					return fnOperand(fnOwner[c.Name], c.Name, c.Index), nil
 				}
-			}
-			if ss.Result != nil {
-				hasRes, res = true, wasmKind(*ss.Result)
-				declResults = []wasm.ValType{*ss.Result}
-			}
-			declParams = ss.Params
-			// Pure-Go bodies are forbidden on the asm GOARCHs, so a
-			// boundary the register marshalling cannot carry is a hard
-			// error — the outline eligibility caps should have kept
-			// this shape from ever being extracted.
-			args, _, err := AssignABIInternal(params, hasRes, res)
-			if err != nil {
-				return nil, nil, fmt.Errorf("outlined %s: %w", name, err)
-			}
-			for _, a := range args {
-				if a.Reg == "" {
-					return nil, nil, fmt.Errorf("outlined %s: argument beyond the register ABI", name)
+				owner := importPath
+				if rel != "" {
+					owner += "/base"
 				}
-			}
-		} else {
-			m := fnSymRe.FindStringSubmatch(name)
-			idx64, err := strconv.ParseUint(m[1], 10, 32)
+				_, _, operand, ok := helperSig(owner + "." + c.Name)
+				if !ok {
+					return "", fmt.Errorf("%s: no way to call %s", name, c.Name)
+				}
+				return operand, nil
+			}, func(data []byte) string { return "·" + pool.addBlob(data) + "(SB)" })
 			if err != nil {
 				return nil, nil, err
 			}
-			idx := uint32(idx64)
-			params, names, hasRes, res = fnKinds(idx)
-			declParams, declResults = mod.FuncTypeOf(idx).Params, mod.FuncTypeOf(idx).Results
-			goBodyOnly = isFallbackSig(idx)
-			if own = cfg.VectorAsm[arch.name][idx]; own != nil && ov == nil {
-				vector = &levelBody{featureVar: arch.simdVar, sym: name}
-				if arch.simdVar != "" {
-					vector.sym += arch.portableSuffix
+			for _, field := range fields {
+				key := vecasm.FieldConst(field)
+				if !fieldConsts[key] {
+					fieldConsts[key] = true
+					decls = append(decls, declPart{key: key, text: fmt.Sprintf("const %s = unsafe.Offsetof((%s)(nil).%s)\n", key, moduleTypeName(rel), field)})
 				}
-				argBytes = strconv.Itoa(own.ArgBytes())
-				var fields []string
-				vector.text, fields, err = own.Text(vector.sym, func(c vecasm.Callee) (string, error) {
-					if !c.Helper {
-						return fnOperand(fnOwner[c.Name], c.Name, c.Index), nil
-					}
-					owner := importPath
-					if rel != "" {
-						owner += "/base"
-					}
-					_, _, operand, ok := helperSig(owner + "." + c.Name)
-					if !ok {
-						return "", fmt.Errorf("%s: no way to call %s", name, c.Name)
-					}
-					return operand, nil
-				}, func(data []byte) string { return "·" + pool.addBlob(data) + "(SB)" })
-				if err != nil {
-					return nil, nil, err
-				}
-				for _, field := range fields {
-					key := vecasm.FieldConst(field)
-					if !fieldConsts[key] {
-						fieldConsts[key] = true
-						decls = append(decls, declPart{key: key, text: fmt.Sprintf("const %s = unsafe.Offsetof((%s)(nil).%s)\n", key, moduleTypeName(rel), field)})
-					}
-				}
-			} else if goBodyOnly {
-				useGoBody()
-				continue
 			}
+		} else if goBodyOnly {
+			useGoBody()
+			continue
 		}
 		// transformAs transforms the listing into a body named sym: with
 		// the splices of the architecture's highest level, of the level
@@ -1063,12 +1006,9 @@ func buildPkg(
 		// leaves it to its Go body: a duff body, a jump table that the
 		// leaf asm cannot reproduce, or a SIMD call past
 		// what a splice can hold (transparent to callers), rather than
-		// aborting the whole bundle. Outlined bodies are the exception:
-		// they must not exist as pure Go on the asm GOARCHs, so nothing
-		// may quietly degrade.
+		// aborting the whole bundle.
 		fallsBack := func(err error) bool {
-			_, isSynth := synth[name]
-			return !isSynth && (errors.Is(err, errUnsupportedDuff) || errors.Is(err, errUnsupportedJumpTable) || errors.Is(err, errSimdPairUnspliced))
+			return errors.Is(err, errUnsupportedDuff) || errors.Is(err, errUnsupportedJumpTable) || errors.Is(err, errSimdPairUnspliced)
 		}
 		// emit writes the function: a body of its name alone, or a dispatch stub and
 		// one body per CPU level, most specific first, of which the last one tests
@@ -1079,7 +1019,7 @@ func buildPkg(
 			}
 			stats.Transformed++
 			textNames[name] = true
-			sig := declSig(rel, name, declParams, declResults, synth)
+			sig := declSig(rel, ft.Params, ft.Results)
 			if last := len(levels) - 1; levels[last].sym != name {
 				var tested [][2]string
 				for _, l := range levels[:last] {
@@ -1232,14 +1172,6 @@ func buildPkg(
 			stats.AsmOverrides++
 		}
 		emit(levels...)
-	}
-	// Every outlined function must have surfaced in the capture and
-	// been transformed; a missing one would silently keep a pure-Go
-	// body on an asm GOARCH.
-	for _, n := range outlinedNames {
-		if !seenSynth[n] {
-			return nil, nil, fmt.Errorf("outlined %s: not present in the %s capture", n, arch.name)
-		}
 	}
 	// Every captured fn must leave the loop above either with a TEXT
 	// body or registered as a pure-Go fallback. A name that slips

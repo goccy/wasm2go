@@ -1,18 +1,9 @@
 package transpile_test
 
-// End-to-end coverage for SIMD loop unrolling: the cg_simd_loop
-// fixture runs its counted loops at every trip count around the
-// unroll factor (remainder loop, exact multiples, below-factor trips)
-// and under every pass configuration, and all configurations must
-// agree with the Go-side reference sums.
-
 import (
-	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -20,7 +11,9 @@ import (
 	"github.com/goccy/wasm2go/transpile"
 )
 
-func TestGcasmSimdLoopUnroll(t *testing.T) {
+// TestGcasmSimdLoop runs the counted loops of cg_simd_loop.wat with 0 to 9
+// iterations at every CPU level: they give what the same loops in Go give.
+func TestGcasmSimdLoop(t *testing.T) {
 	t.Parallel()
 	bin := testfixture.Wasm(t, "cg_simd_loop.wasm")
 
@@ -30,7 +23,9 @@ func TestGcasmSimdLoopUnroll(t *testing.T) {
 	mainSrc := `package main
 
 import (
+	"encoding/binary"
 	"fmt"
+	"math"
 
 	"prog/pkg"
 )
@@ -48,6 +43,13 @@ func main() {
 			m.Seed8(base+18*it+1, 0)
 		}
 	}
+	// The table of its scales: different ones, so small that an i32 holds
+	// the sums.
+	for i := range int32(64) {
+		for j, c := range binary.LittleEndian.AppendUint32(nil, math.Float32bits(float32(i%7+1)*5e-7)) {
+			m.Seed8(768+4*i+int32(j), int32(c))
+		}
+	}
 	for i := int32(0); i < 160; i++ {
 		m.Seed8(2048+i, (i*13+5)%256)
 		m.Seed8(3072+i, (i*11+9)%256)
@@ -55,44 +57,13 @@ func main() {
 	for n := int32(0); n <= 9; n++ {
 		m.Axpy(2048, 3072, n)
 		m.Strideaxpy(2048, 3072, n, 20)
+		m.Strideaxpy3(2048, 3072, n/3, 20)
 		m.Axpy64(2048, 3072, int64(n))
-		fmt.Print(m.Loopsum(0, n), " ", m.Dot2(0, 256, n), " ", m.Quantnarrow(0, n), " ", m.Scaledot(0, 256, n), " ", m.Loopsum(3072, n), " ", m.Gathersum(0, n), " ", m.Loopsum64(0, int64(n)), " ", m.Gemm4(0, 512, int64(n), 20), " ")
+		fmt.Print(m.Loopsum(0, n), " ", m.Dot2(0, 256, n), " ", m.Quantnarrow(0, n), " ", m.Scaledot(0, 256, n), " ", m.Loopsum(3072, n), " ", m.Gathersum(0, n), " ", m.Loopsum64(0, int64(n)), " ", m.Gemm4(0, 512, int64(n), 20), " ", m.Gathersum2(0, n/2), " ", m.Scaledot2(0, 256, n/2), " ")
 	}
 	fmt.Println()
 }
 `
-	build := func(t *testing.T, opts transpile.Options, wantChase bool) string {
-		t.Helper()
-		dir, _ := writeProgram(t, bin, opts, false, mainSrc)
-		if wantChase {
-			// The scaledot scale chain must have been internalized as
-			// scalar nodes (the synthetic helper bodies then call the
-			// scalar helpers in their pure fallback).
-			chased := false
-			files, err := filepath.Glob(filepath.Join(dir, "pkg", "*"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, file := range files {
-				data, err := os.ReadFile(file)
-				if err != nil {
-					t.Fatal(err)
-				}
-				chased = chased || bytes.Contains(data, []byte("simd_scalar_i32_load16_u"))
-			}
-			if !chased {
-				t.Error("scale chain was not internalized: no simd_scalar_i32_load16_u in generated output")
-			}
-		}
-		outs := goRunAtCPULevels(t, dir)
-		for level, out := range outs {
-			if out != outs["host"] {
-				t.Errorf("%s: got\n%s\nthe host's CPU level gives\n%s", level, out, outs["host"])
-			}
-		}
-		return strings.TrimSpace(outs["host"])
-	}
-
 	// Go-side reference.
 	mem := make([]byte, 4096)
 	for i := 0; i < 1024; i++ {
@@ -103,6 +74,9 @@ func main() {
 			mem[base+18*it] = byte((base/8 + it*3) % 64)
 			mem[base+18*it+1] = 0
 		}
+	}
+	for i := range 64 {
+		binary.LittleEndian.PutUint32(mem[768+4*i:], math.Float32bits(float32(i%7+1)*5e-7))
 	}
 	for i := int32(0); i < 160; i++ {
 		mem[2048+i] = byte((i*13 + 5) % 256)
@@ -191,7 +165,7 @@ func main() {
 			for l := int32(0); l < 4; l++ {
 				ax := int32(binary.LittleEndian.Uint32(mem[bx+2+4*l:]))
 				ay := int32(binary.LittleEndian.Uint32(mem[by+2+4*l:]))
-				acc[l] += prod * (float32(ax) * float32(ay))
+				acc[l] += float32(prod * (float32(ax) * float32(ay))) // not one operation with the addition
 			}
 		}
 		var out int32
@@ -273,31 +247,34 @@ func main() {
 	for n := int32(0); n <= 9; n++ {
 		axpy(2048, 3072, n)
 		strideaxpy(2048, 3072, n, 20)
+		strideaxpy(2048, 3072, n/3*3, 20)
 		axpy(2048, 3072, n) // axpy64 mirrors axpy semantics
-		fmt.Fprintf(&want, "%d %d %d %d %d %d %d %d ", loopsum(0, n), dot2(0, 256, n), quantnarrow(0, n), scaledot(0, 256, n), loopsum(3072, n), gathersum(0, n), loopsum(0, n), gemm4(0, 512, int64(n), 20))
+		fmt.Fprintf(&want, "%d %d %d %d %d %d %d %d %d %d ", loopsum(0, n), dot2(0, 256, n), quantnarrow(0, n), scaledot(0, 256, n), loopsum(3072, n), gathersum(0, n), loopsum(0, n), gemm4(0, 512, int64(n), 20), gathersum(0, n/2*2), scaledot(0, 256, n/2*2))
 	}
 
-	configs := []struct {
-		name      string
-		opts      transpile.Options
-		wantChase bool
-	}{
-		{"unroll", transpile.Options{SIMDUnroll: 4}, true},
-		{"nounroll", transpile.Options{}, false},
+	// The chain that computes the scale of a block is part of a region.
+	scaled := false
+	for _, tree := range translateFused(t, "cg_simd_loop.wasm", transpile.Options{StepBudget: true, PureOnly: true}).FusedSimd {
+		for _, node := range tree.Nodes {
+			scaled = scaled || node.Op == "scalar_i32_load16_u"
+		}
+	}
+	if !scaled {
+		t.Error("no fused region loads the index of a scale")
+	}
+
+	for name, opts := range map[string]transpile.Options{
+		"default": {},
 		// With a step budget, the assembly comes from the compiler's
 		// listing, with fused regions.
-		{"steps", transpile.Options{StepBudget: true}, false},
-		{"unroll+steps", transpile.Options{SIMDUnroll: 4, StepBudget: true}, true},
-		// Loop outlining (threshold 2 = outline every eligible loop),
-		// alone and combined with unrolling.
-		{"outline", transpile.Options{OutlineMinValues: 2}, false},
-		{"outline+unroll", transpile.Options{OutlineMinValues: 2, SIMDUnroll: 4}, false},
-	}
-	for _, cfg := range configs {
-		t.Run(cfg.name, func(t *testing.T) {
-			got := build(t, cfg.opts, cfg.wantChase)
-			if got != strings.TrimSpace(want.String()) {
-				t.Errorf("got  %q\nwant %q", got, strings.TrimSpace(want.String()))
+		"steps": {StepBudget: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, _ := writeProgram(t, bin, opts, false, mainSrc)
+			for level, got := range goRunAtCPULevels(t, dir) {
+				if got = strings.TrimSpace(got); got != strings.TrimSpace(want.String()) {
+					t.Errorf("%s: got  %q\nwant %q", level, got, strings.TrimSpace(want.String()))
+				}
 			}
 		})
 	}

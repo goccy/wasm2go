@@ -334,10 +334,6 @@ func (s *selector) operation(v *ssa.Value) {
 	case ssa.OpExcClear:
 		set(s.pending, s.constant(constant{kind: ssa.TypeI32}))
 	case ssa.OpCallDirect:
-		if v.Aux != nil {
-			s.fail("a call of an outlined function")
-			return
-		}
 		index := uint32(v.AuxInt)
 		name, sig := s.env.Func(index)
 		s.call(Callee{Name: name, Index: index}, sig, v)
