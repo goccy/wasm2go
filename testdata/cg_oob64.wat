@@ -3,9 +3,11 @@
 ;; close to 2^64 the address is.
 ;;
 ;; The bulk exports (w_<svc>_<mt>) take the address in l0 and go through the
-;; generated Inv_<svc>_<mt> entry points; load_at is a direct export.
+;; generated Inv_<svc>_<mt> entry points; load_at is a direct export. The
+;; maximum of 16 GiB is past a wasm32 reservation, so that the ceiling of an
+;; image can be longer than one.
 (module
-  (memory (export "memory") i64 1)
+  (memory (export "memory") i64 1 0x40000)
   ;; A shared memory image needs at least one data segment.
   (data (i64.const 1024) "oob")
 

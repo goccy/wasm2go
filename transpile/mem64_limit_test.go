@@ -2,6 +2,8 @@ package transpile_test
 
 import (
 	"bytes"
+	"io"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -9,34 +11,29 @@ import (
 	"github.com/goccy/wasm2go/transpile"
 )
 
-// TestMem64LimitFromOptions pins the limit of a memory64 memory that
-// declares no maximum, or one that no address space can hold, when
-// Memory64Max gives one: rounded up to whole pages, memory.grow reaches it
-// and no further, the last byte below it is the guest's and the first byte at
-// it traps. Both backends.
-func TestMem64LimitFromOptions(t *testing.T) {
+// TestMem64Limit pins the limit of a memory64 memory, its declared maximum:
+// memory.grow reaches it and no further, the last byte below it is the
+// guest's and the first byte at it traps. Both backends, and a shared memory.
+func TestMem64Limit(t *testing.T) {
 	t.Parallel()
-	noMaximum := []byte{0x05, 0x03, 0x01, 0x04, 0x01} // the memory section
-	bin := testfixture.Wasm(t, "cg_mem64_fault.wat")
-	if n := bytes.Count(bin, noMaximum); n != 1 {
+	// The memory section: a maximum of 16 pages, and the flags before it.
+	memory := func(flags byte) []byte { return []byte{0x05, 0x04, 0x01, flags, 0x01, 0x10} }
+	fixture := testfixture.Wasm(t, "cg_mem64_limit.wat")
+	if n := bytes.Count(fixture, memory(0x05)); n != 1 {
 		t.Fatalf("the fixture has %d memory sections as expected here", n)
 	}
-	maximum := func(flags byte) []byte { // of 2^48 pages, the most that is valid
-		return []byte{0x05, 0x0a, 0x01, flags, 0x01, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x40}
-	}
 	for _, tc := range []struct {
-		name   string
-		memory []byte
-		opts   transpile.Options
+		name  string
+		flags byte
+		opts  transpile.Options
 	}{
-		{"asm", noMaximum, transpile.Options{Memory64Max: 16<<16 - 100}},
-		{"pure", noMaximum, transpile.Options{Memory64Max: 16<<16 - 100, PureOnly: true}},
-		{"maximum/asm", maximum(0x05), transpile.Options{Memory64Max: 16<<16 - 100}},
-		{"maximum/pure", maximum(0x05), transpile.Options{Memory64Max: 16<<16 - 100, PureOnly: true}},
-		{"maximum/shared", maximum(0x07), transpile.Options{Memory64Max: 16<<16 - 100, PureOnly: true}},
+		{"asm", 0x05, transpile.Options{}},
+		{"pure", 0x05, transpile.Options{PureOnly: true}},
+		{"shared/asm", 0x07, transpile.Options{}},
+		{"shared/pure", 0x07, transpile.Options{PureOnly: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bin := bytes.Replace(bin, noMaximum, tc.memory, 1)
+			bin := bytes.Replace(fixture, memory(0x05), memory(tc.flags), 1)
 			got := runMem64(t, buildMem64Bin(t, bin, `package main
 
 import (
@@ -76,22 +73,47 @@ func main() {
 	}
 }
 
-// TestMem64LimitRefused pins the memory64 modules wasm2go refuses: one
-// whose declared minimum exceeds its limit (the 4 GiB default, or
-// Memory64Max), and one whose Memory64Max is more than a reservation of
-// address space may hold.
+// A maximum that no address space can hold is like none: the memory grows, but
+// not past 4 GiB.
+func TestMem64MaximumOutOfReach(t *testing.T) {
+	for _, shared := range []string{"", " shared"} {
+		t.Run("memory"+shared, func(t *testing.T) {
+			t.Parallel()
+			if shared != "" && strconv.IntSize == 32 {
+				t.Skip("a shared memory is allocated at its limit")
+			}
+			bin := testfixture.WasmOf(t, `(module (memory i64 1 0x1000000000000`+shared+`)
+				(func (export "grow") (param i64) (result i64) (memory.grow (local.get 0))))`)
+			got := runMem64(t, buildMem64Bin(t, bin, `package main
+
+import (
+	"fmt"
+
+	"m64test/pkg"
+)
+
+func main() {
+	m := pkg.New()
+	fmt.Println(m.Grow(65536), m.Grow(1), m.Grow(0))
+}
+`, transpile.Options{PureOnly: true}))
+			if want := "-1 1 2"; got != want {
+				t.Errorf("got %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// TestMem64LimitRefused pins the memory64 modules wasm2go refuses: those whose
+// declared minimum exceeds the limit of 4 GiB of a memory that declares no
+// maximum, or one that no reservation of address space can hold.
 func TestMem64LimitRefused(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		limits   []byte // the memory's limits: flags, min[, max] (LEB128)
-		opts     transpile.Options
-		wantText string
+		name   string
+		limits []byte // the memory's limits: flags, min[, max] (LEB128)
 	}{
-		{"minimum past the default", []byte{0x04, 0x81, 0x80, 0x04}, transpile.Options{}, "minimum of 65537 pages exceeds its limit of 4294967296 bytes"},
-		{"minimum past Memory64Max", []byte{0x04, 0x11}, transpile.Options{Memory64Max: 1 << 20}, "minimum of 17 pages exceeds its limit of 1048576 bytes"},
-		{"minimum past the default below a maximum", []byte{0x05, 0x81, 0x80, 0x04, 0x80, 0x80, 0x80, 0x80, 0x10}, transpile.Options{}, "minimum of 65537 pages exceeds its limit of 4294967296 bytes"},
-		{"Memory64Max past a reservation", []byte{0x04, 0x01}, transpile.Options{Memory64Max: 1 << 48}, "Memory64Max 281474976710656 is more than"},
-		{"both past a reservation", []byte{0x05, 0x01, 0x80, 0x80, 0x80, 0x80, 0x10}, transpile.Options{Memory64Max: 1 << 48}, "Memory64Max 281474976710656 is more than"},
+		{"no maximum", []byte{0x04, 0x81, 0x80, 0x04}},
+		{"maximum past a reservation", []byte{0x05, 0x81, 0x80, 0x04, 0x80, 0x80, 0x80, 0x80, 0x10}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bin := append([]byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x05, byte(1 + len(tc.limits)), 0x01}, tc.limits...)
@@ -99,11 +121,9 @@ func TestMem64LimitRefused(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var buf bytes.Buffer
-			tc.opts.Package, tc.opts.OutputImportPath = "pkg", "m64test/pkg"
-			_, err = transpile.Translate(&buf, m, tc.opts)
-			if err == nil || !strings.Contains(err.Error(), tc.wantText) {
-				t.Fatalf("Translate: %v, want an error containing %q", err, tc.wantText)
+			_, err = transpile.Translate(io.Discard, m, transpile.Options{Package: "pkg", OutputImportPath: "m64test/pkg"})
+			if want := "minimum of 65537 pages exceeds its limit of 4294967296 bytes"; err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("Translate: %v, want an error containing %q", err, want)
 			}
 		})
 	}

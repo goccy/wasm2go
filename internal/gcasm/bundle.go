@@ -272,6 +272,7 @@ func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importP
 		// capture — a module with no SIMD) keeps memory ops on the
 		// marshalled path.
 		modOffs := FindModuleOffsets(ac.fns, spec.name)
+		var helpers []string // those of all packages (pkgDecls.helpers)
 		for _, rel := range pkgList {
 			pfns := ac.byPkg[rel]
 			if len(pfns) == 0 {
@@ -281,23 +282,44 @@ func Build(mod *wasm.Module, mainSrc []byte, resFiles map[string][]byte, importP
 			if err != nil {
 				return nil, nil, fmt.Errorf("gcasm bundle %s/%s: %w", pkgOrRoot(rel), spec.name, err)
 			}
-			if declsByPkg[rel] == nil {
+			if asmByPkg[rel] == nil {
 				asmByPkg[rel] = map[string]*pkgAsm{}
+			}
+			if declsByPkg[rel] == nil {
 				declsByPkg[rel] = map[string]*pkgDecls{}
 			}
 			asmByPkg[rel][spec.name] = asm
 			declsByPkg[rel][spec.name] = pd
+			helpers = append(helpers, pd.helpers...)
+		}
+		if !asmhost.Plan9AsmPathSafe(importPath) {
+			continue // the assembly calls none by its name
+		}
+		// The assembly of other packages can only call a Go function for
+		// which the compiler makes an ABI0 wrapper. It does so for one that
+		// the assembly of its own package names, or that has a linkname.
+		slices.Sort(helpers)
+		for _, sym := range slices.Compact(helpers) {
+			i := strings.LastIndex(sym, ".")
+			rel, name := strings.TrimPrefix(strings.TrimPrefix(sym[:i], importPath), "/"), sym[i+1:]
+			if declsByPkg[rel] == nil {
+				declsByPkg[rel] = map[string]*pkgDecls{}
+			}
+			pd := declsByPkg[rel][spec.name]
+			if pd == nil {
+				pd = &pkgDecls{constraint: asmhost.AsmConstraint(mod, spec.name), pkgName: pkgNameOf(rel, pure)}
+				declsByPkg[rel][spec.name] = pd
+			}
+			pd.parts = append(pd.parts, declPart{key: "linkname " + name, text: "//go:linkname " + name + "\n"})
 		}
 	}
-	for _, rel := range pkgList {
-		if byArch := declsByPkg[rel]; byArch != nil {
-			prefix := ""
-			if rel != "" {
-				prefix = rel + "/"
-			}
-			writeAsm(out, prefix, asmByPkg[rel])
-			writeDecls(out, prefix, byArch)
+	for rel, byArch := range declsByPkg {
+		prefix := ""
+		if rel != "" {
+			prefix = rel + "/"
 		}
+		writeAsm(out, prefix, asmByPkg[rel])
+		writeDecls(out, prefix, byArch)
 	}
 
 	// Interface-method keep-alives: import calls (m.XImports.M(...))
@@ -776,33 +798,32 @@ func buildPkg(
 	mirrorVars := map[string]bool{}  // feature mirrors already declared in this package
 	fieldConsts := map[string]bool{} // and the offsets of fields of the Module
 
-	// helperForward returns the local Go wrapper through which this
-	// package's asm calls sym, a Go helper of another package, declaring
-	// it on first use. The wrappers are numbered in the order of their
-	// first use: every call site spells the name, and a number is shorter
-	// than the helper's package and name (the decls file pairs each with
-	// its helper through a linkname). The asm names wrapper gcasmH<n> by
-	// the macro Hp<n> where that pays (see asmMacros); helperForward
-	// returns n, the wrapper's number.
-	helperNums := map[string]string{} // helper → its wrapper's number
-	helperForward := func(sym string, sig goSigB) string {
-		if n, ok := helperNums[sym]; ok {
-			return n
-		}
-		n := strconv.Itoa(len(goForwards))
-		helperNums[sym] = n
-		goForwards["gcasmH"+n] = sym
-		goForwardSig["gcasmH"+n] = sig
-		return n
-	}
-	// helperOperand returns how the asm names the wrapper of helper sym.
+	// helperOperand returns how the asm names sym, a Go helper of another
+	// package: by its own name, for which Build gives it a linkname in its
+	// package, or, where plan 9 cannot spell the package's path, by a local Go
+	// wrapper that pulls it through a linkname. The helpers are numbered in
+	// the order of their first use, for the macro Hp<n> that stands for the
+	// name where that pays (see asmMacros), and for the wrapper gcasmH<n>.
+	helperNums := map[string]string{}
 	helperOperand := func(sym string, sig goSigB) string {
-		n := helperForward(sym, sig)
-		wrap := "·gcasmH" + n
-		if macroPays(callRefs[sym], "Hp"+n, wrap) {
-			wrap = macros.name("Hp"+n, wrap)
+		n, ok := helperNums[sym]
+		if !ok {
+			n = strconv.Itoa(len(helperNums))
+			helperNums[sym] = n
 		}
-		return wrap
+		i := strings.LastIndex(sym, ".")
+		name := asmSpellPath(sym[:i]) + "·" + sym[i+1:]
+		if asmhost.Plan9AsmPathSafe(sym[:i]) {
+			spelledRemote[sym] = true
+		} else {
+			name = "·gcasmH" + n
+			goForwards["gcasmH"+n] = sym
+			goForwardSig["gcasmH"+n] = sig
+		}
+		if macroPays(callRefs[sym], "Hp"+n, name) {
+			name = macros.name("Hp"+n, name)
+		}
+		return name
 	}
 	// remoteName returns how the asm names function name, of index idx,
 	// of the package at path pkg (one plan 9 can spell), when the file
@@ -817,10 +838,11 @@ func buildPkg(
 		return macros.name("Fn"+idx, sym)
 	}
 	// fnOperand returns how the asm names the function name, of index idx, of the
-	// module, which is in the package at path cpkg.
-	fnOperand := func(cpkg, cname string, idx uint32) string {
+	// module, which is in the package at path cpkg, or that of its symbols which has
+	// the suffix.
+	fnOperand := func(cpkg, cname string, idx uint32, suffix string) string {
 		if cpkg == selfPath {
-			return "·" + cname
+			return "·" + cname + suffix
 		}
 		// Remote fn (transformed or fallback): CALL the remote
 		// symbol directly. The plan 9 lexer maps U+00B7 to "." and
@@ -839,8 +861,8 @@ func buildPkg(
 		// Go-wrapper hop.
 		sym := cpkg + "." + cname
 		if fnOwner[cname] == cpkg && asmhost.Plan9AsmPathSafe(cpkg) {
-			spelledRemote[sym] = true
-			return remoteName(cpkg, cname, strconv.FormatUint(uint64(idx), 10), callRefs[sym])
+			spelledRemote[sym+suffix] = true
+			return remoteName(cpkg, cname+suffix, strconv.FormatUint(uint64(idx), 10)+suffix, callRefs[sym])
 		}
 		wrap := "gcasmFwd" + cname
 		params, _, hasRes, res := fnKinds(idx)
@@ -874,10 +896,9 @@ func buildPkg(
 			if len(mod.FuncTypeOf(uint32(idx)).Results) > 1 || res == ArgRef || slices.Contains(params, ArgRef) {
 				return nil, false, 0, "", false // cfg.GoBodies has its callers
 			}
-			return params, hasRes, res, fnOperand(cpkg, cname, uint32(idx)), true
+			return params, hasRes, res, fnOperand(cpkg, cname, uint32(idx), ""), true
 		}
-		// Helper (plain Go function). Same package: direct. Other
-		// package (base): local Go wrapper via linkname.
+		// Helper (plain Go function) of this package or of another (base).
 		hs, found := pkgSigs[crel][cname]
 		if !found || !hs.ok {
 			return nil, false, 0, "", false
@@ -906,6 +927,22 @@ func buildPkg(
 		return hs.params, hs.resultKinds(), helperOperand(sym, hs), true
 	}
 
+	// alwaysOwn reports whether f, one of cfg.VectorAsm, is also used if a CPU
+	// without the feature runs the Go body. Then Go calls both the stub and that body
+	// through a wrapper of the compiler, so there are two of them that do not test
+	// the stack.
+	alwaysOwn := func(f *vecasm.Func) bool {
+		return arch.simdVar == "" || f.ArgBytes() <= vecasm.MaxArgs/2
+	}
+	// inRegisters has the functions that one of cfg.VectorAsm calls, and so gives the
+	// arguments in registers, too, if it is one itself.
+	inRegisters := map[uint32]bool{}
+	for _, f := range cfg.VectorAsm[arch.name] {
+		for _, idx := range f.Calls() {
+			inRegisters[idx] = true
+		}
+	}
+
 	sort.Slice(pfns, func(i, j int) bool { return pfns[i].Name < pfns[j].Name })
 	// levelBody is a body named sym for a CPU that has featureVar.
 	type levelBody struct{ featureVar, sym, text string }
@@ -921,6 +958,7 @@ func buildPkg(
 		goBodyOnly := isFallbackSig(idx) // whether the assembly cannot come from the Go body
 		own := cfg.VectorAsm[arch.name][idx]
 		var vector *levelBody // the text of own
+		var entry string      // what a stub does first
 		var argBytes string
 		ov := overrideOf(name)
 		// useGoBody leaves the function to its Go body, which also takes the
@@ -941,14 +979,21 @@ func buildPkg(
 		}
 		if own != nil && ov == nil {
 			vector = &levelBody{featureVar: arch.simdVar, sym: name}
-			if arch.simdVar != "" {
+			if arch.simdVar != "" || inRegisters[idx] {
 				vector.sym += arch.portableSuffix
+			}
+			if inRegisters[idx] {
+				entry = own.FromStack()
 			}
 			argBytes = strconv.Itoa(own.ArgBytes())
 			var fields []string
-			vector.text, fields, err = own.Text(vector.sym, func(c vecasm.Callee) (string, error) {
+			vector.text, fields, err = own.Text(vector.sym, inRegisters[idx], func(c vecasm.Callee) (operand string, registers bool, err error) {
 				if !c.Helper {
-					return fnOperand(fnOwner[c.Name], c.Name, c.Index), nil
+					cpkg, callee := fnOwner[c.Name], cfg.VectorAsm[arch.name][c.Index]
+					if callee != nil && overrideOf(c.Name) == nil && alwaysOwn(callee) && (cpkg == selfPath || asmhost.Plan9AsmPathSafe(cpkg)) {
+						return fnOperand(cpkg, c.Name, c.Index, arch.portableSuffix), true, nil
+					}
+					return fnOperand(cpkg, c.Name, c.Index, ""), false, nil
 				}
 				owner := importPath
 				if rel != "" {
@@ -956,9 +1001,9 @@ func buildPkg(
 				}
 				_, _, operand, ok := helperSig(owner + "." + c.Name)
 				if !ok {
-					return "", fmt.Errorf("%s: no way to call %s", name, c.Name)
+					return "", false, fmt.Errorf("%s: no way to call %s", name, c.Name)
 				}
-				return operand, nil
+				return operand, false, nil
 			}, func(data []byte) string { return "·" + pool.addBlob(data) + "(SB)" })
 			if err != nil {
 				return nil, nil, err
@@ -1034,7 +1079,7 @@ func buildPkg(
 					}
 					tested = append(tested, [2]string{mirror, l.sym})
 				}
-				asmB.WriteString(dispatchStub(arch.name, name, tested, levels[last].sym, argBytes) + "\n")
+				asmB.WriteString(dispatchStub(arch.name, name, entry, tested, levels[last].sym, argBytes) + "\n")
 			}
 			for _, l := range levels {
 				if l.text == "" {
@@ -1064,9 +1109,7 @@ func buildPkg(
 				return nil, nil, fmt.Errorf("transform %s (twin that calls the SIMD helpers): %w", f.Name, err)
 			}
 			if text == "" {
-				// Go calls the stub through a wrapper of the compiler, too, so there
-				// are two of them that do not test the stack.
-				if own.ArgBytes() > vecasm.MaxArgs/2 {
+				if !alwaysOwn(own) {
 					useGoBody()
 					continue
 				}
@@ -1109,13 +1152,13 @@ func buildPkg(
 			if want := abi0ArgBytes(mod.FuncTypeOf(ov.FuncIdx)); argBytes != strconv.Itoa(want) {
 				return nil, nil, fmt.Errorf("transform %s: assembly override %s: the lowered body declares a %s-byte argument frame, the ABI rule gives %d", f.Name, ov.Export, argBytes, want)
 			}
-			trapSym := "wasm_trap_simd_oob"
+			trapSym := "·wasm_trap_simd_oob"
 			if rel != "" && rel != "base" {
 				hs, found := pkgSigs["base"]["Wasm_trap_simd_oob"]
 				if !found || !hs.ok {
 					return nil, nil, fmt.Errorf("transform %s: assembly override %s: no signature for base.Wasm_trap_simd_oob", f.Name, ov.Export)
 				}
-				trapSym = "gcasmH" + helperForward(importPath+"/base.Wasm_trap_simd_oob", hs)
+				trapSym = helperOperand(importPath+"/base.Wasm_trap_simd_oob", hs)
 			}
 			for _, ob := range ov.Bodies[arch.name] {
 				featureVar := ""
@@ -1508,7 +1551,7 @@ func buildPkg(
 	}
 	// compactAsm adds the macros that name what the instructions repeat.
 	asm := &pkgAsm{head: head, text: compactAsm(asmB.String(), macros), macros: macros}
-	pd := &pkgDecls{constraint: constraint, pkgName: pkgNameOf(rel, pure), parts: decls}
+	pd := &pkgDecls{constraint: constraint, pkgName: pkgNameOf(rel, pure), parts: decls, helpers: slices.Collect(maps.Keys(helperNums))}
 	if multi && rel != "base" {
 		pd.baseImport = importPath + "/base"
 	}
@@ -1626,6 +1669,9 @@ type pkgDecls struct {
 	// base imports in multi-package output.
 	baseImport string
 	parts      []declPart
+	// helpers are the helpers of other packages that the package's assembly
+	// calls, in no order.
+	helpers []string
 }
 
 // writeDecls adds to out the decls files of one package, whose files are

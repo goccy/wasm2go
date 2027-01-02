@@ -43,7 +43,7 @@ func main() {
 	run("grow 1", func() any { return m.Grow(1) })
 	run("load8 0", func() any { return m.Load8(0) })
 }
-`, transpile.Options{Memory64Max: 64 << 30})
+`, transpile.Options{})
 	cmd := exec.Command("go", "run", ".")
 	cmd.Dir = dir
 	out, err := cmd.Output()

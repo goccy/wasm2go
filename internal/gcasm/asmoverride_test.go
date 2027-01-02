@@ -126,28 +126,28 @@ func TestLoadAsmOverridesRejects(t *testing.T) {
 
 func TestAsmOverrideTextAndStub(t *testing.T) {
 	offs := &ModuleOffsets{M: 8, MemSize: 0}
-	a := asmOverrideText("arm64", "Fn7ovrdotprod", "wasm_trap_simd_oob", offs, AsmOverrideBody{Arch: "arm64", Feature: "dotprod", Frame: 16, File: "x/dot.s", Asm: ovrGoodBody}, "40")
+	a := asmOverrideText("arm64", "Fn7ovrdotprod", "·wasm_trap_simd_oob", offs, AsmOverrideBody{Arch: "arm64", Feature: "dotprod", Frame: 16, File: "x/dot.s", Asm: ovrGoodBody}, "40")
 	for _, want := range []string{"TEXT ·Fn7ovrdotprod(SB), $16-40", "NO_LOCAL_POINTERS", "MOVD\t0(R0), R21", "MOVD\t(R21), R21", "MOVD\t8(R0), R20", "ovr_oob:", "CALL\t·wasm_trap_simd_oob(SB)"} {
 		if !strings.Contains(a, want) {
 			t.Errorf("arm64 text missing %q:\n%s", want, a)
 		}
 	}
-	x := asmOverrideText("amd64", "Fn7ovravx2", "wasm_trap_simd_oob", offs, AsmOverrideBody{Arch: "amd64", Feature: "avx2", Frame: 0, File: "dot.s", Asm: "\tRET\n"}, "40")
+	x := asmOverrideText("amd64", "Fn7ovravx2", "·wasm_trap_simd_oob", offs, AsmOverrideBody{Arch: "amd64", Feature: "avx2", Frame: 0, File: "dot.s", Asm: "\tRET\n"}, "40")
 	for _, want := range []string{"TEXT ·Fn7ovravx2(SB), $0-40", "MOVQ\t0(AX), R15", "MOVQ\t8(AX), R14", "ovr_oob:\n\tVZEROUPPER\n\tCALL"} {
 		if !strings.Contains(x, want) {
 			t.Errorf("amd64 text missing %q:\n%s", want, x)
 		}
 	}
-	if s := asmOverrideText("amd64", "Fn7ovrsse4", "t", offs, AsmOverrideBody{Arch: "amd64", Feature: "sse4", Asm: "\tRET\n"}, "40"); strings.Contains(s, "VZEROUPPER") {
+	if s := asmOverrideText("amd64", "Fn7ovrsse4", "·t", offs, AsmOverrideBody{Arch: "amd64", Feature: "sse4", Asm: "\tRET\n"}, "40"); strings.Contains(s, "VZEROUPPER") {
 		t.Error("sse4 epilogue must not use VZEROUPPER")
 	}
-	stub := dispatchStub("arm64", "Fn7", [][2]string{{"gcasmCPUI8MM", "Fn7ovri8mm"}, {"gcasmCPUDotProd", "Fn7ovrdotprod"}}, "Fn7generic", "40")
+	stub := dispatchStub("arm64", "Fn7", "", [][2]string{{"gcasmCPUI8MM", "Fn7ovri8mm"}, {"gcasmCPUDotProd", "Fn7ovrdotprod"}}, "Fn7generic", "40")
 	want := "TEXT ·Fn7(SB), NOSPLIT, $0-40\n\tMOVBU ·gcasmCPUI8MM(SB), R27\n\tCBZ R27, 2(PC)\n\tJMP ·Fn7ovri8mm(SB)\n\tMOVBU ·gcasmCPUDotProd(SB), R27\n\tCBZ R27, 2(PC)\n\tJMP ·Fn7ovrdotprod(SB)\n\tJMP ·Fn7generic(SB)\n"
 	if stub != want {
 		t.Errorf("arm64 stub:\n%s\nwant:\n%s", stub, want)
 	}
-	xs := dispatchStub("amd64", "Fn7", [][2]string{{"gcasmHasAVX2", "Fn7ovravx2"}}, "Fn7avx", "40")
-	if !strings.Contains(xs, "CMPB ·gcasmHasAVX2(SB), $0\n\tJEQ 2(PC)\n\tJMP ·Fn7ovravx2(SB)\n\tJMP ·Fn7avx(SB)") {
+	xs := dispatchStub("amd64", "Fn7", "\tXORL DX, DX\n", [][2]string{{"gcasmHasAVX2", "Fn7ovravx2"}}, "Fn7avx", "40")
+	if !strings.Contains(xs, "$0-40\n\tXORL DX, DX\n\tCMPB ·gcasmHasAVX2(SB), $0\n\tJEQ 2(PC)\n\tJMP ·Fn7ovravx2(SB)\n\tJMP ·Fn7avx(SB)") {
 		t.Errorf("amd64 stub:\n%s", xs)
 	}
 }

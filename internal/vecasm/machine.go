@@ -62,8 +62,11 @@ type value struct {
 }
 
 // class is the set of the registers that can hold v.
-func (v *value) class() regSet {
-	switch v.kind {
+func (v *value) class() regSet { return classOf(v.kind) }
+
+// classOf is the set of the registers that can hold a value of type t.
+func classOf(t ssa.Type) regSet {
+	switch t {
 	case ssa.TypeF32, ssa.TypeF64, ssa.TypeV128:
 		return vecRegs
 	}
@@ -206,10 +209,20 @@ func (l *loop) has(b *block) bool {
 type function struct {
 	blocks []*block // the first one is the entry, which has no predecessor
 	values []*value
+	// entry has what registers hold when the function starts. Each of these values
+	// can also be made again.
+	entry []place
 
 	args    int      // the size of its arguments and result
 	outArgs int      // the largest one of those of the calls
 	helpers []string // those that it calls
+	calls   []call   // those of functions of the module
+}
+
+// call is an instruction that calls a function of the module.
+type call struct {
+	to Callee
+	in *inst
 }
 
 func (f *function) newValue(kind ssa.Type) *value {
@@ -274,6 +287,13 @@ func (f *function) verify() error {
 	}
 	if len(f.blocks[0].preds) > 0 {
 		return wrong(f.blocks[0], "the entry has predecessors")
+	}
+	var taken regSet
+	for _, pl := range f.entry {
+		if !known(pl.v) || pl.v.remake == nil || !pl.v.class().has(pl.r) || taken.has(pl.r) {
+			return wrong(f.blocks[0], "%v cannot be in register %d at the start", pl.v, pl.r)
+		}
+		taken |= 1 << pl.r
 	}
 	for _, b := range f.blocks {
 		for _, p := range b.preds {

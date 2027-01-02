@@ -159,23 +159,15 @@ type Options struct {
 	// returns its value, and a table or an unshared memory one that returns
 	// what an instance that imports it takes.
 	EntryExports []string
-	// Memory64Max is the most bytes a memory64 linear memory that declares
-	// no maximum, or one above 2^47 bytes, may grow to; 0 is 4 GiB. Rounded
-	// up to whole wasm pages.
-	// A memory64 memory lives at the head of a reservation of address
-	// space as long as its limit (this, or its declared maximum) plus a
-	// guard region, and the generated code compares its addresses with
-	// the limit as a constant; memory.grow past it fails. A memory whose
-	// declared minimum exceeds its limit is not translated.
-	Memory64Max uint64
 	// Memory64InstanceLimit gives every instance of a memory64 module a
 	// limit of its own, its maxMem: the generated code compares memory64
 	// addresses with it (a load per check) instead of with the module's
-	// limit as a constant, and each instance's reservation is only as long
-	// as its own limit plus the guard. The limit is the reserveBytes of
-	// NewWithWASIReserve (0, or more than the module's limit, gives the
-	// module's limit; less than the memory's minimum gives the minimum),
-	// the length of the memory handed to NewWithMemory or
+	// limit (the memory's declared maximum, or 4 GiB if it declares none
+	// of at most 2^47 bytes) as a constant, and each instance's reservation
+	// is only as long as its own limit plus the guard. The limit is the
+	// reserveBytes of NewWithWASIReserve (0, or more than the module's
+	// limit, gives the module's limit; less than the memory's minimum gives
+	// the minimum), the length of the memory handed to NewWithMemory or
 	// NewFromSnapshot, and the module's limit otherwise. memory.grow past
 	// it fails. Without it, every instance reserves the module's limit
 	// plus the guard, whatever it grows to. No effect on a wasm32 memory,
@@ -327,7 +319,7 @@ func Translate(w io.Writer, m *wasm.Module, opts Options) (Result, error) {
 		operations:   map[operationKey]*ssa.Func{},
 		multiPackage: autoMultiPackage,
 	}
-	if err := validateMemory64Limit(m, opts); err != nil {
+	if err := validateMemory64Limit(m); err != nil {
 		return Result{}, err
 	}
 	for i, tab := range m.Tables {

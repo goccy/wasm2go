@@ -60,6 +60,7 @@ type step struct {
 
 // allocation is the result of allocate.
 type allocation struct {
+	entry []place  // those of function.entry whose values are used
 	steps [][]step // by block, with its last instruction
 	slots []int    // by value: the offset in the area of the slots
 	size  int      // of that area, whose start has to be aligned to 16 bytes
@@ -155,7 +156,7 @@ func allocate(f *function, t *target) (*allocation, error) {
 	}
 	a.placeStores()
 	slots, size := a.placeSlots()
-	return &allocation{steps: a.steps, slots: slots, size: size}, nil
+	return &allocation{entry: a.start[0], steps: a.steps, slots: slots, size: size}, nil
 }
 
 // liveness computes what is live at the end of each block, and how far its next
@@ -406,6 +407,13 @@ func (a *allocator) block(b *block) {
 		insts = append(slices.Clip(insts), b.term)
 	}
 	for _, in := range insts {
+		for i, m := range in.argIn {
+			if m.count() == 1 {
+				a.wish(in.args[i], m.first())
+			}
+		}
+	}
+	for _, in := range insts {
 		if a.inst(in); a.err != nil {
 			return
 		}
@@ -433,9 +441,14 @@ func (a *allocator) snapshot() (s []place) {
 }
 
 // enter decides what the registers hold at the start of b: what they hold at the
-// end of a predecessor, and the phis.
+// start of the function or the end of a predecessor, and the phis.
 func (a *allocator) enter(b *block) {
 	if len(b.preds) == 0 {
+		for _, pl := range a.f.entry {
+			if a.uses[pl.v.id] != nil {
+				a.hold(pl.r, pl.v)
+			}
+		}
 		return
 	}
 	// At least one of the predecessors is done.
@@ -613,6 +626,14 @@ func (a *allocator) evict(r reg) {
 func (a *allocator) inst(in *inst) {
 	s := step{op: stepInst, in: in, d: noReg, s: noReg, args: make([]reg, len(in.args), len(in.args)+len(in.temps))}
 	a.pins = 0
+	if in.call {
+		// All registers are lost, so nothing has to move out of the way.
+		for used := a.used; used != 0; used &= used - 1 {
+			if r := used.first(); !slices.Contains(in.args, a.held[r]) {
+				a.drop(r)
+			}
+		}
+	}
 	// Those that have to be in one register come first.
 	for _, fixed := range []bool{true, false} {
 		for i, v := range in.args {
