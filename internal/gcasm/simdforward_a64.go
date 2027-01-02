@@ -501,10 +501,10 @@ func a64ArgStoreDead(lines []string, start, off int) bool {
 	return true // fell off the body: nothing read it
 }
 
-// fwdFindFreg finds a V register other than want that currently holds v.
+// fwdFindFreg finds the first V register other than want that currently holds v.
 func fwdFindFreg(st *fwdState, v, want int) (int, bool) {
-	for n, val := range st.fregVal {
-		if val == v && n != want {
+	for n := range 32 {
+		if n != want && st.fregVal[n] == v {
 			return n, true
 		}
 	}
