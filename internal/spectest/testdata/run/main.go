@@ -15,11 +15,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"suite/host"
 )
 
 // An instance has what a module exports, by name: a function, the pointer to a
-// global, a table as an importing instance takes it, or the bytes of a memory,
-// which can grow to the capacity of the slice.
+// global, a table or a memory as an importing instance takes it, or the bytes of a
+// shared memory, which can grow to the capacity of the slice.
 type instance map[string]func() any
 
 // instantiate makes an instance of a translated module. link returns what the
@@ -127,7 +129,7 @@ func spectest() instance {
 		"global_f64":    &f64,
 		"table":         &table{make([]any, 10), 20},
 		"table64":       &table{make([]any, 10), 20},
-		"memory":        make([]byte, 1<<16, 2<<16),
+		"memory":        host.Instantiate(nil)["memory"](),
 		"shared_memory": make([]byte, 1<<16, 2<<16),
 		"print":         func() {},
 		"print_i32":     func(int32) {},

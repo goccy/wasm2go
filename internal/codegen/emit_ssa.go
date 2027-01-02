@@ -1205,7 +1205,11 @@ func (em *ssaEmitter) emitOp(v *ssa.Value, emit func(*ssa.Value) (ast.Expr, erro
 		if err != nil {
 			return nil, err
 		}
-		return &ast.CallExpr{Fun: em.helperRef(name), Args: []ast.Expr{newID("m"), delta}}, nil
+		fun := em.helperRef(name)
+		if em.t != nil {
+			fun = em.t.memoryGrowRef()
+		}
+		return &ast.CallExpr{Fun: fun, Args: []ast.Expr{newID("m"), delta}}, nil
 	}
 	// Inline memory loads: emit the unsafe deref expression directly
 	// rather than calling a helper. See emit_memops.go for the per-

@@ -58,19 +58,30 @@ func (t *translator) stepsRuntime(pkg string) (map[string][]byte, error) {
 	if t.multiPackage {
 		n.Budget, n.Out, n.Thread = "StepBudget", "StepsOut", "StepsThread"
 	}
-	tmpl, err := template.New("steps.go").Parse(stepsTmpl)
+	src, err := t.renderRuntime("steps.go", stepsTmpl, n)
 	if err != nil {
-		return nil, fmt.Errorf("wasm2go: step runtime: %w", err)
+		return nil, err
+	}
+	return map[string][]byte{"steps.go": src}, nil
+}
+
+// renderRuntime returns the file name of the output, rendered from the template
+// text with data. The template's function name gives an unexported name as the
+// package that holds the Module has it.
+func (t *translator) renderRuntime(name, text string, data any) ([]byte, error) {
+	tmpl, err := template.New(name).Funcs(template.FuncMap{"name": t.fieldName}).Parse(text)
+	if err != nil {
+		return nil, fmt.Errorf("wasm2go: runtime: %w", err)
 	}
 	var buf bytes.Buffer
-	if err := tmpl.Execute(&buf, n); err != nil {
-		return nil, fmt.Errorf("wasm2go: step runtime: %w", err)
+	if err := tmpl.Execute(&buf, data); err != nil {
+		return nil, fmt.Errorf("wasm2go: runtime: %w", err)
 	}
 	src, err := runtimeSource(buf.Bytes())
 	if err != nil {
-		return nil, fmt.Errorf("wasm2go: step runtime: %w", err)
+		return nil, fmt.Errorf("wasm2go: runtime: %s: %w", name, err)
 	}
-	return map[string][]byte{"steps.go": src}, nil
+	return src, nil
 }
 
 // startsThreads reports whether the code can start threads: it can ask for one,

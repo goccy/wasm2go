@@ -35,8 +35,9 @@ func (t *translator) memoryInit() string {
 
 // placeLateSegments returns the statements of a constructor that copy the late
 // segments (see wasm.ElementSegment) and drop them. A snapshot has the data in
-// its memory.
-func (t *translator) placeLateSegments(mode newMode) ([]ast.Stmt, error) {
+// its memory. The statements data copy the data segments that are not late, if
+// they must come after all elements: those trap before they change the memory.
+func (t *translator) placeLateSegments(mode newMode, data []ast.Stmt) ([]ast.Stmt, error) {
 	var out []ast.Stmt
 	drop := func(seg ast.Expr) {
 		out = append(out, &ast.AssignStmt{Tok: token.ASSIGN, Lhs: []ast.Expr{seg}, Rhs: []ast.Expr{newID("nil")}})
@@ -62,6 +63,7 @@ func (t *translator) placeLateSegments(mode newMode) ([]ast.Stmt, error) {
 			drop(elems)
 		}
 	}
+	out = append(out, data...)
 	addrType := "int32"
 	if t.mod.Memory64() {
 		addrType = "int64"
