@@ -20678,7 +20678,8 @@ func (w *WasiStubs) raiseSignalFlag(t *wasiSignalThread) {
 	}
 	accessMemory(m, func([]byte) {
 		if b := w.memBytes(m, addr, 4); b != nil {
-			atomic.StoreUint32((*uint32)(unsafe.Pointer(&b[0])), 1)
+			one := binary.NativeEndian.Uint32([]byte{1, 0, 0, 0}) // in the byte order of the memory
+			atomic.StoreUint32((*uint32)(unsafe.Pointer(&b[0])), one)
 		}
 	})
 }
