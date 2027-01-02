@@ -39,6 +39,15 @@ func GoConstraint(m *wasm.Module) string {
 	return "!arm64 && !amd64"
 }
 
+// JumpTables is the variable whose initialization fills the jump tables of a
+// package's assembly. Where the module is one package, every build of it has
+// the variable, and the constructors name it: Go then initializes it before a
+// variable of the package that comes from one, such as var x = New().
+const JumpTables = "gcasmJumpTables"
+
+// NoJumpTables declares JumpTables where there are no jump tables.
+const NoJumpTables = "\nvar " + JumpTables + " struct{}\n"
+
 // An assembly file is written as two files: name.s, which holds the build
 // constraint and the includes and then includes name.h, and name.h, which
 // holds everything else (the macros, the functions, the data), except for

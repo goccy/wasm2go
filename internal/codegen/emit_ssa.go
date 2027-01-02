@@ -1020,11 +1020,22 @@ func (em *ssaEmitter) emitOp(v *ssa.Value, emit func(*ssa.Value) (ast.Expr, erro
 	case ssa.OpConst32:
 		return goConstI32(int32(v.AuxInt)), nil
 	case ssa.OpHiddenConst32:
-		return &ast.CallExpr{Fun: newID("int32"), Args: []ast.Expr{em.constsIndexExpr(uint64(uint32(v.AuxInt)))}}, nil
+		c := em.constsIndexExpr(uint64(uint32(v.AuxInt)))
+		if v.Type == ssa.TypeF32 {
+			em.t.use("math")
+			return &ast.CallExpr{Fun: &ast.SelectorExpr{X: newID("math"), Sel: newID("Float32frombits")}, Args: []ast.Expr{
+				&ast.CallExpr{Fun: newID("uint32"), Args: []ast.Expr{c}}}}, nil
+		}
+		return &ast.CallExpr{Fun: newID("int32"), Args: []ast.Expr{c}}, nil
 	case ssa.OpConst64:
 		return goConstI64(v.AuxInt), nil
 	case ssa.OpHiddenConst64:
-		return &ast.CallExpr{Fun: newID("int64"), Args: []ast.Expr{em.constsIndexExpr(uint64(v.AuxInt))}}, nil
+		c := em.constsIndexExpr(uint64(v.AuxInt))
+		if v.Type == ssa.TypeF64 {
+			em.t.use("math")
+			return &ast.CallExpr{Fun: &ast.SelectorExpr{X: newID("math"), Sel: newID("Float64frombits")}, Args: []ast.Expr{c}}, nil
+		}
+		return &ast.CallExpr{Fun: newID("int64"), Args: []ast.Expr{c}}, nil
 	case ssa.OpTrunc64To32:
 		// wasm i32.wrap_i64 semantics: low 32 bits.
 		a, err := emit(v.Args[0])

@@ -102,3 +102,37 @@ func TestBranchFold_ConstFalse_PhiFixup(t *testing.T) {
 		t.Errorf("verify after BranchFold: %v", err)
 	}
 }
+
+// Where both edges of an `if` lead to one block, the phi there keeps the
+// argument of the edge that is taken.
+func TestBranchFold_BothEdgesToOneBlock(t *testing.T) {
+	for cond, want := range []string{"else", "then"} {
+		b := ssa.NewFuncBuilder("bf3", ssa.FuncSig{
+			Params: []ssa.Type{ssa.TypeI32, ssa.TypeI32}, Results: []ssa.Type{ssa.TypeI32},
+		})
+		entry := b.NewBlock(ssa.BlockIf)
+		merge := b.NewBlock(ssa.BlockRet)
+		b.SetEntry(entry)
+
+		b.SetCurrent(entry)
+		values := map[string]*ssa.Value{"then": b.Param(0, ssa.TypeI32), "else": b.Param(1, ssa.TypeI32)}
+		entry.Control = b.Const32(int32(cond))
+		ssa.AddEdge(entry, merge)
+		ssa.AddEdge(entry, merge)
+
+		b.SetCurrent(merge)
+		phi := b.NewValue(ssa.OpPhi, ssa.TypeI32, values["then"], values["else"])
+		b.FinishRet(phi)
+		f := b.Func()
+
+		if !BranchFold(f) {
+			t.Fatalf("if(%d): BranchFold reported no change", cond)
+		}
+		if len(phi.Args) != 1 || phi.Args[0] != values[want] {
+			t.Errorf("if(%d): the phi does not have the value of the %s edge alone", cond, want)
+		}
+		if err := ssa.Verify(f); err != nil {
+			t.Errorf("if(%d): verify after BranchFold: %v", cond, err)
+		}
+	}
+}

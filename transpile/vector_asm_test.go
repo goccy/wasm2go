@@ -1063,7 +1063,6 @@ func TestVectorAsmVet(t *testing.T) {
 	type program struct {
 		name, dir string
 		asm       map[string]string
-		asmflags  string // for amd64
 	}
 	var programs []program
 	func() {
@@ -1073,29 +1072,48 @@ func TestVectorAsmVet(t *testing.T) {
 		for _, module := range []struct {
 			name, wat string
 			vectorAsm int // functions
-			asmflags  string
 		}{
-			// As for a plugin, in which an access to what is global changes R15.
-			{"control", strings.TrimSuffix(controlWat, ")") + farVectors() + ")", 23, "-dynlink"},
-			{"operations", operations, len(operationNames), ""},
-			{"scalars", scalars, len(scalarNames), ""},
+			{"control", strings.TrimSuffix(controlWat, ")") + farVectors() + ")", 23},
+			{"operations", operations, len(operationNames)},
+			{"scalars", scalars, len(scalarNames)},
+			{"without vectors", manyIntegersAndAConstant(), 0},
 		} {
 			dir, asm := writeProgram(t, testfixture.WasmOf(t, module.wat), transpile.Options{}, false, "package main\n\nfunc main() {}\n")
 			if asm["amd64.s"] == "" || asm["arm64.s"] == "" {
 				t.Fatalf("%s: there is no assembly for one of the architectures", module.name)
 			}
 			requireVectorAsm(t, module.vectorAsm, asm)
-			programs = append(programs, program{module.name, dir, asm, module.asmflags})
+			programs = append(programs, program{module.name, dir, asm})
 		}
 	}()
 	t.Parallel()
 	for _, p := range programs {
 		t.Run(p.name, func(t *testing.T) {
 			t.Parallel()
-			requireVettedAsm(t, filepath.Join(p.dir, "pkg"), "amd64", p.asm["amd64.s"], p.asmflags)
-			requireVettedAsm(t, filepath.Join(p.dir, "pkg"), "arm64", p.asm["arm64.s"], "")
+			// As for a plugin, in which an access to what is global changes R15,
+			// and with jumps to an address that a processor does not guess.
+			requireVettedAsm(t, filepath.Join(p.dir, "pkg"), "amd64", p.asm["amd64.s"], "-dynlink -spectre=ret")
+			requireVettedAsm(t, filepath.Join(p.dir, "pkg"), "arm64", p.asm["arm64.s"], "-dynlink")
 		})
 	}
+}
+
+// manyIntegersAndAConstant returns a module whose function keeps an integer in
+// each register of amd64, R15 too, while it reads a constant from memory.
+func manyIntegersAndAConstant() string {
+	const n = 20
+	var set, loop strings.Builder
+	for i := 1; i <= n; i++ {
+		fmt.Fprintf(&set, "(local.set %d (i64.mul (local.get 0) (i64.const %d)))\n", i, 2*i+1)
+		fmt.Fprintf(&loop, "(local.set %d (i64.add (local.get %d) (local.get %d)))\n", i, i, i%n+1)
+	}
+	return `(module (func (export "f") (param i64) (result f64) (local ` + strings.Repeat("i64 ", n) + `) (local $x f64)
+  ` + set.String() + `
+  (loop $again
+    ` + loop.String() + `
+    (local.set $x (f64.add (local.get $x) (f64.const 1.1)))
+    (br_if $again (i64.ne (local.get 1) (i64.const 0))))
+  (local.get $x)))`
 }
 
 // requireVettedAsm requires that the assembly asm of the package in dir builds

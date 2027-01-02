@@ -1,6 +1,10 @@
 package pass
 
-import "github.com/goccy/wasm2go/internal/ssa"
+import (
+	"slices"
+
+	"github.com/goccy/wasm2go/internal/ssa"
+)
 
 // BranchFold rewrites every BlockIf whose condition is a known constant
 // into a BlockPlain that jumps unconditionally to the taken successor.
@@ -31,7 +35,7 @@ func BranchFold(f *ssa.Func) bool {
 		if c.AuxInt == 0 {
 			notTaken = 0
 		}
-		removeEdge(b, b.Succs[notTaken].Block)
+		removeEdge(b, notTaken)
 		b.Kind = ssa.BlockPlain
 		b.Control = nil
 		changed = true
@@ -42,46 +46,24 @@ func BranchFold(f *ssa.Func) bool {
 	return changed
 }
 
-// removeEdge deletes the first src→dst CFG edge. It drops the phi
-// argument dst held for that predecessor, removes the pred/succ entries
+// removeEdge deletes the s-th edge out of src. It drops the phi argument
+// that the block it leads to held for it, removes the pred/succ entries
 // on both blocks, and repairs the Edge.Index back-references that the
 // removal shifted.
-func removeEdge(src, dst *ssa.Block) {
-	p := -1
-	for i := range dst.Preds {
-		if dst.Preds[i].Block == src {
-			p = i
-			break
-		}
-	}
-	if p < 0 {
-		return
-	}
+func removeEdge(src *ssa.Block, s int) {
+	dst, p := src.Succs[s].Block, src.Succs[s].Index
 	for _, v := range dst.Values {
-		if v.Op == ssa.OpPhi && p < len(v.Args) {
-			v.Args = append(v.Args[:p], v.Args[p+1:]...)
+		if v.Op == ssa.OpPhi {
+			v.Args = slices.Delete(v.Args, p, p+1)
 		}
 	}
-	dst.Preds = append(dst.Preds[:p], dst.Preds[p+1:]...)
-	for i := p; i < len(dst.Preds); i++ {
-		e := dst.Preds[i]
-		e.Block.Succs[e.Index].Index = i
+	dst.Preds = slices.Delete(dst.Preds, p, p+1)
+	for i, e := range dst.Preds[p:] {
+		e.Block.Succs[e.Index].Index = p + i
 	}
-
-	s := -1
-	for i := range src.Succs {
-		if src.Succs[i].Block == dst {
-			s = i
-			break
-		}
-	}
-	if s < 0 {
-		return
-	}
-	src.Succs = append(src.Succs[:s], src.Succs[s+1:]...)
-	for i := s; i < len(src.Succs); i++ {
-		e := src.Succs[i]
-		e.Block.Preds[e.Index].Index = i
+	src.Succs = slices.Delete(src.Succs, s, s+1)
+	for i, e := range src.Succs[s:] {
+		e.Block.Preds[e.Index].Index = s + i
 	}
 }
 
@@ -106,7 +88,7 @@ func removeUnreachable(f *ssa.Func) {
 			continue
 		}
 		for len(b.Succs) > 0 {
-			removeEdge(b, b.Succs[0].Block)
+			removeEdge(b, 0)
 		}
 	}
 	kept := f.Blocks[:0]

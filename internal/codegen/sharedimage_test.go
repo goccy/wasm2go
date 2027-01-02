@@ -157,12 +157,21 @@ func main() {
 	fmt.Printf("a=%q\n", string([]byte{byte(a.Peek(1024)), byte(a.Peek(1025))}))
 	a.Poke(1024, 'X')
 	fmt.Printf("after poke a=%d b=%d\n", a.Peek(1024), b.Peek(1024))
+
+	// An instance of a snapshot has installed no segments. It makes a snapshot,
+	// but no data-segment image.
+	snap = pkg.NewSharedSnapshot(func() (*pkg.Module, error) { return a, nil })
+	c := newInstance()
+	fmt.Printf("of a c=%d marker %d\n", c.Peek(1024), c.Marker())
+	fmt.Println("image of a:", pkg.NewSharedImage(func() (*pkg.Module, error) { return a, nil }).Err())
 }
 `
 	out := runGoSnippetWithAux(t, buf.String(), main,
 		[]map[string][]byte{res.Sidecars, filesWithAux(res)}, res.AuxFiles)
 
 	for _, want := range []string{
+		"of a c=88 marker 42",
+		"image of a: wasm2go: shared memory image: no data segments were installed",
 		"start ran 1 time(s) for a, 1 for b",
 		"marker a 42 b 42",
 		"vector a 7 9 b 7 9",

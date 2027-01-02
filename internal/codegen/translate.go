@@ -876,6 +876,9 @@ func finalizeSinglePkgWithAsm(m *wasm.Module, opts Options, w io.Writer, goSrc [
 	// shared file (to w) and the `<pkg>_pure.go` fallback only.
 	files := map[string][]byte{}
 	for i, fallback := range fallbacks {
+		if i == 0 && !opts.PureOnly {
+			fallback = append(fallback, asmhost.NoJumpTables...)
+		}
 		files[pureFileName(opts.Package+"_pure.go", i)] = fallback
 	}
 	return Result{
@@ -1126,6 +1129,17 @@ func (t *translator) funcReachable(funcIdx uint32) bool {
 		return true
 	}
 	return t.reachable[funcIdx-t.mod.NumImportedFuncs]
+}
+
+// emitsFunctions reports whether the output has a function of the module. One
+// that has none has no assembly either.
+func (t *translator) emitsFunctions() bool {
+	for i := range t.mod.Functions {
+		if t.funcReachable(t.mod.NumImportedFuncs + uint32(i)) {
+			return true
+		}
+	}
+	return false
 }
 
 // linknameSymbol describes a named symbol forwarded via //go:linkname (one
@@ -2366,13 +2380,15 @@ func (t *translator) installDataSegmentsFunc(calls []ast.Stmt) ast.Decl {
 			Rhs: []ast.Expr{newID("m")},
 		})
 	}
+	doc := "// InstallDataSegments copies the module's active data segments into\n" +
+		"// memory, as New does into the memory it allocates. NewWithMemory takes\n" +
+		"// its memory as it is: a fresh memory (all zeros, InitialMemoryBytes\n" +
+		"// long or more) gets the segments from here first."
+	if i := slices.IndexFunc(t.mod.Datas, wasm.DataSegment.Late); i >= 0 {
+		doc += fmt.Sprintf("\n// NewWithMemory copies segment %d, which may not fit, and those after it.", i)
+	}
 	return &ast.FuncDecl{
-		Doc: &ast.CommentGroup{List: []*ast.Comment{
-			{Text: "// InstallDataSegments copies the module's active data segments into"},
-			{Text: "// memory, as New does into the memory it allocates. NewWithMemory takes"},
-			{Text: "// its memory as it is: a fresh memory (all zeros, InitialMemoryBytes"},
-			{Text: "// long or more) gets the segments from here first."},
-		}},
+		Doc:  &ast.CommentGroup{List: []*ast.Comment{{Text: doc}}},
 		Name: newID("InstallDataSegments"),
 		Type: &ast.FuncType{Params: &ast.FieldList{List: []*ast.Field{{
 			Names: []*ast.Ident{newID("memory")},
@@ -2466,6 +2482,14 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 			Type:  newID("int"),
 		})
 	}
+	// The start function takes its steps before the caller has the instance to
+	// limit them: the body has the limit as a parameter, 0 for none.
+	limited := mode == newAlloc && t.opts.StepBudget && t.mod.Start != nil
+	publicName := primaryName
+	if limited {
+		primaryName = "newWithStepLimit"
+		params = append(slices.Clone(params), &ast.Field{Names: []*ast.Ident{newID("steps")}, Type: newID("uint64")})
+	}
 
 	body := &ast.BlockStmt{}
 
@@ -2494,6 +2518,13 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 		Lhs: []ast.Expr{newID("m")},
 		Rhs: []ast.Expr{&ast.UnaryExpr{Op: token.AND, X: composite}},
 	})
+	if !t.multiPackage && !t.opts.PureOnly && t.emitsFunctions() {
+		body.List = append(body.List, &ast.AssignStmt{
+			Tok: token.ASSIGN,
+			Lhs: []ast.Expr{newID("_")},
+			Rhs: []ast.Expr{newID(asmhost.JumpTables)},
+		})
+	}
 	if t.mod.NumImportedTags == 0 { // else LinkTags does it
 		body.List = append(body.List, t.takeFromOthers()...)
 	}
@@ -2758,6 +2789,17 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 						stringLit("wasm2go: memory size exceeds the memory handed in"),
 					}}},
 				}},
+			}, &ast.IfStmt{
+				Cond: &ast.BinaryExpr{
+					X:  &ast.BinaryExpr{X: newID("memSize"), Op: token.REM, Y: uintLit(65536)},
+					Op: token.NEQ,
+					Y:  uintLit(0),
+				},
+				Body: &ast.BlockStmt{List: []ast.Stmt{
+					&ast.ExprStmt{X: &ast.CallExpr{Fun: newID("panic"), Args: []ast.Expr{
+						stringLit("wasm2go: memory size is no multiple of the page size (65536 bytes)"),
+					}}},
+				}},
 			})
 			// The memory handed in is taken in place where its pages past
 			// the memory fault (a mapping of the runtime's), and copied
@@ -2986,10 +3028,7 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 			if !t.mod.Memory64() {
 				memOff = uint64(uint32(off))
 			}
-			// An offset past every memory stays one as the least of them,
-			// which is an index on a 64-bit host and does not wrap with the
-			// length.
-			raws = append(raws, rawSeg{memOff: min(memOff, 1<<48+1), bytes: ds.Bytes, order: len(raws)})
+			raws = append(raws, rawSeg{memOff: memOff, bytes: ds.Bytes, order: len(raws)})
 		}
 		// Seed dataEnd with the active segments' extent. Passive segments are
 		// added by memoryInit when the start section installs them; an active
@@ -3007,25 +3046,12 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 				Tok: token.ASSIGN,
 				Rhs: []ast.Expr{uintLit(maxEnd)},
 			})
-			// A memory that a segment does not fit traps. One that the caller
-			// hands in can be larger than the declared minimum.
-			if maxEnd > t.mod.MemorySpace()[0].Limits.Min*65536 {
-				trapIfShort := func(size ast.Expr) ast.Stmt {
-					return &ast.IfStmt{
-						Cond: &ast.BinaryExpr{X: size, Op: token.LSS, Y: uintLit(maxEnd)},
-						Body: &ast.BlockStmt{List: []ast.Stmt{&ast.ExprStmt{X: &ast.CallExpr{Fun: t.helperRef("wasm_trap_memory_oob")}}}},
-					}
-				}
-				trap := trapIfShort(&ast.CallExpr{Fun: &ast.SelectorExpr{X: t.fieldRef("memSize"), Sel: newID("Load")}})
-				if linkable { // the copies into a linked memory trap
-					trap = &ast.IfStmt{
-						Cond: &ast.BinaryExpr{X: newID("linked"), Op: token.EQL, Y: newID("nil")},
-						Body: &ast.BlockStmt{List: []ast.Stmt{trap}},
-					}
-				}
-				body.List = append(body.List, trap)
-				installCalls = append(installCalls, trapIfShort(memLenExpr()))
-			}
+			// The segments fit the declared minimum, but the caller's memory
+			// can be shorter.
+			installCalls = append(installCalls, &ast.IfStmt{
+				Cond: &ast.BinaryExpr{X: memLenExpr(), Op: token.LSS, Y: uintLit(maxEnd)},
+				Body: &ast.BlockStmt{List: []ast.Stmt{&ast.ExprStmt{X: &ast.CallExpr{Fun: t.helperRef("wasm_trap_memory_oob")}}}},
+			})
 		}
 		// Coalescing reorders writes by offset, which is only safe when
 		// no two segments overlap (overlapping active segments must be
@@ -3155,8 +3181,9 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 	// after the active spans by the emission above.
 	if t.hasPassiveData() {
 		elts := make([]ast.Expr, len(t.mod.Datas))
+		loop := t.loopsOverLateData()
 		for i, ds := range t.mod.Datas {
-			if !ds.Passive {
+			if !ds.Passive || loop && ds.Late() {
 				elts[i] = newID("nil")
 				continue
 			}
@@ -3262,6 +3289,12 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 	// snapshotted memory and a second run would trap on it. Everything the
 	// start section does is in the snapshot already.
 	if t.mod.Start != nil && mode != newFromSnapshot {
+		if limited {
+			body.List = append(body.List, &ast.ExprStmt{X: &ast.CallExpr{
+				Fun:  &ast.SelectorExpr{X: newID("m"), Sel: newID("SetStepLimit")},
+				Args: []ast.Expr{newID("steps")},
+			}})
+		}
 		body.List = append(body.List, t.hostCall(*t.mod.Start, []ast.Expr{newID("m")})...)
 	}
 
@@ -3286,30 +3319,30 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 		},
 		Body: body,
 	}
+	names := func(params []*ast.Field) []ast.Expr {
+		var out []ast.Expr
+		for _, f := range params {
+			out = append(out, f.Names[0])
+		}
+		return out
+	}
+	// exported returns the constructor name, which calls the primary one.
+	exported := func(name string, params []*ast.Field, args []ast.Expr) *ast.FuncDecl {
+		return &ast.FuncDecl{
+			Name: newID(name),
+			Type: &ast.FuncType{
+				Params:  &ast.FieldList{List: params},
+				Results: &ast.FieldList{List: []*ast.Field{{Type: t.moduleType()}}},
+			},
+			Body: &ast.BlockStmt{List: []ast.Stmt{&ast.ReturnStmt{Results: []ast.Expr{
+				&ast.CallExpr{Fun: newID(primaryName), Args: args},
+			}}}},
+		}
+	}
 	if memFromArg {
 		// NewWithMemory only: the delegators (New / NewWithWASI) exist to
 		// pick an allocation for the caller, and this variant's caller has
 		// already made that choice.
-		names := func(params []*ast.Field) []ast.Expr {
-			var out []ast.Expr
-			for _, f := range params {
-				out = append(out, f.Names[0])
-			}
-			return out
-		}
-		// exported returns the constructor name, which calls the primary one.
-		exported := func(name string, params []*ast.Field, args []ast.Expr) ast.Decl {
-			return &ast.FuncDecl{
-				Name: newID(name),
-				Type: &ast.FuncType{
-					Params:  &ast.FieldList{List: params},
-					Results: &ast.FieldList{List: []*ast.Field{{Type: t.moduleType()}}},
-				},
-				Body: &ast.BlockStmt{List: []ast.Stmt{&ast.ReturnStmt{Results: []ast.Expr{
-					&ast.CallExpr{Fun: newID(primaryName), Args: args},
-				}}}},
-			}
-		}
 		given := params[:len(params)-1]
 		switch {
 		case primaryName == "newFromSnapshotLimit":
@@ -3326,8 +3359,30 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 		}
 		return []ast.Decl{primary}, nil
 	}
+	// The arguments for a memory with the default headroom.
+	args := names(modParams)
+	if emitReserve {
+		reserveArg := uintLit(defaultReserveCap)
+		if t.memInstanceLimit() {
+			// reserveBytes is the instance's limit too: 0 gives the module's.
+			reserveArg = uintLit(0)
+		}
+		args = append(args, reserveArg)
+	}
+	decls := []ast.Decl{primary}
+	if limited {
+		given, steps := params[:len(params)-1], params[len(params)-1]
+		withLimit := exported("NewWithStepLimit", append(slices.Clone(modParams), steps), append(slices.Clone(args), steps.Names[0]))
+		withLimit.Doc = &ast.CommentGroup{List: []*ast.Comment{{
+			Text: "// NewWithStepLimit constructs a *Module whose start function, which the\n" +
+				"// constructor calls, panics with ErrStepLimit after that many steps, as\n" +
+				"// after SetStepLimit. What is left of them is the limit of the calls after\n" +
+				"// it, until SetStepLimit sets another.",
+		}}}
+		decls = append(decls, exported(publicName, given, append(names(given), uintLit(0))), withLimit)
+	}
 	if !emitNativeWASIWrapper {
-		return []ast.Decl{primary}, nil
+		return decls, nil
 	}
 
 	// Build the simple-form `New(env, ...)` that omits the wasi
@@ -3368,22 +3423,12 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 		Body: wrapperBody,
 	}
 	if !emitReserve {
-		return []ast.Decl{primary, wrapper}, nil
+		return append(decls, wrapper), nil
 	}
 
 	// NewWithWASI: thin delegator to NewWithWASIReserve with the default
 	// headroom capacity, so existing callers keep the same signature while
 	// still benefiting from the zero-copy-grow reservation.
-	var reserveFwdArgs []ast.Expr
-	for _, mod := range t.importedModules {
-		reserveFwdArgs = append(reserveFwdArgs, t.importNames.params[mod])
-	}
-	reserveArg := uintLit(defaultReserveCap)
-	if t.memInstanceLimit() {
-		// reserveBytes is the instance's limit too: 0 gives the module's.
-		reserveArg = uintLit(0)
-	}
-	reserveFwdArgs = append(reserveFwdArgs, reserveArg)
 	newWithWASI := &ast.FuncDecl{
 		Doc: &ast.CommentGroup{List: []*ast.Comment{{
 			Text: "// NewWithWASI constructs a *Module with a custom\n" +
@@ -3400,11 +3445,11 @@ func (t *translator) emitNewFuncsMode(mode newMode) ([]ast.Decl, error) {
 		Body: &ast.BlockStmt{List: []ast.Stmt{
 			&ast.ReturnStmt{Results: []ast.Expr{&ast.CallExpr{
 				Fun:  newID("NewWithWASIReserve"),
-				Args: reserveFwdArgs,
+				Args: args,
 			}}},
 		}},
 	}
-	return []ast.Decl{primary, newWithWASI, wrapper}, nil
+	return append(decls, newWithWASI, wrapper), nil
 }
 
 // emitDefinedFunctions emits one Go function per defined wasm function.
@@ -3461,9 +3506,10 @@ func (t *translator) emitOneDefinedFunction(funcIdx uint32) (*ast.FuncDecl, erro
 		Body: body,
 	}
 	body.List = append(t.tailPrologue(funcIdx), body.List...)
-	if t.goBodies[funcIdx] && !t.opts.PureOnly {
-		// gc must not copy the call that needs a Go body into a function
-		// that the asm bundle transforms.
+	if !t.opts.PureOnly && (t.goBodies[funcIdx] || lower.NoInline(t.mod, funcIdx)) {
+		// gc must not copy the call that needs a Go body, or the body that
+		// an assembly override replaces, into a function that the asm
+		// bundle transforms.
 		fd.Doc = &ast.CommentGroup{List: []*ast.Comment{{Text: "//go:noinline"}}}
 	}
 	t.nameLocals(fd)
@@ -3619,8 +3665,12 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32) (body *ast.BlockStmt, err
 	pass.ComputeMasks(ssaFn)
 	pass.HideMemAddends(ssaFn, int64(largeConstThreshold))
 	pass.HideKnownAddresses(ssaFn, t.mod.Memory64(), largeConstThreshold, constAddrThreshold)
+	pass.HideUnitFactors(ssaFn)
 	pass.DCE(ssaFn)
 	ssa.Compact(ssaFn)
+	if !t.opts.StepBudget {
+		relaxEndlessLoops(ssaFn)
+	}
 	insAfter := ssa.CountValues(ssaFn)
 	// A pass bug that produced a malformed CFG must not reach emit;
 	// surface the verify failure so the SSA bug is fixed at its source.
@@ -3636,7 +3686,8 @@ func (t *translator) compileBodyViaSSA(funcIdx uint32) (body *ast.BlockStmt, err
 	}
 	for _, b := range ssaFn.Blocks {
 		if slices.ContainsFunc(b.Values, func(v *ssa.Value) bool {
-			return v.NeedsGoBody() || v.Op == ssa.OpCallIndirect && t.callsOthers()
+			return v.NeedsGoBody() || v.Op == ssa.OpCallIndirect && t.callsOthers() ||
+				v.Op == ssa.OpCallDirect && vecasm.ArgBytes(t.sigOf(uint32(v.AuxInt))) > vecasm.MaxArgs
 		}) {
 			t.goBodies[funcIdx] = true
 		}

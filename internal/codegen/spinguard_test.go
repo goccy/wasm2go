@@ -14,15 +14,16 @@ import (
 // translateSpinguard translates the spinguard fixture and returns the
 // primary source, the concatenation of every emitted file (function
 // bodies land in sidecar files), and the Translate result.
-func translateSpinguard(t *testing.T) (string, string, codegen.Result) {
+func translateSpinguard(t *testing.T, opts codegen.Options) (string, string, codegen.Result) {
 	t.Helper()
+	opts.Package, opts.OutputImportPath = "pkg", "gentest/pkg"
 	bin := testfixture.Wasm(t, "spinguard.wasm")
 	mod, err := wasm.Parse(bytes.NewReader(bin))
 	if err != nil {
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer
-	res, err := codegen.Translate(&buf, mod, codegen.Options{Package: "pkg", OutputImportPath: "gentest/pkg"})
+	res, err := codegen.Translate(&buf, mod, opts)
 	if err != nil {
 		t.Fatalf("translate: %v", err)
 	}
@@ -40,7 +41,7 @@ func translateSpinguard(t *testing.T) (string, string, codegen.Result) {
 // same wait with a direct call in the body, and a loop spinning on a
 // plain (non-atomic) load, must stay untouched.
 func TestSpinGuardInjection(t *testing.T) {
-	_, all, _ := translateSpinguard(t)
+	_, all, _ := translateSpinguard(t, codegen.Options{})
 	// The guard: the counter steps, and once in an interval (a mask of
 	// the counter) the loop calls spinRelax. The counter is a local whose
 	// name the emitter picks.
@@ -69,6 +70,13 @@ func TestSpinGuardInjection(t *testing.T) {
 	if masks["2047"] != 1 {
 		t.Errorf("spin guard cold branches at derived big-body interval = %d, want 1", masks["2047"])
 	}
+	// The loop that nothing leaves calls it each time, unless it counts its steps:
+	// it has a call for them.
+	eachTime := regexp.MustCompile(`\n\s*spinRelax\(\)`)
+	_, counted, _ := translateSpinguard(t, codegen.Options{StepBudget: true})
+	if got, steps := len(eachTime.FindAllString(all, -1))-len(guards), len(eachTime.FindAllString(counted, -1))-len(guards); got != 1 || steps != 0 {
+		t.Errorf("calls of spinRelax beside the guards = %d, and %d with a step budget, want 1 (endless) and 0", got, steps)
+	}
 	if !strings.Contains(all, "func spinRelax(") {
 		t.Error("spinRelax helper source not included")
 	}
@@ -85,7 +93,7 @@ func TestSpinGuardInjection(t *testing.T) {
 // the compile-level assertion that the injected statements are legal Go
 // in both loop shapes.
 func TestSpinGuardRuns(t *testing.T) {
-	src, _, res := translateSpinguard(t)
+	src, _, res := translateSpinguard(t, codegen.Options{})
 	main := `package main
 
 import (

@@ -22,7 +22,7 @@ func TestAtomicEA64(t *testing.T) {
 
 	// An address beyond 4 GiB is accepted when in bounds.
 	if got := atomicEA64(m, 1<<32, 16, 8); got != (1<<32)+16 {
-		t.Errorf("atomicEA64(4GiB+16) = %d, want %d", got, (1<<32)+16)
+		t.Errorf("atomicEA64(4GiB+16) = %d, want %d", got, uint64(1<<32+16))
 	}
 	// addr + offset in u64, both halves contributing beyond 32 bits.
 	if got := atomicEA64(m, 3<<30, 1<<30, 4); got != 4<<30 {

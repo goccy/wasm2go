@@ -3,9 +3,12 @@
 package {{.Pkg}}
 
 import (
+	"context"
 {{- if not .Threads}}
 	"errors"
 {{- end}}
+	"math"
+	"sync"
 	"sync/atomic"
 )
 
@@ -52,6 +55,9 @@ type {{.Budget}} struct {
 	limit atomic.Uint64
 	// stop asks the code to stop where it takes its next slice.
 	stop atomic.Bool
+	// done counts the contexts of InterruptOn that are done and not released.
+	// The code stops as for stop, which is for one time.
+	done atomic.Int32
 {{- if .Threads}}
 	// threads counts the threads that the code started and that have not
 	// ended. (The instance's own pool of threads does not tell: it counts
@@ -90,14 +96,21 @@ func (e stepsEnd) endsInstance() {}
 
 // {{.Thread}} is called where the code of m is about to start a thread, and
 // returns m.
+//
+//go:noinline
 func {{.Thread}}(m *{{.Module}}) *{{.Module}} {
 	b := m.{{.Shared}}
 	b.threads.Add(1)
-	if b.stop.CompareAndSwap(true, false) {
-		// The Interrupt has not seen the thread.
+	b.interruptThreads(m) // An Interrupt may not have seen the thread.
+	return m
+}
+
+// interruptThreads ends the instance if its code is to stop and has threads: one
+// in a wait takes no step to see it.
+func (b *{{.Budget}}) interruptThreads(m *{{.Module}}) {
+	if b.threads.Load() > 0 && b.interrupted() {
 		b.end(m, ErrInterrupted)
 	}
-	return m
 }
 
 // {{.Thread}}End is called where a thread that the code started ends, and
@@ -117,6 +130,12 @@ func (b *{{.Budget}}) end(m *{{.Module}}, err error) {
 	m.{{.Pool}}.stop(b.ended.Load())
 }
 {{- end}}
+
+// interrupted reports whether the code is to stop, and takes the request of an
+// Interrupt.
+func (b *{{.Budget}}) interrupted() bool {
+	return b.done.Load() > 0 || b.stop.CompareAndSwap(true, false)
+}
 
 // {{.Out}} is called by the module's code when the slice of steps it
 // took is spent; left is the slice's count, which is below zero. It
@@ -139,7 +158,7 @@ func {{.Out}}(m *{{.Module}}, left int64) int64 {
 		panic(end)
 	}
 {{- end}}
-	if b.stop.CompareAndSwap(true, false) {
+	if b.interrupted() {
 {{- if .Threads}}
 		if b.threads.Load() > 0 {
 			b.end(m, ErrInterrupted)
@@ -188,7 +207,8 @@ func (m *{{.Module}}) SetStepLimit(n uint64) {
 		b.limit.Store(0)
 		return
 	}
-	b.limit.Store(m.Steps() + n)
+	taken := m.Steps()
+	b.limit.Store(taken + min(n, math.MaxUint64-taken))
 	// The slice the code holds may reach beyond the new limit.
 	if left := m.{{.Left}}; left > 0 && uint64(left) > n {
 		m.{{.Slice}} -= left - int64(n)
@@ -208,14 +228,31 @@ func (m *{{.Module}}) SetStepLimit(n uint64) {
 // memory ends, also those of other instances that have it (JoinAgent).
 {{- end}}
 func (m *{{.Module}}) Interrupt() {
-{{- if .Threads}}
-	b := m.{{.Shared}}
-	b.stop.Store(true)
-	// A thread in a wait takes no step to see it.
-	if b.threads.Load() > 0 && b.stop.CompareAndSwap(true, false) {
-		b.end(m, ErrInterrupted)
-	}
-{{- else}}
 	m.{{.Shared}}.stop.Store(true)
+{{- if .Threads}}
+	m.{{.Shared}}.interruptThreads(m)
 {{- end}}
+}
+
+// InterruptOn has the instance's code stop as Interrupt does once ctx is done,
+// and that of later calls too, until release is called.
+{{- if .Threads}}
+// An instance that has ended stays so.
+{{- end}}
+func (m *{{.Module}}) InterruptOn(ctx context.Context) (release func()) {
+	b := m.{{.Shared}}
+	counted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		b.done.Add(1)
+{{- if .Threads}}
+		b.interruptThreads(m)
+{{- end}}
+		close(counted)
+	})
+	return sync.OnceFunc(func() {
+		if !stop() {
+			<-counted
+			b.done.Add(-1)
+		}
+	})
 }

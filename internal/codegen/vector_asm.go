@@ -26,12 +26,9 @@ func (t *translator) addVectorAsm(f *ssa.Func, funcIdx uint32) error {
 		t.testAccesses(f)
 	}
 	env := &vecasm.Env{
-		Name:   t.fieldName,
-		Global: t.globalField,
-		Func: func(idx uint32) (string, ssa.FuncSig) {
-			ft := t.mod.FuncTypeOf(idx)
-			return t.funcName(idx), ssa.FuncSig{Params: ssaTypesOf(ft.Params), Results: ssaTypesOf(ft.Results)}
-		},
+		Name:      t.fieldName,
+		Global:    t.globalField,
+		Func:      func(idx uint32) (string, ssa.FuncSig) { return t.funcName(idx), t.sigOf(idx) },
 		Operation: t.operation,
 	}
 	for _, arch := range vecasm.Architectures() {
@@ -53,6 +50,11 @@ func (t *translator) addVectorAsm(f *ssa.Func, funcIdx uint32) error {
 		t.vectorAsm[arch][funcIdx] = body
 	}
 	return nil
+}
+
+func (t *translator) sigOf(funcIdx uint32) ssa.FuncSig {
+	ft := t.mod.FuncTypeOf(funcIdx)
+	return ssa.FuncSig{Params: ssaTypesOf(ft.Params), Results: ssaTypesOf(ft.Results)}
 }
 
 // testAccesses makes the tests that keep the accesses to a 64-bit memory inside

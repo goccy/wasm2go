@@ -24,20 +24,15 @@ func FoldEmptyDiamonds(f *ssa.Func) bool {
 		if b.Kind != ssa.BlockIf || len(b.Succs) != 2 {
 			continue
 		}
-		join0, _ := diamondPath(b, b.Succs[0].Block)
-		join1, arm1 := diamondPath(b, b.Succs[1].Block)
-		if join0 == nil || join0 != join1 || join0 == b {
+		join := diamondJoin(b, b.Succs[0].Block)
+		if join != diamondJoin(b, b.Succs[1].Block) || join == b {
 			continue
 		}
-		if hasPhi(join0) {
+		if hasPhi(join) {
 			continue
 		}
 		// Detach the second path; the first becomes the fall-through.
-		if arm1 != nil {
-			removeEdge(b, arm1)
-		} else {
-			removeEdge(b, join1)
-		}
+		removeEdge(b, 1)
 		b.Kind = ssa.BlockPlain
 		b.Control = nil
 		changed = true
@@ -48,15 +43,15 @@ func FoldEmptyDiamonds(f *ssa.Func) bool {
 	return changed
 }
 
-// diamondPath resolves one If successor to the diamond's join block:
-// either the successor IS the join (triangle form, arm == nil), or it
-// is an empty single-pred single-succ BlockPlain leading to the join.
-func diamondPath(from, s *ssa.Block) (join, arm *ssa.Block) {
+// diamondJoin resolves one If successor to the diamond's join block:
+// either the successor IS the join (triangle form), or it is an empty
+// single-pred single-succ BlockPlain leading to the join.
+func diamondJoin(from, s *ssa.Block) *ssa.Block {
 	if s.Kind == ssa.BlockPlain && len(s.Values) == 0 &&
 		len(s.Preds) == 1 && len(s.Succs) == 1 && s != from {
-		return s.Succs[0].Block, s
+		return s.Succs[0].Block
 	}
-	return s, nil
+	return s
 }
 
 func hasPhi(b *ssa.Block) bool {

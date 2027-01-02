@@ -96,8 +96,9 @@ func parse(r io.Reader, m *Module) (*Module, error) {
 
 // markLateSegments makes a segment passive whose place depends on an imported
 // global, and the active ones that follow it: it may overlap them, and the last
-// one counts. So it does with elements that may not fit their table, as those
-// of an imported one: the constructor traps when it copies them.
+// one counts. So it does with a segment that may not fit its table or memory, as
+// elements of an imported table: the constructor traps when it copies them, and
+// those before them stay.
 func (m *Module) markLateSegments() {
 	late := false
 	for i := range m.Elements {
@@ -108,7 +109,10 @@ func (m *Module) markLateSegments() {
 	late = false
 	for i := range m.Datas {
 		seg := &m.Datas[i]
-		late = late || ReadsGlobal(seg.Offset)
+		if !seg.Passive {
+			mem := m.MemorySpace()[seg.MemIdx].Limits
+			late = late || ReadsGlobal(seg.Offset) || !fitsAt(seg.Offset, len(seg.Bytes), mem.Min*65536, mem.Is64)
+		}
 		seg.Passive = seg.Passive || late
 	}
 }
@@ -123,12 +127,18 @@ func (m *Module) fitsTable(s ElementSegment) bool {
 		return false
 	}
 	table := m.TableSpace()[s.TableIdx].Limits
-	off, err := NewInstrReader(s.Offset[1:]).ReadS64()
-	at, n := uint64(off), uint64(len(s.FuncIdxs))
-	if !table.Is64 {
+	return fitsAt(s.Offset, len(s.FuncIdxs), table.Min, table.Is64)
+}
+
+// fitsAt reports whether a segment of length n with the constant offset is
+// within size.
+func fitsAt(offset []byte, n int, size uint64, is64 bool) bool {
+	off, err := NewInstrReader(offset[1:]).ReadS64()
+	at := uint64(off)
+	if !is64 {
 		at = uint64(uint32(off))
 	}
-	return err == nil && at <= table.Min && n <= table.Min-at
+	return err == nil && at <= size && uint64(n) <= size-at
 }
 
 func readHeader(r io.Reader) error {

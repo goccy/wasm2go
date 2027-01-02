@@ -105,7 +105,8 @@ func (m *MemMetrics) AddOpt(before, after int) {
 }
 
 // OptReduction returns the fraction of SSA instructions the
-// optimization pipeline eliminated, in [0,1].
+// optimization pipeline eliminated: at most 1, and negative where it
+// made more of them.
 func (m *MemMetrics) OptReduction() float64 {
 	if m.OptInsBefore == 0 {
 		return 0
@@ -135,8 +136,8 @@ func (m *MemMetrics) Summary() string {
 	}
 	s := "wasm2go: SSA optimization + memory promotion summary\n"
 	if m.OptInsBefore > 0 {
-		s += fmt.Sprintf("  SSA instructions:        %8d -> %d  (-%.1f%% folded)\n",
-			m.OptInsBefore, m.OptInsAfter, 100*m.OptReduction())
+		s += fmt.Sprintf("  SSA instructions:        %8d -> %d  (%+.1f%%)\n",
+			m.OptInsBefore, m.OptInsAfter, -100*m.OptReduction())
 	}
 	if tot := m.StructuredFuncs + m.GotoFuncs; tot > 0 {
 		s += fmt.Sprintf("  emit form:               %8d structured / %d goto  (%.1f%% structured)\n",

@@ -397,16 +397,6 @@ var knownFailures = outcomes{
 		},
 	},
 	{
-		reason: "signaling NaNs: the Go compiler leaves out operations such as x*1, which make a NaN quiet",
-		lines: map[string][]int{
-			"core/float_exprs": {106, 107, 136, 137, 148, 149, 172, 173, 2405, 2406, 2407, 2408, 2411, 2412, 2413, 2414},
-		},
-	},
-	{
-		reason: "data segments: one that does not fit traps before the others are copied and the globals are set",
-		lines:  map[string][]int{"core/linking": {440}},
-	},
-	{
 		reason: "a module that shares no tag does not catch an exception of another instance with its catch_all",
 		lines:  map[string][]int{"core/try_table": {455}, "legacy/try_catch": {245}},
 	},

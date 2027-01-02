@@ -26,7 +26,7 @@ code instead, in three layers.
 - **wasm32**: the limit is 4 GiB. A base plus a u32 address plus a u32
   offset cannot leave the reservation, so accesses carry **no check**.
 - **memory64**: the limit is the maximum the memory declares, or 4 GiB if it
-  declares none of at most 2^47 bytes; a module that needs more must declare
+  declares none of at most 2^46 bytes; a module that needs more must declare
   it (wasm-ld: `--max-memory`). Each access compares its address with that constant; the
   guard covers its offset and width. Redundant compares are removed,
   and a strided loop is compared once on entry. Measured cost on a
@@ -69,6 +69,11 @@ See [WASI runtime](wasi.md) for the full reference.
 
 ## CPU limits
 
+Without the step budget, nothing stops a loop that does not end. In the
+assembly output the Go runtime cannot preempt it either, unless the loop waits
+for an atomic value, has neither an exit nor a call, or calls a function that
+calls others: a garbage collection waits for it, and all goroutines with it.
+
 Translate with `-step-budget` (`Options.StepBudget`) and the module
 counts its steps: one per pass through a loop header, one per call, and one
 per 64 bytes or table entries that a bulk instruction such as `memory.fill`
@@ -77,7 +82,9 @@ writes.
 | API | Effect |
 |---|---|
 | `m.SetStepLimit(n)` | the code panics with `ErrStepLimit` after `n` more steps |
+| `NewWithStepLimit(..., n)` | `New` or `NewWithWASI` with a limit for the start function too, if the module has one (the other constructors take none) |
 | `m.Interrupt()` | the code panics with `ErrInterrupted`; callable from any goroutine |
+| `m.InterruptOn(ctx)` | once `ctx` is done, the code stops as for `Interrupt`, and that of later calls too, until the function that it returns is called |
 | `m.Steps()` | the steps taken so far |
 
 - **Deterministic**: the same calls with the same inputs take the same
@@ -98,15 +105,11 @@ defer func() {
 m.Run()
 ```
 
-A `context.Context` stops the code through `Interrupt`:
+A `context.Context` stops the code too:
 
 ```go
-release := context.AfterFunc(ctx, m.Interrupt)
-defer func() {
-	if !release() {
-		// ctx is done: Run was stopped, or a later call will be. Drop m.
-	}
-}()
+release := m.InterruptOn(ctx)
+defer release()
 m.Run() // panics with ErrInterrupted after ctx is done
 ```
 
@@ -117,7 +120,8 @@ m.Run() // panics with ErrInterrupted after ctx is done
   however long they run.
 - **It stays until it stops a call**: the steps count across calls, so an
   interrupt that comes too late for one call stops a later one, not
-  always the next.
+  always the next. `InterruptOn` leaves none: after the function that it returns,
+  calls run on.
 - **In the middle of the work**: the instance takes calls again, but its
   memory and globals are as the stop left them, possibly in the middle
   of the guest's `malloc`. Use a new instance unless the guest is made

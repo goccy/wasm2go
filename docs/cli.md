@@ -39,7 +39,7 @@ runtime) is derived from the input.
 
 | Flag | Description |
 |---|---|
-| `-pure` | Emit Go bodies only: no assembly, no architecture build constraints. |
+| `-pure` | Emit Go bodies only: no assembly, and the functions of the module build on every architecture. |
 | `-dwarf-lines` | Place the generated code on the lines of the source the wasm was compiled from, so that panics, profiles and debuggers show those. The module must have DWARF line numbers. Implies `-pure`, and SIMD and memory64 code is slower than with that alone. See [Source lines](#source-lines). |
 | `-f16-table` | Replace the reads of the module's f16->f32 lookup table (found from the module) with the conversion instruction. Only for a module whose table holds the IEEE conversion whenever it is read: the translator cannot know what memory holds at run time. |
 | `-asm-overrides` | Path of an [assembly-override](asm-overrides.md) manifest. |
@@ -70,8 +70,9 @@ module's own.
 
 The offsets of data and element segments can be computed from imported globals,
 as in position-independent modules. Every constructor copies such a data segment,
-and the active ones after it, into the memory, also `NewWithMemory`;
-`NewFromSnapshot` has them in its memory. `InstallDataSegments` leaves them out.
+or one that does not fit the memory's declared minimum, and the active ones after
+it, into the memory, also `NewWithMemory`; `NewFromSnapshot` has them in its
+memory. `InstallDataSegments` leaves them out.
 
 A module that starts threads cannot import a variable. The initial value of a
 global or of an element cannot be a reference of an imported global.
@@ -165,7 +166,7 @@ the memory for itself. Only one goroutine at a time may use the instances.
 The constructor panics if the memory is smaller than the module declares, or can
 be larger than the module's limit: the maximum that it declares, but at most
 65534 pages for a 32-bit memory, or the minimum if that is more, and
-`-memory64-max` for a memory64 without a maximum or with one above 2^47 bytes.
+4 GiB for a memory64 without a maximum or with one above 2^46 bytes.
 On a host with [reservations](security.md) a memory64 must also be one that can
 grow as far as that limit, unless the module is translated with
 `-memory64-instance-limit`: an instance made with `NewWithMemory` or

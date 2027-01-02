@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/goccy/wasm2go/internal/asmhost"
 	"github.com/goccy/wasm2go/internal/codegen"
 	"github.com/goccy/wasm2go/internal/testfixture"
 	"github.com/goccy/wasm2go/internal/wasm"
@@ -140,6 +141,12 @@ func goTypeOfKind(k ArgKind) string {
 		return "float64"
 	}
 	return "int32"
+}
+
+// jumpTablesBesideGo renders the jump tables for a package that also holds the
+// Go bodies, which declare asmhost.JumpTables themselves.
+func jumpTablesBesideGo(jt *JTTable, arch string) string {
+	return strings.ReplaceAll(jt.EmitGo(arch), asmhost.JumpTables, "filledJumpTables")
 }
 
 // fixtureGate pushes one wasm fixture through the whole gc-capture
@@ -357,7 +364,7 @@ func gcasmBitsTrailingZeros64(x uint64) int  { return bits.TrailingZeros64(x) }
 		asmB.WriteString(pool.Emit())
 		asmB.WriteString(jt.EmitAsm("amd64"))
 		declB.WriteString("\n")
-		declB.WriteString(jt.EmitGo("amd64"))
+		declB.WriteString(jumpTablesBesideGo(jt, "amd64"))
 		// Type descriptor vars: initialise each from an eface's type
 		// word — the same descriptor `LEAQ type:F(SB)` would produce.
 		// The captured spelling qualifies identifiers with the import

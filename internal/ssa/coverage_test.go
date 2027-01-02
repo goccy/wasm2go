@@ -996,6 +996,13 @@ func TestMemMetricsSummary(t *testing.T) {
 	if !strings.Contains(s2, "emit form") {
 		t.Errorf("Summary missing emit form line: %s", s2)
 	}
+	if !strings.Contains(s2, "10 -> 7  (-30.0%)") {
+		t.Errorf("Summary does not say that there are 30%% fewer instructions: %s", s2)
+	}
+	m.AddOpt(10, 15)
+	if s := m.Summary(); !strings.Contains(s, "20 -> 22  (+10.0%)") {
+		t.Errorf("Summary does not say that there are 10%% more instructions: %s", s)
+	}
 }
 
 func TestMemMetricsTopSlabFunctions(t *testing.T) {
@@ -1179,6 +1186,25 @@ func TestClassifyMemoryRodata(t *testing.T) {
 	}
 	if !found {
 		t.Error("expected AliasRodata for load from const address")
+	}
+}
+
+// The loads and stores of vectors count as those of numbers do.
+func TestClassifyMemoryVectors(t *testing.T) {
+	b := NewFuncBuilder("vectors", FuncSig{Params: []Type{TypeI32}, Results: []Type{TypeV128}})
+	entry := b.NewBlock(BlockPlain)
+	b.SetEntry(entry)
+	b.SetCurrent(entry)
+	p0, addr, offset := b.Param(0, TypeI32), b.Const32(1024), b.Const32(0)
+	constant := b.NewValueAux(OpSimdMemCall, TypeV128, "simd_v128_load", addr, offset)
+	dynamic := b.NewValueAux(OpSimdMemCall, TypeV128, "simd_v128_load", p0, offset)
+	store := b.NewValueAux(OpSimdMemCall, TypeI32, "simd_v128_store", addr, offset, dynamic)
+	b.FinishRet(constant)
+
+	mc := ClassifyMemory(b.Func())
+	want := map[ValueID]AliasClass{constant.ID: AliasRodata, dynamic.ID: AliasSlab, store.ID: AliasSlab}
+	if !maps.Equal(mc.Class, want) {
+		t.Errorf("got %v, want %v", mc.Class, want)
 	}
 }
 

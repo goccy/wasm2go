@@ -7,7 +7,7 @@ module. This page is the reference for configuring it.
 | | |
 |---|---|
 | Dependencies | Go standard library only (`os`, `time`, `syscall`, `net`) |
-| Platforms | every `GOOS` Go supports (linux, darwin, freebsd, netbsd, openbsd, dragonfly, solaris, illumos, aix, windows) |
+| Platforms | every `GOOS` Go supports (linux, darwin, freebsd, netbsd, openbsd, dragonfly, solaris, illumos, aix, windows, ...) but plan9 |
 | Default | the guest gets **nothing** of the host: see [Defaults](#defaults) |
 | Entry points | `NewWASI(cfg WASIConfig)`, then `NewWithWASI(wasi)` |
 

@@ -33,6 +33,20 @@ func (t *translator) memoryInit() string {
 	return "memoryInit"
 }
 
+// loopsOverLateData reports whether a constructor copies the late data segments
+// in a loop: its code does not grow with their number, and is smaller than a
+// call for each from four of them on. The table of the segments has none of them
+// then.
+func (t *translator) loopsOverLateData() bool {
+	late := 0
+	for _, seg := range t.mod.Datas {
+		if seg.Late() {
+			late++
+		}
+	}
+	return late >= 4
+}
+
 // placeLateSegments returns the statements of a constructor that copy the late
 // segments (see wasm.ElementSegment) and drop them. A snapshot has the data in
 // its memory. The statements data copy the data segments that are not late, if
@@ -68,6 +82,11 @@ func (t *translator) placeLateSegments(mode newMode, data []ast.Stmt) ([]ast.Stm
 	if t.mod.Memory64() {
 		addrType = "int64"
 	}
+	loop := t.loopsOverLateData()
+	dataSeg := func(i int) ast.Expr {
+		return &ast.IndexExpr{X: t.fieldRef("dataSegs"), Index: intLit(int64(i))}
+	}
+	var segs []ast.Expr // where each goes, and where it is in the blob
 	for i, seg := range t.mod.Datas {
 		if !seg.Late() {
 			continue
@@ -76,14 +95,45 @@ func (t *translator) placeLateSegments(mode newMode, data []ast.Stmt) ([]ast.Stm
 		if err != nil {
 			return nil, fmt.Errorf("wasm2go: data segment %d: %w", i, err)
 		}
+		if loop {
+			loc := t.passiveLocs[i]
+			segs = append(segs, &ast.CompositeLit{Elts: []ast.Expr{off, intLit(int64(loc.start)), intLit(int64(loc.length))}})
+			continue
+		}
 		if mode != newFromSnapshot {
 			out = append(out, &ast.ExprStmt{X: &ast.CallExpr{
 				Fun:  t.helperRef(t.memoryInit()),
 				Args: []ast.Expr{newID("m"), intLit(int64(i)), off, intLit(0), intLit(int64(len(seg.Bytes)))},
 			}})
 		}
-		drop(&ast.IndexExpr{X: t.fieldRef("dataSegs"), Index: intLit(int64(i))})
+		drop(dataSeg(i))
 	}
+	if !loop || mode == newFromSnapshot {
+		return out, nil
+	}
+	// One after the other is the first one for memory.init.
+	first := slices.IndexFunc(t.mod.Datas, wasm.DataSegment.Late)
+	field := func(name string) ast.Expr { return &ast.SelectorExpr{X: newID("seg"), Sel: newID(name)} }
+	view := dataSeg(first)
+	out = append(out, &ast.RangeStmt{
+		Key: newID("_"), Value: newID("seg"), Tok: token.DEFINE,
+		X: &ast.CompositeLit{Elts: segs, Type: &ast.ArrayType{Elt: &ast.StructType{Fields: &ast.FieldList{List: []*ast.Field{
+			{Names: []*ast.Ident{newID("off")}, Type: newID(addrType)},
+			{Names: []*ast.Ident{newID("at")}, Type: newID("int")},
+			{Names: []*ast.Ident{newID("n")}, Type: newID("int32")},
+		}}}}},
+		Body: &ast.BlockStmt{List: []ast.Stmt{
+			&ast.AssignStmt{Tok: token.ASSIGN, Lhs: []ast.Expr{view}, Rhs: []ast.Expr{&ast.SliceExpr{
+				X:    &ast.SliceExpr{X: newID("wasm2goData_" + sanitizeFilename("data.bin")), Low: field("at")},
+				High: field("n"),
+			}}},
+			&ast.ExprStmt{X: &ast.CallExpr{
+				Fun:  t.helperRef(t.memoryInit()),
+				Args: []ast.Expr{newID("m"), intLit(int64(first)), field("off"), intLit(0), field("n")},
+			}},
+		}},
+	})
+	drop(view)
 	return out, nil
 }
 

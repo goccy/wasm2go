@@ -848,8 +848,7 @@ func matchShiftConst(e ast.Expr, fb *fusedTreeBuilder) (int32, bool) {
 		}
 		switch id.Name {
 		case "uint", "uint32", "uint64", "int32", "int64":
-			// Integer conversions are identities for the small
-			// non-negative shift amounts the chase accepts.
+			// An integer conversion keeps the low bits, and no others count.
 			e = conv.Args[0]
 		default:
 			return 0, false
@@ -859,7 +858,7 @@ func matchShiftConst(e ast.Expr, fb *fusedTreeBuilder) (int32, bool) {
 	if !ok {
 		return 0, false
 	}
-	return c % mod, true
+	return c & (mod - 1), true
 }
 
 // stripU32 unwraps a `uint32(...)` conversion.

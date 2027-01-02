@@ -3,6 +3,8 @@ package gcasm
 import (
 	"fmt"
 	"strings"
+
+	"github.com/goccy/wasm2go/internal/asmhost"
 )
 
 // O(1) jump-table dispatch for hand-written asm.
@@ -40,10 +42,11 @@ import (
 //   - Stub addresses cannot be known at generation time (the consumer's
 //     assembler picks final encodings), so the table is FILLED AT INIT:
 //     each stub starts with an executable no-op signature unique to
-//     (function, site, target), and a generated package init() scans
-//     the function's code bytes for those signatures and writes the
-//     entries. A missing signature panics at init — a mis-set table can
-//     never silently wild-jump.
+//     (function, site, target), and the initialization of a generated
+//     package variable (asmhost.JumpTables) scans the function's code
+//     bytes for those signatures and writes the entries. A missing
+//     signature panics at init — a mis-set table can never silently
+//     wild-jump.
 //
 // Signature encodings (executable no-ops, checked byte-for-byte by the
 // scanner):
@@ -146,7 +149,9 @@ func emitJumpPad(b *strings.Builder, jt *JTTable, symName string, site *jtSite, 
 	entries, targets := jtExpandEntries(site)
 
 	fmt.Fprintf(b, "\tLEAQ ·%s(SB), %s\n", tab, site.baseReg)
-	fmt.Fprintf(b, "\tJMP (%s)(%s*8)\n", site.baseReg, site.idxReg)
+	// Through a register: go build -asmflags=-spectre=ret refuses a jump
+	// through memory.
+	fmt.Fprintf(b, "\tMOVQ (%[1]s)(%[2]s*8), %[1]s\n\tJMP %[1]s\n", site.baseReg, site.idxReg)
 
 	sigs := make([]uint64, len(targets))
 	for i, t := range targets {
@@ -229,9 +234,9 @@ func (jt *JTTable) EmitAsm(arch string) string {
 	return b.String()
 }
 
-// EmitGo renders the table vars, the init() that fills them, and (once
-// per file) the code-byte scanner. The output belongs in the same
-// package as the .s file, in an arch-tagged Go file.
+// EmitGo renders the table vars, the variable asmhost.JumpTables whose
+// initialization fills them, and (once per file) the code-byte scanner. The
+// output belongs in the same package as the .s file, in an arch-tagged Go file.
 func (jt *JTTable) EmitGo(arch string) string {
 	if len(jt.Fns) == 0 {
 		return ""
@@ -243,7 +248,7 @@ func (jt *JTTable) EmitGo(arch string) string {
 			fmt.Fprintf(&b, "var %s [%d]uint64\n", s.TabVar, len(s.Entries))
 		}
 	}
-	b.WriteString("\nfunc init() {\n")
+	b.WriteString("\nvar " + asmhost.JumpTables + " = func() (filled struct{}) {\n")
 	for _, fn := range jt.Fns {
 		fmt.Fprintf(&b, "\tgcasmJTInit(%s_jtpc(), []gcasmJTSpec{\n", fn.Sym)
 		for _, s := range fn.Sites {
@@ -251,7 +256,7 @@ func (jt *JTTable) EmitGo(arch string) string {
 		}
 		b.WriteString("\t})\n")
 	}
-	b.WriteString("}\n\n")
+	b.WriteString("\treturn filled\n}()\n\n")
 	if arch == "arm64" {
 		b.WriteString(jtScannerGoARM64)
 	} else {

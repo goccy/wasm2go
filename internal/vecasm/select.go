@@ -459,11 +459,14 @@ func frameOf(sig ssa.FuncSig) (f frame) {
 // functions that do not and call each other.
 const MaxArgs = 700
 
+// ArgBytes returns the size of the arguments and results of a function.
+func ArgBytes(sig ssa.FuncSig) int { return frameOf(sig).size }
+
 // fits reports whether this can be the signature of a function with assembly of
 // its own, or of one that it calls: with no references, for which the collector
 // would have to know where they are, and not too many parameters.
 func fits(sig ssa.FuncSig) bool {
-	return !slices.Contains(slices.Concat(sig.Params, sig.Results), ssa.TypeRef) && frameOf(sig).size <= MaxArgs
+	return !slices.Contains(slices.Concat(sig.Params, sig.Results), ssa.TypeRef) && ArgBytes(sig) <= MaxArgs
 }
 
 // selectFunc selects the instructions of f.

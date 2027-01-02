@@ -9,7 +9,8 @@
 ;; at a shorter derived interval (the guard budget is time, not
 ;; iterations). `rmw_spin` is a spinlock's acquire: a compare-exchange
 ;; retried with no call in the body. The read-modify-write is emitted
-;; inline too, so it needs the guard as the bare loads do.
+;; inline too, so it needs the guard as the bare loads do. `endless` is a
+;; loop that nothing leaves: it calls spinRelax each time.
 (module
   (memory 1 1 shared)
   ;; $tick recurses on its own (compile-time-unknown) argument, so no
@@ -47,6 +48,10 @@
     (loop $w
       (br_if $w (i32.atomic.rmw.cmpxchg (i32.const 32) (i32.const 0) (local.get 0))))
     (i32.atomic.load (i32.const 32)))
+  (func (export "endless")
+    (loop $w
+      (i32.store (i32.const 64) (i32.const 1))
+      (br $w)))
   (func (export "plain_loop") (param i32) (result i32)
     (loop $w
       (br_if $w (i32.eq (i32.load (i32.const 16)) (local.get 0))))
