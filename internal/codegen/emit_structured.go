@@ -94,7 +94,7 @@ func (em *ssaEmitter) emitStructured(f *ssa.Func) (*ast.BlockStmt, bool) {
 	}
 
 	usage := emit.ComputeValueUsage(f)
-	hoist := emit.ComputeHoist(f, usage)
+	hoist := em.hoisted(f, usage)
 	stagedPhi := emit.ComputeStagedPhis(f, hoist)
 	var emitExpr func(*ssa.Value) (ast.Expr, error)
 	emitExpr = func(v *ssa.Value) (ast.Expr, error) {

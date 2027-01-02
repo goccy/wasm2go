@@ -59,15 +59,15 @@ import (
 // it dominates, as a check does: memGuardCoverage keeps it as a covering
 // check.
 
-// memStride is an access whose loop's entry edges check its first
-// address in place of a check of its own (see "Loop entry checks"). Its
-// address is scale*iv + terms + c, modulo 2^64.
+// memStride is how a number moves in a loop, such as the address of an
+// access that the loop's entry edges check: it is scale*iv + terms + c,
+// modulo 2^64.
 type memStride struct {
-	v     *ssa.Value // the access
-	iv    *ssa.Value // the phi of the loop's header the address moves with, or nil
-	scale uint64     // iv's coefficient
-	terms []memTerm  // the address's other run-time terms, defined outside the loop
-	c     uint64     // the address's constant term
+	iv      *ssa.Value // the phi of the loop's header the number moves with, or nil
+	scale   uint64     // iv's coefficient
+	terms   []memTerm  // the number's other run-time terms, defined outside the loop
+	c       uint64     // the number's constant term
+	advance uint64     // the most the number moves in an iteration (memAdvance)
 }
 
 // memTerm is coef*v, a term of a linear address.
@@ -78,10 +78,11 @@ type memTerm struct {
 
 // memLoopEntry is what the edges that enter one loop check.
 type memLoopEntry struct {
-	// entering[i] reports whether the header's i-th predecessor edge
-	// enters the loop rather than closing an iteration.
-	entering []bool
-	strides  []memStride
+	loop *memLoop
+	// strides are the addresses that are compared in the first iteration, and
+	// ranges those that are compared in all of them (see "Counted loops" in
+	// emit_memcount.go).
+	strides, ranges []memStride
 }
 
 // memLoop is a natural loop: its header, the blocks of its body (the
@@ -90,6 +91,7 @@ type memLoop struct {
 	header  *ssa.Block
 	body    map[ssa.BlockID]bool
 	latches []*ssa.Block
+	count   *memCount // of a counted loop
 }
 
 // memLoopInfo answers the loop questions of "Loop entry checks" for one
@@ -145,6 +147,9 @@ func newMemLoopInfo(f *ssa.Func, idom map[ssa.BlockID]*ssa.Block) *memLoopInfo {
 			}
 		}
 	}
+	for _, l := range order {
+		l.count = li.countOf(l)
+	}
 	return li
 }
 
@@ -174,15 +179,34 @@ func (em *ssaEmitter) memStrideOf(li *memLoopInfo, v *ssa.Value) (*memLoop, memS
 	if b == nil {
 		return nil, memStride{}, false
 	}
+	l, s, ok := li.strideAt(b, v.Args[0], nil)
+	if !ok || s.advance > linearMemoryGuardBytes || !li.reachedFirst(l, v) {
+		return nil, memStride{}, false
+	}
+	return l, s, true
+}
+
+// strideAt returns how the value a, less the value sub unless it is nil, moves
+// in the innermost loop around b, if b runs in every iteration.
+func (li *memLoopInfo) strideAt(b *ssa.Block, a, sub *ssa.Value) (*memLoop, memStride, bool) {
 	l := li.innermost[b.ID]
 	if l == nil || l.header == li.entry {
 		return nil, memStride{}, false
 	}
-	terms, c, ok := memLinear(v.Args[0])
+	terms, c, ok := memLinear(a)
+	if ok && sub != nil {
+		var less []memTerm
+		var k uint64
+		less, k, ok = memLinear(sub)
+		for _, t := range less {
+			terms = append(terms, memTerm{v: t.v, coef: -t.coef})
+		}
+		c -= k
+	}
 	if !ok {
 		return nil, memStride{}, false
 	}
-	s := memStride{v: v, c: c}
+	s := memStride{c: c}
 	for _, t := range terms {
 		if t.v.Op == ssa.OpPhi && t.v.Block == l.header {
 			if s.iv != nil {
@@ -199,16 +223,15 @@ func (em *ssaEmitter) memStrideOf(li *memLoopInfo, v *ssa.Value) (*memLoop, memS
 	if s.iv == nil && len(s.terms) == 0 {
 		return nil, memStride{}, false // a constant address: checked as such
 	}
-	if s.iv != nil && !memAdvances(l, s.iv, s.scale) {
-		return nil, memStride{}, false
+	if s.iv != nil {
+		if s.advance, ok = memAdvance(l, s.iv, s.scale); !ok {
+			return nil, memStride{}, false
+		}
 	}
 	for _, latch := range l.latches {
 		if !li.dominates(b, latch) {
 			return nil, memStride{}, false
 		}
-	}
-	if !li.reachedFirst(l, v) {
-		return nil, memStride{}, false
 	}
 	return l, s, true
 }
@@ -217,10 +240,10 @@ func (em *ssaEmitter) memStrideOf(li *memLoopInfo, v *ssa.Value) (*memLoop, memS
 // arithmetic; what lies deeper is a term of its own.
 const memLinearDepth = 6
 
-// memLinear writes the i64 value a as a linear combination of run-time
-// terms plus a constant, modulo 2^64, through copies, additions,
-// subtractions of a constant, and multiplications and left shifts by a
-// constant. Terms of one value are merged; terms whose coefficient is 0
+// memLinear writes the integer a as a linear combination of run-time
+// terms plus a constant, modulo 2^64 (or 2^32, of an i32), through copies,
+// additions, subtractions of a constant, and multiplications and left shifts
+// by a constant. Terms of one value are merged; terms whose coefficient is 0
 // are dropped. ok is false for a malformed value (a missing operand).
 func memLinear(a *ssa.Value) (terms []memTerm, c uint64, ok bool) {
 	ok = true
@@ -238,11 +261,11 @@ func memLinear(a *ssa.Value) (terms []memTerm, c uint64, ok bool) {
 		if depth < memLinearDepth && len(a.Args) == 2 {
 			x, y := a.Args[0], a.Args[1]
 			switch a.Op {
-			case ssa.OpAdd64:
+			case ssa.OpAdd64, ssa.OpAdd32:
 				walk(x, coef, depth+1)
 				walk(y, coef, depth+1)
 				return
-			case ssa.OpSub64:
+			case ssa.OpSub64, ssa.OpSub32:
 				if k, isConst := memConst64(y); isConst {
 					walk(x, coef, depth+1)
 					c -= coef * k
@@ -293,34 +316,34 @@ func memPeelCopies(v *ssa.Value) *ssa.Value {
 	return v
 }
 
-// memConst64 is the value of an i64 constant (past copies).
+// memConst64 is the value of an integer constant (past copies).
 func memConst64(v *ssa.Value) (uint64, bool) {
 	v = memPeelCopies(v)
-	if v != nil && v.Op == ssa.OpConst64 {
+	if v != nil && (v.Op == ssa.OpConst64 || v.Op == ssa.OpConst32) {
 		return uint64(v.AuxInt), true
 	}
 	return 0, false
 }
 
-// memAdvances reports whether every back edge of l gives the phi iv of
-// l's header iv + d for a constant d with scale*d, modulo 2^64, at most
-// linearMemoryGuardBytes: an address scale*iv + ... then advances by at most
-// that much each iteration.
-func memAdvances(l *memLoop, iv *ssa.Value, scale uint64) bool {
+// memAdvance returns the largest scale*d, modulo 2^64, if every back edge of l
+// gives the phi iv of l's header iv + d for a constant d: an address
+// scale*iv + ... then advances by at most that much each iteration.
+func memAdvance(l *memLoop, iv *ssa.Value, scale uint64) (most uint64, ok bool) {
 	h := l.header
 	if len(iv.Args) != len(h.Preds) {
-		return false
+		return 0, false
 	}
 	for i, p := range h.Preds {
 		if !l.body[p.Block.ID] {
 			continue // an entry edge
 		}
 		terms, d, ok := memLinear(iv.Args[i])
-		if !ok || len(terms) != 1 || terms[0].v != iv || terms[0].coef != 1 || scale*d > linearMemoryGuardBytes {
-			return false
+		if !ok || len(terms) != 1 || terms[0].v != iv || terms[0].coef != 1 {
+			return 0, false
 		}
+		most = max(most, scale*d)
 	}
-	return true
+	return most, true
 }
 
 // reachedFirst reports whether, entering l's header, control reaches v on
@@ -336,6 +359,11 @@ func (li *memLoopInfo) reachedFirst(l *memLoop, v *ssa.Value) bool {
 			return false
 		}
 	}
+	return li.startReachedFirst(l, b)
+}
+
+// startReachedFirst is reachedFirst for the start of the block b.
+func (li *memLoopInfo) startReachedFirst(l *memLoop, b *ssa.Block) bool {
 	key := [2]ssa.BlockID{l.header.ID, b.ID}
 	if r, ok := li.reached[key]; ok {
 		return r
@@ -389,52 +417,57 @@ func (li *memLoopInfo) reachedFirst(l *memLoop, v *ssa.Value) bool {
 // with.
 func (em *ssaEmitter) memLoopEntryGuards(pred, succ *ssa.Block, predIdx int, emitExpr func(*ssa.Value) (ast.Expr, error)) ([]ast.Stmt, error) {
 	entry := em.memGuardPlan.loops[succ.ID]
-	if entry == nil || predIdx < 0 || predIdx >= len(entry.entering) || !entry.entering[predIdx] {
+	if entry == nil || entry.loop.body[pred.ID] {
 		return nil, nil
 	}
-	var guards []ast.Stmt
+	guards, err := em.memRangeGuards(entry, predIdx, emitExpr)
+	if err != nil {
+		return nil, err
+	}
 	for _, s := range entry.strides {
-		c := s.c
-		var sum ast.Expr
-		add := func(t *ssa.Value, coef uint64) error {
-			if k, ok := memConst64(t); ok {
-				c += coef * k
-				return nil
-			}
-			e, err := emitExpr(t)
-			if err != nil {
-				return err
-			}
-			var x ast.Expr = &ast.CallExpr{Fun: newID("uint64"), Args: []ast.Expr{e}}
-			if coef != 1 {
-				x = &ast.BinaryExpr{X: x, Op: token.MUL, Y: uintLit(coef)}
-			}
-			if sum != nil {
-				x = &ast.BinaryExpr{X: sum, Op: token.ADD, Y: x}
-			}
-			sum = x
-			return nil
+		first, _, _, err := em.memEntryValue(s, predIdx, emitExpr)
+		if err != nil {
+			return nil, err
 		}
-		if s.iv != nil {
-			if err := add(s.iv.Args[predIdx], s.scale); err != nil {
-				return nil, err
-			}
-		}
-		for _, t := range s.terms {
-			if err := add(t.v, t.coef); err != nil {
-				return nil, err
-			}
-		}
-		switch {
-		case sum == nil:
-			sum = em.memConstExpr(c)
-		case c != 0:
-			sum = &ast.BinaryExpr{X: sum, Op: token.ADD, Y: em.memConstExpr(c)}
-		}
-		guards = append(guards, em.trapStmt(&ast.BinaryExpr{X: sum, Op: token.GEQ, Y: em.memResExpr()}, "memoryOutOfBounds"))
+		guards = append(guards, em.trapStmt(&ast.BinaryExpr{X: first, Op: token.GEQ, Y: em.memResExpr()}, "memoryOutOfBounds"))
 	}
 	if len(guards) == 0 {
 		return nil, nil
 	}
 	return []ast.Stmt{&ast.IfStmt{Cond: em.guardedRef(), Body: &ast.BlockStmt{List: guards}}}, nil
+}
+
+// memEntryValue returns s in the loop's first iteration after the header's
+// predecessor edge predIdx: its value too, where that is known.
+func (em *ssaEmitter) memEntryValue(s memStride, predIdx int, emitExpr func(*ssa.Value) (ast.Expr, error)) (first ast.Expr, c uint64, known bool, err error) {
+	c = s.c
+	terms := s.terms
+	if s.iv != nil {
+		terms = append([]memTerm{{v: s.iv.Args[predIdx], coef: s.scale}}, terms...)
+	}
+	for _, t := range terms {
+		if k, ok := memConst64(t.v); ok {
+			c += t.coef * k
+			continue
+		}
+		e, err := emitExpr(t.v)
+		if err != nil {
+			return nil, 0, false, err
+		}
+		var x ast.Expr = &ast.CallExpr{Fun: newID("uint64"), Args: []ast.Expr{e}}
+		if t.coef != 1 {
+			x = &ast.BinaryExpr{X: x, Op: token.MUL, Y: uintLit(t.coef)}
+		}
+		if first != nil {
+			x = &ast.BinaryExpr{X: first, Op: token.ADD, Y: x}
+		}
+		first = x
+	}
+	switch {
+	case first == nil:
+		return em.memConstExpr(c), c, true, nil
+	case c != 0:
+		first = &ast.BinaryExpr{X: first, Op: token.ADD, Y: em.memConstExpr(c)}
+	}
+	return first, c, false, nil
 }

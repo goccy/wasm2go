@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/token"
 	"math/bits"
+	"slices"
 
 	"github.com/goccy/wasm2go/internal/ssa"
 )
@@ -46,7 +47,8 @@ import (
 // too, whether or not the sums wrapped. In a loop, an access whose address
 // advances by a constant each iteration leaves its comparison to the edges
 // that enter the loop, and the guard pages catch the later iterations (see
-// "Loop entry checks" in emit_memloop.go).
+// "Loop entry checks" in emit_memloop.go), or those edges compare the
+// addresses of all iterations (see "Counted loops" in emit_memcount.go).
 //
 // Everywhere else memory is a Go allocation with nothing past it to fault
 // on, and every memory64 access compares its whole byte range with
@@ -87,10 +89,14 @@ type memPlan struct {
 	resCovered bool
 	// resLoopEntry: its loop's entry edges check its first address, and
 	// the reservation's guard pages the others (see "Loop entry checks"
-	// in emit_memloop.go).
+	// in emit_memloop.go), or those edges check all its addresses (see
+	// "Counted loops" in emit_memcount.go).
 	resLoopEntry bool
 	// exactCovered: a check before it keeps it inside memory.size.
 	exactCovered bool
+	// resDown: how far below its address is another one that its check keeps
+	// below the limit too (memLowerRoots).
+	resDown uint64
 }
 
 // memSpan is the bytes root+lo .. root+hi of an access (memGuardSpan).
@@ -331,6 +337,11 @@ func (em *ssaEmitter) memReservedBound(v *ssa.Value, size, off uint64, plan memP
 		return nil, err
 	}
 	a := &ast.CallExpr{Fun: newID("uint64"), Args: []ast.Expr{base}}
+	if down := plan.resDown; down != 0 {
+		// Both a and a-down are below the limit: a-down < limit-down, as the
+		// sum with down does not wrap then.
+		return &ast.BinaryExpr{X: &ast.BinaryExpr{X: a, Op: token.SUB, Y: uintLit(down)}, Op: token.GEQ, Y: uintLit(end - down)}, nil
+	}
 	if k <= linearMemoryGuardBytes {
 		return &ast.BinaryExpr{X: a, Op: token.GEQ, Y: em.memResExpr()}, nil
 	}
@@ -401,6 +412,37 @@ func (em *ssaEmitter) memGuardSpan(v *ssa.Value) (root ssa.ValueID, lo, hi uint6
 	return base.ID, 0, off + size, true
 }
 
+// memLowerRoots returns for loads of b how far below their address the lowest one
+// on the same root is among the accesses after them, up to the first value with a
+// side effect. That access runs whenever the load does and traps if its address
+// is not below the limit, and nothing between the two can be observed but the
+// line of the trap, so the load may trap in its place: one comparison keeps both
+// addresses below a limit that is known. Assembly with vectors compares the
+// address of the access alone.
+func (em *ssaEmitter) memLowerRoots(b *ssa.Block) map[ssa.ValueID]uint64 {
+	if em.vectorTests || em.t.accessesHaveLines() || em.t.memInstanceLimit() {
+		return nil
+	}
+	down := map[ssa.ValueID]uint64{}
+	lowest := map[ssa.ValueID]uint64{} // lo of the lowest access on the root
+	for _, v := range slices.Backward(b.Values) {
+		if v.HasSideEffect() {
+			clear(lowest)
+		}
+		root, lo, _, ok := em.memGuardSpan(v)
+		if !ok {
+			continue
+		}
+		low, known := lowest[root]
+		if !known || lo < low {
+			lowest[root] = lo
+		} else if lo-low < em.t.linearMemoryLimit() {
+			down[v.ID] = lo - low
+		}
+	}
+	return down
+}
+
 // memGuardCoverage plans the reservation checks of f's memory64 accesses
 // with a run-time address, and the exact checks of all of them (see
 // "Memory64 bounds checks").
@@ -417,8 +459,13 @@ func (em *ssaEmitter) memGuardSpan(v *ssa.Value) (root ssa.ValueID, lo, hi uint6
 // at most the guard: it needs no check of its own.
 //
 // An access that no check covers may leave its check to its loop's entry
-// edges (see "Loop entry checks" in emit_memloop.go). Once it has run, it
-// covers the accesses after it as a check would.
+// edges (see "Loop entry checks" in emit_memloop.go and "Counted loops" in
+// emit_memcount.go). Once it has run, it covers the accesses after it as a
+// check would.
+//
+// Where it does not, the check of a load also proves the lowest address
+// below the limit that the accesses after it have on its root, so that it
+// covers them too: see memLowerRoots.
 func (em *ssaEmitter) memGuardCoverage(f *ssa.Func) memPlans {
 	if !em.mem64 || em.t == nil || f.Entry == nil {
 		return memPlans{}
@@ -444,6 +491,7 @@ func (em *ssaEmitter) memGuardCoverage(f *ssa.Func) memPlans {
 	var constEnds []uint64
 	var walk func(b *ssa.Block)
 	walk = func(b *ssa.Block) {
+		down := em.memLowerRoots(b)
 		for _, v := range b.Values {
 			if end, ok := em.memConstEnd(v); ok {
 				n := len(constEnds)
@@ -479,19 +527,26 @@ func (em *ssaEmitter) memGuardCoverage(f *ssa.Func) memPlans {
 				}
 			}
 			if !plan.resCovered {
-				if l, s, ok := em.memStrideOf(loopInfo, v); ok {
-					plan.resLoopEntry = true
+				l, s, counted := em.memRangeOf(loopInfo, v)
+				plan.resLoopEntry = counted
+				if !counted {
+					l, s, plan.resLoopEntry = em.memStrideOf(loopInfo, v)
+				}
+				if plan.resLoopEntry {
 					e := loops[l.header.ID]
 					if e == nil {
-						e = &memLoopEntry{entering: make([]bool, len(l.header.Preds))}
-						for i, p := range l.header.Preds {
-							e.entering[i] = !l.body[p.Block.ID]
-						}
+						e = &memLoopEntry{loop: l}
 						loops[l.header.ID] = e
 					}
-					e.strides = append(e.strides, s)
+					if counted {
+						e.ranges = append(e.ranges, s)
+					} else {
+						e.strides = append(e.strides, s)
+					}
+				} else {
+					plan.resDown = down[v.ID]
 				}
-				reserved[root] = append(reserved[root], lo)
+				reserved[root] = append(reserved[root], lo-plan.resDown)
 			}
 			plans[v.ID] = plan
 		}
